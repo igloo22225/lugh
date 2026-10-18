@@ -8,6 +8,9 @@
     - name: "main"
     # Keyslots may have one of two purposes: signature (for authentication / signing; ex. SSH) and encryption (for ECDH). Default: "signature"
     - purpose: "signature"
+    # Skip touch during -setup (overrides -touch) and suppress notifications for this key. Default: false.
+    # Existing keys retain their hardware touch policy.
+    - skip-touch: false
   # Slot 9C: Digital Signature (note: this slot *could* be used for encryption; the slot name of Signature does not restrict it's use)
   - Signature:
     - name: "repositories"

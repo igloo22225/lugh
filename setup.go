@@ -258,6 +258,9 @@ func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, a
 	if sc.Purpose == PurposeEncryption && supportsEd25519(yk) {
 		algorithm = piv.AlgorithmX25519
 	}
+	if sc.SkipTouch {
+		touchPolicy = piv.TouchPolicyNever
+	}
 	pub, err := yk.GenerateKey(managementKey, sc.Slot, piv.Key{
 		Algorithm:   algorithm,
 		PINPolicy:   piv.PINPolicyOnce,

@@ -39,9 +39,10 @@ func lookupSlot(name string) (piv.Slot, bool) {
 }
 
 type slotConfig struct {
-	Slot    piv.Slot
-	Name    string
-	Purpose SlotPurpose
+	Slot      piv.Slot
+	Name      string
+	Purpose   SlotPurpose
+	SkipTouch bool
 }
 
 type configFile struct {
@@ -73,6 +74,10 @@ func parseSlotProperties(node *yaml.Node) (*slotConfig, error) {
 		switch key {
 		case "name":
 			sc.Name = val
+		case "skip-touch":
+			if err := item.Content[1].Decode(&sc.SkipTouch); err != nil {
+				return nil, fmt.Errorf("invalid skip-touch: %w", err)
+			}
 		case "purpose":
 			switch SlotPurpose(val) {
 			case PurposeSignature, PurposeEncryption:

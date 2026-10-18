@@ -370,7 +370,7 @@ func (a *Agent) getPIN() (string, error) {
 
 	// re-notify if a PIN was successfully entered (not cancelled, or errored)
 	if err == nil {
-		err := showNotification()
+		err := a.showNotification()
 		if err != nil {
 			// notification failure is not a hard failure
 			log.Println("Re-notify failed:", err)
@@ -530,7 +530,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			slotDisplayName(a.slotConfig))
 	}
 
-	err = showNotification()
+	err = a.showNotification()
 	if err != nil {
 		// notification failure is not a hard failure
 		log.Println("Notify failed:", err)
@@ -567,7 +567,10 @@ func removeNotification() {
 	}
 }
 
-func showNotification() error {
+func (a *Agent) showNotification() error {
+	if a.slotConfig.SkipTouch {
+		return nil
+	}
 	if existingNotificationChannel != nil {
 		return errors.New("there is already an active notification")
 	}
