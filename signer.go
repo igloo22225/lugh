@@ -3,6 +3,7 @@ package main
 import (
 	"crypto"
 	"crypto/ecdh"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,6 +25,16 @@ const (
 	KeyAlgoECDH256    = "ecdh-sha2-nistp256"
 	KeyAlgoECDHX25519 = "ecdh-x25519"
 )
+
+// Both PQ wire formats pack the component public keys into a single SSH string.
+func marshalPQPublicKey(typ string, pq, classical []byte) []byte {
+	blob := make([]byte, 0, 4+len(typ)+4+len(pq)+len(classical))
+	blob = binary.BigEndian.AppendUint32(blob, uint32(len(typ)))
+	blob = append(blob, typ...)
+	blob = binary.BigEndian.AppendUint32(blob, uint32(len(pq)+len(classical)))
+	blob = append(blob, pq...)
+	return append(blob, classical...)
+}
 
 // ssh.Signer interface
 type yubiKeySigner struct {
@@ -83,6 +94,20 @@ func (s *yubiKeySigner) ecdhX25519(data []byte) (*ssh.Signature, error) {
 	blob := append(bigEndianLen[:], secret...)
 
 	return &ssh.Signature{Format: KeyAlgoECDHX25519, Blob: blob}, nil
+}
+
+func parseECDHPeer(curve ecdh.Curve, data []byte) (*ecdh.PublicKey, error) {
+	peer, err := curve.NewPublicKey(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ECDH peer: %w", err)
+	}
+	if curve == ecdh.X25519() {
+		var zero [32]byte
+		if subtle.ConstantTimeCompare(data, zero[:]) == 1 {
+			return nil, errors.New("invalid all-zero X25519 peer")
+		}
+	}
+	return peer, nil
 }
 
 func (s *yubiKeySigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
