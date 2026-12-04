@@ -42,3 +42,12 @@ Finally, add the following line to your shell profile and restart it.
 ```
 export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/yubikey-agent/yubikey-agent.sock"
 ```
+
+### WSL only: allow PowerShell interop
+
+If PIN or touch prompts work when the agent runs interactively but fail under the user service, the unit's socket restrictions are stopping it from launching Windows PowerShell. Run `systemctl --user edit yubikey-agent.service`, add the lines below, and restart the service. Leave the restriction in place on native Linux.
+
+```ini
+[Service]
+RestrictAddressFamilies=
+```
