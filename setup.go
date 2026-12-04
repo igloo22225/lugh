@@ -8,12 +8,17 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -187,6 +192,60 @@ func runSetupSlots(yk *piv.YubiKey, slots []slotConfig, forceOverwrite bool, att
 	fmt.Println(`set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
 	fmt.Println("")
 	fmt.Println("💭 Remember: everything breaks, have a backup plan for when this YubiKey does.")
+}
+
+// deriveSetupPQRecord uses the same derivation for newly generated and
+// authenticated, previously sealed seeds.
+func deriveSetupPQRecord(sc slotConfig, classical crypto.PublicKey, seed []byte) (*pqRecord, error) {
+	if sc.Purpose == PurposeSignature {
+		params := mldsa.MLDSA44()
+		switch normalizeSignatureAlgorithm(sc.SignatureAlgorithm) {
+		case "":
+			if _, ok := classical.(ed25519.PublicKey); !ok {
+				return nil, fmt.Errorf("slot %s is not Ed25519", sc.Slot)
+			}
+		case KeyAlgoMLDSA87P384:
+			params = mldsa.MLDSA87()
+			if setupPublicAlgorithm(classical) != piv.AlgorithmEC384 {
+				return nil, fmt.Errorf("slot %s is not P-384", sc.Slot)
+			}
+		default:
+			return nil, errors.New("unsupported split signature algorithm")
+		}
+		pq, err := mldsa.NewPrivateKey(params, seed)
+		if err != nil {
+			return nil, err
+		}
+		pub, err := newCompositePublicKey(pq.PublicKey(), classical)
+		if err != nil {
+			return nil, err
+		}
+		return &pqRecord{Slot: byte(sc.Slot.Key), Pub: pub.Marshal()}, nil
+	}
+
+	pq, err := mlkem.NewDecapsulationKey768(seed)
+	if err != nil {
+		return nil, err
+	}
+	if sc.isPureSoftwareKEM() {
+		pub, err := newKEMPublicKey(pq.EncapsulationKey(), nil)
+		if err != nil {
+			return nil, err
+		}
+		return &pqRecord{Pub: pub.Marshal()}, nil
+	}
+	c, err := pivKEMPublicKey(classical)
+	if err != nil {
+		return nil, fmt.Errorf("slot %s: %w", sc.Slot, err)
+	}
+	if c.Curve() != sc.kemClassicalCurve() {
+		return nil, fmt.Errorf("slot %s uses the wrong KEM curve", sc.Slot)
+	}
+	pub, err := newKEMPublicKey(pq.EncapsulationKey(), c)
+	if err != nil {
+		return nil, err
+	}
+	return &pqRecord{Slot: byte(sc.Slot.Key), Pub: pub.Marshal()}, nil
 }
 
 func setupPINAndManagementKey(yk *piv.YubiKey) []byte {

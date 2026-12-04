@@ -84,6 +84,17 @@ func pivKEMPublicKey(pub crypto.PublicKey) (*ecdh.PublicKey, error) {
 	}
 }
 
+func (sc slotConfig) kemClassicalCurve() ecdh.Curve {
+	switch sc.KEMCurve {
+	case "p384":
+		return ecdh.P384()
+	case "p256":
+		return ecdh.P256()
+	default:
+		return ecdh.X25519()
+	}
+}
+
 func (k *kemPublicKey) Type() string {
 	if k.classical != nil {
 		if k.classical.Curve() == ecdh.P256() {

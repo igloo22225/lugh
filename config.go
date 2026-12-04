@@ -16,6 +16,13 @@ const (
 	PurposeEncryption SlotPurpose = "encryption"
 )
 
+type PostQuantumRole string
+
+const (
+	PostQuantumPQ        PostQuantumRole = "pq"
+	PostQuantumClassical PostQuantumRole = "classical"
+)
+
 var slotNames = map[string]piv.Slot{
 	"Authentication":     piv.SlotAuthentication,
 	"Signature":          piv.SlotSignature,
@@ -40,10 +47,29 @@ func lookupSlot(name string) (piv.Slot, bool) {
 }
 
 type slotConfig struct {
-	Slot      piv.Slot
-	Name      string
-	Purpose   SlotPurpose
-	SkipTouch bool
+	Slot               piv.Slot
+	Name               string
+	Purpose            SlotPurpose
+	SkipTouch          bool
+	PostQuantum        PostQuantumRole
+	PairedSlot         piv.Slot
+	KEMCurve           string
+	SignatureAlgorithm string
+	Provider           string
+}
+
+func (sc slotConfig) isSplit() bool { return sc.Provider == "split" }
+
+func (sc slotConfig) isPureSoftwareKEM() bool {
+	return sc.isSplit() && sc.Purpose == PurposeEncryption && sc.PostQuantum == PostQuantumPQ
+}
+
+func (sc slotConfig) isPaired() bool {
+	return sc.PairedSlot.Key != 0
+}
+
+func (sc slotConfig) componentOnly() bool {
+	return sc.isPaired() && sc.PostQuantum == PostQuantumClassical
 }
 
 type configFile struct {
@@ -158,6 +184,35 @@ func loadConfig(path string) (parsedConfig, error) {
 
 func defaultSlotConfig() []slotConfig {
 	return []slotConfig{{Slot: piv.SlotAuthentication, Name: "", Purpose: PurposeSignature}}
+}
+
+func normalizeKEMCurve(curve string) string {
+	if curve == "x25519" {
+		return ""
+	}
+	return curve
+}
+
+func normalizeSignatureAlgorithm(algorithm string) string {
+	if algorithm == KeyAlgoMLDSA44ED25519 {
+		return ""
+	}
+	return algorithm
+}
+
+func (sc slotConfig) validSignatureProfile(algorithm string) bool {
+	if algorithm == "" {
+		return true
+	}
+	if sc.Purpose != PurposeSignature {
+		return false
+	}
+	if sc.isSplit() {
+		return sc.PostQuantum == "" && !sc.isPaired() &&
+			(algorithm == KeyAlgoMLDSA44ED25519 || algorithm == KeyAlgoMLDSA87P384)
+	}
+	return algorithm == KeyAlgoMLDSA87P384 && sc.Provider == "hardware" && sc.isPaired() &&
+		(sc.PostQuantum == PostQuantumPQ || sc.PostQuantum == PostQuantumClassical)
 }
 
 func socketPathForSlot(basePath string, sc slotConfig) string {
