@@ -246,27 +246,50 @@ func runReset(yk *piv.YubiKey) {
 	}
 }
 
-func slotOccupied(yk *piv.YubiKey, slot piv.Slot) bool {
-	if _, err := yk.Certificate(slot); err == nil {
-		return true
-	}
-	// Fall back to KeyInfo for key types that can't be stored in certificates
-	// (X25519). KeyInfo requires firmware >= 5.3.0; only attempt this on
-	// firmware that could support X25519 (>= 5.7.0) to avoid confusing
-	// errors on older devices.
-	if supportsEd25519(yk.Version()) {
-		if ki, err := yk.KeyInfo(slot); err == nil && ki.PublicKey != nil {
-			return true
+func slotOccupied(yk *piv.YubiKey, slot piv.Slot) (bool, error) {
+	var metadataErr error
+	if supportsKeyInfo(yk) {
+		info, err := yk.KeyInfo(slot)
+		switch {
+		case err == nil:
+			if info.PublicKey == nil {
+				return false, errors.New("key metadata has no public key")
+			}
+			return true, nil
+		case errors.Is(err, piv.ErrNotFound):
+			// A certificate object may still exist even when the key is absent.
+		case metadataCommandUnsupported(err):
+			metadataErr = err
+		default:
+			return false, fmt.Errorf("get key metadata: %w", err)
 		}
 	}
-	return false
+	_, err := yk.Certificate(slot)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, piv.ErrNotFound):
+		if metadataErr != nil {
+			return false, fmt.Errorf("cannot confirm an empty slot without metadata: %w", metadataErr)
+		}
+		if !supportsKeyInfo(yk) && supportsSlotAttestation(yk.Version()) {
+			// Pre-metadata firmware can still detect generated keys that
+			// don't have a stored slot certificate.
+			if _, err := yk.Attest(slot); !errors.Is(err, piv.ErrNotFound) {
+				return err == nil, err
+			}
+		}
+		return false, nil
+	default:
+		return false, fmt.Errorf("get certificate: %w", err)
+	}
 }
 
 func runSetupSlots(yk *piv.YubiKey, slots []slotConfig, forceOverwrite bool, attestation bool, touchPolicy piv.TouchPolicy) {
 	// Check for occupied slots (based on what the user submitted in their config)
 	var occupied []slotConfig
 	for _, sc := range slots {
-		if slotOccupied(yk, sc.Slot) {
+		if busy, err := slotOccupied(yk, sc.Slot); err != nil || busy {
 			occupied = append(occupied, sc)
 		}
 	}

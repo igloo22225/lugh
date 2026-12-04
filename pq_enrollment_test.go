@@ -2,8 +2,18 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/mlkem"
+	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
+	"maps"
+	"reflect"
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -62,6 +72,244 @@ func (t *enrollmentTestToken) WriteObject(_ []byte, id uint32, data []byte) erro
 	t.writes++
 	t.objects[id] = bytes.Clone(data)
 	return nil
+}
+
+func enrollmentTestEnv(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	return root
+}
+
+func defaultSplitSlots() []slotConfig {
+	return []slotConfig{
+		{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split"},
+		{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split"},
+	}
+}
+
+func enrollmentFixture(t *testing.T, serial uint32) (*enrollmentTestToken, *pqIndex, []pqInput) {
+	t.Helper()
+	ed := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	x, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{2}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsaSeed := bytes.Repeat([]byte{3}, mldsa.PrivateKeySize)
+	dsa, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), dsaSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign, err := newCompositePublicKey(dsa.PublicKey(), ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kemSeed := bytes.Repeat([]byte{4}, mlkem.SeedSize)
+	kem, err := mlkem.NewDecapsulationKey768(kemSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypt, err := newKEMPublicKey(kem.EncapsulationKey(), x.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := []pqInput{{Slot: 0x9a, Pub: sign.Marshal(), Seed: dsaSeed}, {Slot: 0x9d, Pub: encrypt.Marshal(), Seed: kemSeed}}
+	f := &pqIndex{Serial: serial}
+	for _, input := range inputs {
+		f.Keys = append(f.Keys, fixturePQRecord(t, input))
+	}
+	return &enrollmentTestToken{serial: serial, version: piv.Version{Major: 5, Minor: 7}, infos: map[piv.Slot]piv.KeyInfo{
+		piv.SlotAuthentication: {PublicKey: ed, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways},
+		piv.SlotKeyManagement:  {PublicKey: x.PublicKey(), PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways},
+	}}, f, inputs
+}
+
+func fixturePQRecord(t *testing.T, input pqInput) pqRecord {
+	t.Helper()
+	r := pqRecord{Slot: input.Slot, Pub: bytes.Clone(input.Pub)}
+	pub, err := r.publicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, r.Certificate = pub.(*compositePublicKey)
+	return r
+}
+
+func publishTestEnrollment(t *testing.T, token interface {
+	runtimeToken
+	pqObjectCard
+	hybridCertificateCard
+}, serial uint32, slots []slotConfig, inputs []pqInput) *pqIndex {
+	t.Helper()
+	f := &pqIndex{Serial: serial}
+	key, err := ensureCardPQKey(token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key)
+	for _, input := range inputs {
+		r := fixturePQRecord(t, input)
+		if err := writeCardPQRecord(token, nil, key, serial, &r, input.Seed, nil); err != nil {
+			t.Fatal(err)
+		}
+		if r.Certificate {
+			if err := writeHybridCertificate(token, nil, &r, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.Keys = append(f.Keys, r)
+	}
+	pins, err := makeEnrollmentPins(token, serial, slots, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEnrollmentPins(token, nil, pins, false); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestCardEnrollmentResolutionAndBinding(t *testing.T) {
+	enrollmentTestEnv(t)
+	token, _, inputs := enrollmentFixture(t, 1234)
+	slots := defaultSplitSlots()
+	f := publishTestEnrollment(t, token, token.serial, slots, inputs)
+	pins, err := readEnrollmentPins(token, token.serial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pins.Slots) != 2 || len(pins.Records) != 2 {
+		t.Fatalf("missing published identities: %+v", pins)
+	}
+	before := maps.Clone(token.objects)
+	writes := token.writes
+	resolved, err := resolveRuntimeSlots(token, parsedConfig{})
+	if err != nil || !reflect.DeepEqual(resolved, slots) {
+		t.Fatalf("configless card resolution: %+v, %v", resolved, err)
+	}
+	if _, err := readAndValidateSplit(token, token.serial, slots); err != nil {
+		t.Fatal(err)
+	}
+	if token.writes != writes || !reflect.DeepEqual(token.objects, before) {
+		t.Fatal("runtime resolution changed card objects")
+	}
+	if err := validateSplitEnrollment(f, token.serial+1, slots, token.KeyInfo); err == nil {
+		t.Fatal("accepted a different token serial")
+	}
+	info := token.infos[piv.SlotKeyManagement]
+	bad := info
+	bad.TouchPolicy = piv.TouchPolicyNever
+	token.infos[piv.SlotKeyManagement] = bad
+	if _, err := resolveRuntimeSlots(token, parsedConfig{}); err == nil {
+		t.Fatal("ignored an unrequested record's mismatched touch policy")
+	}
+	token.infos[piv.SlotKeyManagement] = info
+	cfg := parsedConfig{ExplicitSlots: true, Slots: append([]slotConfig(nil), slots...)}
+	cfg.Slots[0].Name = "renamed"
+	if _, err := resolveRuntimeSlots(token, cfg); err == nil {
+		t.Fatal("changed socket name bypassed the enrollment")
+	}
+}
+
+func TestUnpinnedSplitLayoutDoesNotDowngrade(t *testing.T) {
+	enrollmentTestEnv(t)
+	token, _, _ := enrollmentFixture(t, 2345)
+	cfg := parsedConfig{Slots: defaultSlotConfig()}
+	if _, err := resolveRuntimeSlots(token, cfg); err == nil {
+		t.Fatal("reclassified an unpinned split layout as legacy")
+	}
+	delete(token.infos, piv.SlotAuthentication)
+	if _, err := resolveRuntimeSlots(token, cfg); err == nil {
+		t.Fatal("reclassified an incomplete split layout as legacy")
+	}
+	token.infos = map[piv.Slot]piv.KeyInfo{piv.SlotAuthentication: {PublicKey: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize)).Public(), PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}}
+	slots, err := resolveRuntimeSlots(token, cfg)
+	if err != nil || !reflect.DeepEqual(slots, defaultSlotConfig()) {
+		t.Fatalf("legacy Ed25519 was not preserved: %+v, %v", slots, err)
+	}
+	token.serialErr = errors.New("serial unavailable")
+	if _, err := resolveRuntimeSlots(token, cfg); err == nil {
+		t.Fatal("accepted unknown token serial")
+	}
+}
+
+func TestUntrackedCardSeedsNeverFallBackToLegacy(t *testing.T) {
+	_, _, inputs := enrollmentFixture(t, 2346)
+	card := &enrollmentTestToken{serial: 2346, version: piv.Version{Major: 5, Minor: 7}}
+	key, err := ensureCardPQKey(card, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key)
+	r := fixturePQRecord(t, pqInput{Slot: 0x83, Pub: inputs[0].Pub, Seed: inputs[0].Seed})
+	if err := writeCardPQRecord(card, nil, key, card.serial, &r, inputs[0].Seed, nil); err != nil {
+		t.Fatal(err)
+	}
+	writes := card.writes
+	if _, err := resolveRuntimeSlots(card, parsedConfig{}); err == nil || card.writes != writes {
+		t.Fatal("untracked card seed fell back to a legacy identity or wrote the card")
+	}
+	if err := discardCardPQRecord(card, nil, key, card.serial, &r); err != nil {
+		t.Fatal(err)
+	}
+	writes = card.writes
+	slots, err := resolveRuntimeSlots(card, parsedConfig{})
+	if err != nil || !reflect.DeepEqual(slots, defaultSlotConfig()) || card.writes != writes {
+		t.Fatalf("tombstone prevented legacy resolution: %+v, %v", slots, err)
+	}
+}
+
+func TestExistingP256KeyIsNotSuspectedSplit(t *testing.T) {
+	token, _, _ := enrollmentFixture(t, 3017)
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token.infos[piv.SlotKeyManagement] = piv.KeyInfo{PublicKey: &p256.PublicKey, Algorithm: piv.AlgorithmEC256, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}
+	if suspect, err := possibleSplitLayout(token); err != nil || suspect {
+		t.Fatalf("existing P-256 key treated as an unpinned hybrid: %v, %v", suspect, err)
+	}
+}
+
+func TestPendingCardEnrollmentFailsClosed(t *testing.T) {
+	token, _, _ := enrollmentFixture(t, 3012)
+	if err := writeEnrollmentPins(token, nil, &enrollmentPins{Version: 1, Serial: token.serial, Pending: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	writes := token.writes
+	if _, err := resolveRuntimeSlots(token, parsedConfig{}); !errors.Is(err, errPendingEnrollment) {
+		t.Fatalf("pending enrollment was not diagnosed: %v", err)
+	}
+	explicit := parsedConfig{ExplicitSlots: true, Slots: defaultSlotConfig()}
+	if _, err := resolveRuntimeSlots(token, explicit); !errors.Is(err, errPendingEnrollment) {
+		t.Fatalf("explicit layout bypassed pending enrollment: %v", err)
+	}
+	if token.writes != writes {
+		t.Fatal("reading a pending enrollment wrote card objects")
+	}
+}
+
+func TestUnpinnedNativeSigningIsNotAdopted(t *testing.T) {
+	if !hardwarePQEnabled {
+		t.Skip("hardware provider is not enabled")
+	}
+	token, index, _ := enrollmentFixture(t, 3015)
+	token.version = piv.Version{Major: 6}
+	pub, err := index.Keys[0].publicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybrid := pub.(*compositePublicKey)
+	token.infos[piv.SlotSignature] = piv.KeyInfo{PublicKey: hybrid.pq, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}
+	token.infos[piv.SlotAuthentication] = piv.KeyInfo{PublicKey: hybrid.classical, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyNever}
+	for _, cfg := range []parsedConfig{{}, {Slots: freshHardwareSigningSlots(), ExplicitSlots: true}} {
+		if _, err := resolveRuntimeSlots(token, cfg); err == nil {
+			t.Fatal("unpinned native signing or its classical component was served")
+		}
+	}
+	if token.writes != 0 {
+		t.Fatal("probing older signing keys changed the card")
+	}
 }
 
 type restrictedCertificateToken struct {

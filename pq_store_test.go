@@ -39,6 +39,51 @@ func pqTestInputs(t *testing.T) []pqInput {
 	return []pqInput{{Slot: 0x9a, Pub: signPub.Marshal(), Seed: signSeed}, {Slot: 0x9d, Pub: kemPub.Marshal(), Seed: kemSeed}}
 }
 
+func TestPQPublicIndex(t *testing.T) {
+	inputs := pqTestInputs(t)
+	f := &pqIndex{Serial: 12345678, Keys: []pqRecord{
+		fixturePQRecord(t, inputs[0]),
+		{Slot: inputs[1].Slot, Pub: inputs[1].Pub},
+	}}
+	if err := validatePQIndex(f); err != nil {
+		t.Fatal(err)
+	}
+	for i, typ := range []string{KeyAlgoMLDSA44ED25519, KeyAlgoMLKEM768X25519} {
+		r, err := f.record(inputs[i].Slot, typ)
+		if err != nil || !bytes.Equal(r.Pub, inputs[i].Pub) {
+			t.Fatalf("record %d lookup failed: %v", i, err)
+		}
+		if err := checkPQSeed(r, inputs[i].Seed); err != nil {
+			t.Fatalf("record %d seed rejected: %v", i, err)
+		}
+		wrong := bytes.Clone(inputs[i].Seed)
+		wrong[0] ^= 0xff
+		if err := checkPQSeed(r, wrong); err == nil {
+			t.Fatalf("record %d accepted a different seed", i)
+		}
+	}
+	if _, err := f.record(0x9a, KeyAlgoMLKEM768X25519); err == nil {
+		t.Fatal("wrong record role matched")
+	}
+	pure, _ := cardStoreTestPure(t)
+	tests := map[string]*pqIndex{
+		"zero serial":        {Keys: f.Keys},
+		"duplicate slot":     {Serial: f.Serial, Keys: []pqRecord{f.Keys[0], {Slot: f.Keys[0].Slot, Pub: f.Keys[1].Pub}}},
+		"duplicate identity": {Serial: f.Serial, Keys: []pqRecord{f.Keys[0], {Slot: 0x83, Pub: f.Keys[0].Pub}}},
+		"trailing public":    {Serial: f.Serial, Keys: []pqRecord{{Slot: 0x9a, Pub: append(bytes.Clone(f.Keys[0].Pub), 0)}}},
+		"signing slot zero":  {Serial: f.Serial, Keys: []pqRecord{{Slot: 0, Pub: f.Keys[0].Pub}}},
+		"obsolete signing":   {Serial: f.Serial, Keys: []pqRecord{{Slot: f.Keys[0].Slot, Pub: f.Keys[0].Pub}}},
+		"pure KEM with slot": {Serial: f.Serial, Keys: []pqRecord{{Slot: 1, Pub: pure.Pub}}},
+	}
+	for name, invalid := range tests {
+		t.Run(name, func(t *testing.T) {
+			if err := validatePQIndex(invalid); err == nil {
+				t.Fatal("invalid public index accepted")
+			}
+		})
+	}
+}
+
 func TestPQPublicP384KEM(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x48}, mlkem.SeedSize)
 	kem, err := mlkem.NewDecapsulationKey768(seed)

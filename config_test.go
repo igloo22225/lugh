@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -113,5 +115,181 @@ func TestBundledConfigs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAutomaticPQPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		algorithm string
+		pivSlot   string
+		slot      piv.Slot
+		purpose   SlotPurpose
+		signature string
+		curve     string
+		pure      bool
+		hardware  bool
+	}{
+		{"ssh-mldsa44-ed25519", "9a", piv.SlotAuthentication, PurposeSignature, "", "", false, true},
+		{"ssh-mldsa87-p384", "9a", piv.SlotAuthentication, PurposeSignature, KeyAlgoMLDSA87P384, "", false, false},
+		{"mlkem768x25519", "9d", piv.SlotKeyManagement, PurposeEncryption, "", "", false, true},
+		{"mlkem768", "", piv.Slot{}, PurposeEncryption, "", "", true, true},
+	} {
+		for _, version := range []piv.Version{{Major: 5, Minor: 7}, {Major: 6}} {
+			name := tc.algorithm + "/5.7"
+			if version.Major == 6 {
+				name = tc.algorithm + "/6.0"
+			}
+			t.Run(name, func(t *testing.T) {
+				enrollmentTestEnv(t)
+				yaml := "identities:\n  - name: selected\n    algorithm: " + tc.algorithm + "\n"
+				if tc.pivSlot != "" {
+					yaml += "    piv-slot: \"" + tc.pivSlot + "\"\n"
+				}
+				cfg := loadPlacementConfig(t, yaml)
+				token := &enrollmentTestToken{serial: 3030, version: version, infos: map[piv.Slot]piv.KeyInfo{}}
+				slots, err := selectSetupForToken(token, cfg, false, func(piv.Slot) (bool, error) { return false, nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantHardware := version.Major >= 6 && hardwarePQEnabled && tc.hardware
+				if !wantHardware {
+					if len(slots) != 1 {
+						t.Fatalf("expected one software identity: %+v", slots)
+					}
+					sc := slots[0]
+					if !sc.isSplit() || sc.Slot != tc.slot || sc.Name != "selected" || sc.Purpose != tc.purpose ||
+						sc.SignatureAlgorithm != tc.signature || sc.KEMCurve != tc.curve || sc.isPureSoftwareKEM() != tc.pure {
+						t.Fatalf("software identity changed: %+v", sc)
+					}
+					return
+				}
+				var pq, classical slotConfig
+				for _, sc := range slots {
+					if sc.PostQuantum == PostQuantumPQ {
+						pq = sc
+					} else if sc.PostQuantum == PostQuantumClassical {
+						classical = sc
+					}
+				}
+				if pq.Provider != "hardware" || pq.Name != "selected" || pq.Purpose != tc.purpose {
+					t.Fatalf("missing hardware PQ identity: %+v", slots)
+				}
+				if tc.purpose == PurposeSignature {
+					if pq.Slot != piv.SlotSignature {
+						t.Fatalf("fresh signing must prefer 9c: %+v", slots)
+					}
+				} else {
+					want := piv.SlotCardAuthentication
+					if tc.pure {
+						want = piv.SlotKeyManagement
+					}
+					if pq.Slot != want {
+						t.Fatalf("KEM selected wrong non-retired slot: %+v", slots)
+					}
+				}
+				if tc.pure {
+					if len(slots) != 1 || pq.PairedSlot != (piv.Slot{}) {
+						t.Fatalf("pure KEM acquired a classical component: %+v", slots)
+					}
+				} else if len(slots) != 2 || classical.Provider != "hardware" || classical.Slot != tc.slot ||
+					classical.PairedSlot != pq.Slot || pq.PairedSlot != classical.Slot {
+					t.Fatalf("incorrect hardware pair: %+v", slots)
+				}
+			})
+		}
+	}
+}
+
+func TestAutomaticPQPlacementRespectsReservations(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		extraIdentity string
+		occupied      []uint32
+		want          piv.Slot
+	}{
+		{"configured 9c", "  - name: other\n    algorithm: ssh-classical\n    piv-slot: \"9c\"\n", nil, piv.SlotKeyManagement},
+		{"occupied 9c and 9d", "", []uint32{0x9c, 0x9d}, piv.SlotCardAuthentication},
+		{"occupied classical component", "", []uint32{0x9a}, piv.Slot{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enrollmentTestEnv(t)
+			yaml := "identities:\n  - name: selected\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n"
+			cfg := loadPlacementConfig(t, yaml+tc.extraIdentity)
+			occupied := make(map[uint32]bool)
+			for _, slot := range tc.occupied {
+				occupied[slot] = true
+			}
+			token := &enrollmentTestToken{serial: 3031, version: piv.Version{Major: 6}, infos: map[piv.Slot]piv.KeyInfo{}}
+			slots, err := selectSetupForToken(token, cfg, false, func(slot piv.Slot) (bool, error) { return occupied[slot.Key], nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			var selected slotConfig
+			for _, sc := range slots {
+				if sc.Name == "selected" && !sc.componentOnly() {
+					selected = sc
+				}
+			}
+			if tc.want == (piv.Slot{}) || !hardwarePQEnabled {
+				if !selected.isSplit() || selected.Slot != piv.SlotAuthentication {
+					t.Fatalf("expected software placement: %+v", slots)
+				}
+			} else if selected.Provider != "hardware" || selected.Slot != tc.want ||
+				occupied[selected.Slot.Key] || selected.PairedSlot != piv.SlotAuthentication {
+				t.Fatalf("used a reserved or unexpected PQ slot: %+v", slots)
+			}
+			if tc.extraIdentity != "" {
+				found := false
+				for _, sc := range slots {
+					found = found || sc.Name == "other" && sc.Slot == piv.SlotSignature && sc.Provider == "legacy"
+				}
+				if !found {
+					t.Fatalf("configured conventional slot was lost: %+v", slots)
+				}
+			}
+		})
+	}
+	t.Run("unreadable slot occupancy", func(t *testing.T) {
+		enrollmentTestEnv(t)
+		cfg := loadPlacementConfig(t, "identities:\n  - name: selected\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n")
+		token := &enrollmentTestToken{serial: 3037, version: piv.Version{Major: 6}, infos: map[piv.Slot]piv.KeyInfo{}}
+		slots, err := selectSetupForToken(token, cfg, false, func(piv.Slot) (bool, error) {
+			return false, errors.New("cannot determine slot occupancy")
+		})
+		if err == nil {
+			for _, sc := range slots {
+				if sc.Provider == "hardware" {
+					t.Fatalf("selected hardware without proving slots empty: %+v", slots)
+				}
+			}
+		}
+	})
+}
+
+func TestAutomaticPQPreservesSplitEnrollment(t *testing.T) {
+	enrollmentTestEnv(t)
+	token, _, inputs := enrollmentFixture(t, 3033)
+	token.version = piv.Version{Major: 6}
+	yaml := "identities:\n  - name: login\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n"
+	cfg := loadPlacementConfig(t, yaml)
+	publishTestEnrollment(t, token, token.serial, cfg.Slots, inputs)
+	before := token.writes
+	selected, err := selectSetupForToken(token, cfg, false, func(slot piv.Slot) (bool, error) {
+		_, ok := token.infos[slot]
+		return ok, nil
+	})
+	if err != nil || !reflect.DeepEqual(selected, cfg.Slots) {
+		t.Fatalf("setup migrated a software enrollment: %+v, %v", selected, err)
+	}
+	online, err := resolveRuntimeSlots(token, cfg)
+	if err != nil || !reflect.DeepEqual(online, cfg.Slots) {
+		t.Fatalf("online changed a software enrollment: %+v, %v", online, err)
+	}
+	offline, err := offlineRuntimeSlots(cfg)
+	if err != nil || !reflect.DeepEqual(offline, cfg.Slots) {
+		t.Fatalf("offline changed a software enrollment: %+v, %v", offline, err)
+	}
+	if token.writes != before {
+		t.Fatal("resolution changed card objects")
 	}
 }
