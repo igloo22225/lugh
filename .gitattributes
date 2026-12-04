@@ -1,0 +1,2 @@
+# A unified diff needs its leading context spaces.
+contrib/piv-object-overlay/beta-piv.patch text eol=lf -whitespace
