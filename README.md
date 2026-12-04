@@ -249,7 +249,7 @@ yubikey-agent -config config.yaml -verify-attestation pairs.txt -public-keys key
 
 In practice, any PIV token with an RSA or ECDSA P-256 key and certificate in the Authentication slot should work, with any PIN and touch policy. Simply skip the setup step and use `ssh-add -L` to view the public key.
 
-`yubikey-agent -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/piv?tab=doc#YubiKey.SetMetadata).
+`yubikey-agent -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/piv?tab=doc#YubiKey.SetMetadata). The enrollment layout and encrypted post-quantum seeds are stored in PIV data objects; `yubikey-agent -storage` shows how much space they use (firmware below 6).
 
 ### Alternatives
 

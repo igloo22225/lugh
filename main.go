@@ -78,6 +78,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\t\tattestation is enabled in the config, attestation strings\n")
 		fmt.Fprintf(os.Stderr, "\t\tare printed alongside each key.\n")
 		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "  PIV storage:\n")
+		fmt.Fprintf(os.Stderr, "\tyubikey-agent -storage\n")
+		fmt.Fprintf(os.Stderr, "\t\tShow per-key and shared PIV storage (firmware below 6).\n")
+		fmt.Fprintf(os.Stderr, "\t\tPrompts for the PIV PIN if needed to count protected objects.\n")
+		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Verify attestations offline:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -config CONFIG -verify-attestation PAIRS -public-keys KEYS\n")
 		fmt.Fprintf(os.Stderr, "\t\tCheck certificate pairs against OpenSSH public keys, one entry per line.\n")
@@ -116,6 +121,7 @@ func main() {
 	algorithmFlag := flag.String("algorithm", "auto", "setup: key algorithm ("+setupAlgorithmChoices()+")")
 	touchFlag := flag.String("touch", "always", `setup: touch policy for generated keys ("always", "never", or "cached")`)
 	dumpFlag := flag.Bool("dump", false, "dump: show all public keys on the connected YubiKey")
+	storageFlag := flag.Bool("storage", false, "storage: show stored PIV bytes per key (firmware below 6)")
 	verifyPath := flag.String("verify-attestation", "", "verify: path to attestation certificate pairs")
 	publicKeysPath := flag.String("public-keys", "", "verify: path to OpenSSH public keys")
 	quietFlag := flag.Bool("q", false, "quiet: Don't send beep on alert.")
@@ -129,6 +135,9 @@ func main() {
 	visited := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	verifyRequested := visited["verify-attestation"] || visited["public-keys"]
+	if *storageFlag && (verifyRequested || *setupFlag || *dumpFlag || visited["l"] || visited["config"]) {
+		log.Fatal("-storage cannot be combined with setup, dump, agent, config, or attestation verification options")
+	}
 	if verifyRequested {
 		log.SetFlags(0)
 		if *verifyPath == "" || *publicKeysPath == "" {
@@ -151,6 +160,13 @@ func main() {
 	}
 
 	defer wslDetachLastConnectedBusID()
+	if *storageFlag {
+		log.SetFlags(0)
+		if err := runPIVStorage(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	cfg := parsedConfig{Slots: defaultSlotConfig()}
 	if *configPath != "" {
@@ -990,19 +1006,15 @@ var ErrOperationUnsupported = errors.New("operation unsupported")
 func (a *Agent) Add(key agent.AddedKey) error {
 	return ErrOperationUnsupported
 }
-
 func (a *Agent) Remove(key ssh.PublicKey) error {
 	return ErrOperationUnsupported
 }
-
 func (a *Agent) RemoveAll() error {
 	return a.Close()
 }
-
 func (a *Agent) Lock(passphrase []byte) error {
 	return ErrOperationUnsupported
 }
-
 func (a *Agent) Unlock(passphrase []byte) error {
 	return ErrOperationUnsupported
 }
