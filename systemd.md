@@ -9,7 +9,7 @@ First, install Go and the [`piv-go` dependencies](https://github.com/go-piv/piv-
 
 ```text
 $ git clone https://filippo.io/yubikey-agent && cd yubikey-agent
-$ go build && sudo cp yubikey-agent /usr/local/bin/
+$ make && sudo cp yubikey-agent /usr/local/bin/
 ```
 
 Make sure you have a `pinentry` program that works for you (terminal-based or graphical) in `$PATH`.

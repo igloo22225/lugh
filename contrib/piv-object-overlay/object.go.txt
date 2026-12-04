@@ -1,0 +1,98 @@
+// Copyright 2026 yubikey-agent contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package piv
+
+import "fmt"
+
+// ReadObject reads the contents (without the outer 0x53 tag) of a
+// three-byte PIV data object on the current PIV session. It does not verify
+// a PIN or reselect the applet. A missing object wraps ErrNotFound.
+func (yk *YubiKey) ReadObject(tag uint32) ([]byte, error) {
+	selector, err := objectSelector(tag)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := yk.tx.Transmit(apdu{instruction: insGetData, param1: 0x3f, param2: 0xff, data: selector[:]})
+	if err != nil {
+		return nil, fmt.Errorf("reading PIV object %#06x: %w", tag, err)
+	}
+	if len(resp) == 0 || resp[0] != 0x53 {
+		return nil, fmt.Errorf("reading PIV object %#06x: expected tag 0x53", tag)
+	}
+	data, rest, err := unmarshalASN1(resp, 1, 0x13)
+	if err != nil {
+		return nil, fmt.Errorf("reading PIV object %#06x: %w", tag, err)
+	}
+	if len(rest) != 0 {
+		return nil, fmt.Errorf("reading PIV object %#06x: unexpected trailing data", tag)
+	}
+	return data, nil
+}
+
+// WriteObject authenticates with the management key and replaces a three-byte
+// PIV data object on the existing connection. Pass the contents without the
+// outer 0x53 tag. Empty writes, which can delete an object, are rejected.
+// Yubico documents approximately 3052 bytes per undefined DataTag:
+// https://docs.yubico.com/yesdk/users-manual/application-piv/piv-objects.html
+func (yk *YubiKey) WriteObject(managementKey []byte, tag uint32, data []byte) error {
+	selector, err := objectSelector(tag)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("writing PIV object %#06x: empty contents", tag)
+	}
+	if len(data) > 3052 {
+		return fmt.Errorf("writing PIV object %#06x: contents are %d bytes; maximum is 3052", tag, len(data))
+	}
+	if err := yk.authManagementKey(managementKey); err != nil {
+		return fmt.Errorf("authenticating to write PIV object %#06x: %w", tag, err)
+	}
+	length := marshalASN1Length(uint64(len(data)))
+	payload := make([]byte, 0, len(selector)+1+len(length)+len(data))
+	payload = append(payload, selector[:]...)
+	payload = append(payload, 0x53)
+	payload = append(payload, length...)
+	payload = append(payload, data...)
+	defer func() {
+		for i := range payload {
+			payload[i] = 0
+		}
+	}()
+	if _, err := yk.tx.Transmit(apdu{instruction: insPutData, param1: 0x3f, param2: 0xff, data: payload}); err != nil {
+		return fmt.Errorf("writing PIV object %#06x (%d bytes): %w", tag, len(data), err)
+	}
+	return nil
+}
+
+// DeleteCertificate removes only the certificate object, not the PIV key.
+func (yk *YubiKey) DeleteCertificate(managementKey []byte, slot Slot) error {
+	switch slot {
+	case SlotAuthentication, SlotSignature, SlotKeyManagement, SlotCardAuthentication:
+	default:
+		retired, ok := RetiredKeyManagementSlot(slot.Key)
+		if !ok || retired != slot {
+			return fmt.Errorf("invalid certificate slot %s", slot)
+		}
+	}
+	selector, err := objectSelector(slot.Object)
+	if err != nil {
+		return err
+	}
+	if err := yk.authManagementKey(managementKey); err != nil {
+		return err
+	}
+	var data [7]byte
+	copy(data[:], selector[:])
+	data[5] = 0x53
+	_, err = yk.tx.Transmit(apdu{instruction: insPutData, param1: 0x3f, param2: 0xff, data: data[:]})
+	return err
+}
+
+func objectSelector(tag uint32) ([5]byte, error) {
+	if tag < 0x5f0000 || tag > 0x5fffff {
+		return [5]byte{}, fmt.Errorf("invalid three-byte PIV object tag %#x", tag)
+	}
+	return [5]byte{0x5c, 0x03, byte(tag >> 16), byte(tag >> 8), byte(tag)}, nil
+}

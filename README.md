@@ -80,6 +80,20 @@ Install the [`yubikey-agent` port](https://svnweb.freebsd.org/ports/head/securit
 Windows is supported via WSL. Testing has been performed on Ubuntu 22.04.5 / Debian Bookworm WSL instances; your mileage will vary for other ditributions.
 Yubikeys are attached via [usbipd-win](https://github.com/dorssel/usbipd-win), which must be installed on the host prior to usage. WSL instances must be on kernel 5.10.60.1 or newer.
 
+### Building from source
+
+You need Go 1.27.3 and, on Linux, the PC/SC headers (`libpcsclite-dev` on Debian/Ubuntu).
+
+```
+make
+```
+
+This builds `./yubikey-agent`. Use `make` rather than `go build`: it adds a small file with PIV data-object support to a temporary copy of the pinned `piv-go` (see [contrib/piv-object-overlay](contrib/piv-object-overlay)), without touching `go.mod` or your module cache. A plain `go build` produces an agent that can't read or write post-quantum enrollments. Run the tests the same way.
+
+```
+go run ./contrib/piv-object-overlay test ./...
+```
+
 ## Advanced topics
 
 ### Coexisting with other `ssh-agent`s
