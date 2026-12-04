@@ -6,6 +6,7 @@ toolchain go1.27.3
 
 require (
 	github.com/go-piv/piv-go/v2 v2.5.0
+	github.com/godbus/dbus/v5 v5.1.0
 	github.com/twpayne/go-pinentry-minimal v0.0.0-20220113210447-2a5dc4396c2a
 	golang.org/x/crypto v0.59.0
 	golang.org/x/term v0.48.0

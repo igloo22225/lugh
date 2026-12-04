@@ -22,10 +22,8 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,10 +34,6 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/term"
 )
-
-var existingNotificationChannel chan bool
-
-var quietNotify bool
 
 func main() {
 	flag.Usage = func() {
@@ -561,99 +555,11 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	return signature, err
 }
 
-func removeNotification() {
-	if existingNotificationChannel != nil {
-		existingNotificationChannel <- true
-	}
-}
-
 func (a *Agent) showNotification() error {
 	if a.slotConfig.SkipTouch {
 		return nil
 	}
-	if existingNotificationChannel != nil {
-		return errors.New("there is already an active notification")
-	}
-
-	title := "YubiKey-Agent touch requested"
-	message := "Please touch your YubiKey now."
-
-	legacyMode := false
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		message = strings.ReplaceAll(message, `\`, `\\`)
-		message = strings.ReplaceAll(message, `"`, `\"`)
-		osascript, err := exec.LookPath("osascript")
-		if err != nil {
-			return errors.New("failed to find osascript for notification sending")
-		}
-		button := "This alert will automatically clear itself."
-		appleScript := `display dialog "%s" buttons "%s" with title "%s"`
-		var commandArgs []string
-		if !quietNotify {
-			commandArgs = []string{"-e", "beep"}
-		}
-		cmd = exec.Command(osascript, append(
-			commandArgs, "-e", fmt.Sprintf(appleScript, message, button, title))...,
-		)
-	case "linux":
-		// check for WSL
-		powershell, err := exec.LookPath(wslPathToPowershell)
-		if err == nil {
-			psCmd := `$wshShell = New-Object -ComObject WScript.Shell
-$options = 0x0 + 0x30 + 0x1000 # OK button + exclamation icon + always-on-top
-$wshShell.Popup("%s", 0, "%s", $options)`
-			psCmd = fmt.Sprintf(psCmd, message, title)
-			cmd = wslGeneratePowershellCmd(powershell, psCmd)
-		} else {
-			notifySend, err := exec.LookPath("notify-send")
-			if err != nil {
-				return errors.New("failed to find notify-send for notification sending")
-			}
-			notifySendVersion, err := exec.Command(notifySend, "-v").Output()
-			if err != nil {
-				return errors.New("failed to get notify-send version")
-			}
-			if bytes.Contains(notifySendVersion, []byte(" 0.7")) {
-				// notify-send 0.7 on Ubuntu 22.04 unfortunately does not support --wait and therefore
-				// does not support management of the notification.
-				legacyMode = true
-				title = "YubiKey-Agent activated"
-				message = "Reminder to touch your YubiKey."
-				cmd = exec.Command(notifySend, "-i", "dialog-password", title, message)
-			} else {
-				cmd = exec.Command(notifySend, "-i", "dialog-password", "--expire-time", "0", "--wait", title, message)
-			}
-		}
-	}
-
-	if cmd == nil {
-		return errors.New("failed to determine notification command for operating system")
-	}
-
-	err := cmd.Start()
-	if err != nil {
-		return errors.New("failed to execute notification command")
-	}
-
-	go func() {
-		if !legacyMode {
-			existingNotificationChannel = make(chan bool, 1)
-			select {
-			// Yubikey typically times out after 15 seconds, so this is unlikely to hit
-			case <-time.After(20 * time.Second):
-				log.Println("Notification timed out")
-			case <-existingNotificationChannel:
-			}
-			// clears the notification when done on both macOS and Ubuntu 24.04 onwards
-			_ = cmd.Process.Signal(os.Interrupt)
-		}
-		existingNotificationChannel = nil
-		_ = cmd.Wait() // required to prevent zombie defunct processes
-	}()
-
-	return nil
+	return showNotification()
 }
 
 func (a *Agent) Extension(extensionType string, contents []byte) ([]byte, error) {

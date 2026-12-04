@@ -14,6 +14,8 @@ $ go build && sudo cp yubikey-agent /usr/local/bin/
 
 Make sure you have a `pinentry` program that works for you (terminal-based or graphical) in `$PATH`.
 
+Touch alerts use a desktop notification service on the user D-Bus session bus. Without one the agent still works, but no alert is shown.
+
 Use `yubikey-agent -setup` to create a new key on the YubiKey.
 
 ```text

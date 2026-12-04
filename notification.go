@@ -1,0 +1,141 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+const (
+	touchNotificationTimeout = 20 * time.Second
+	dbusTimeout              = 2 * time.Second
+)
+
+var (
+	quietNotify       bool
+	touchNotification notificationState
+)
+
+// The hardware session serializes requests, but the notification can also
+// expire in the background. Only clear the notification that expired.
+type notificationState struct {
+	mu     sync.Mutex
+	active chan struct{}
+}
+
+func (n *notificationState) show(start func() (func(), error)) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.active != nil {
+		return nil
+	}
+	dismiss, err := start()
+	if err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	n.active = done
+	go func() {
+		select {
+		case <-done:
+		case <-time.After(touchNotificationTimeout):
+			n.mu.Lock()
+			if n.active == done {
+				n.active = nil
+			}
+			n.mu.Unlock()
+		}
+		dismiss()
+	}()
+	return nil
+}
+
+func removeNotification() {
+	touchNotification.remove()
+}
+
+func (n *notificationState) remove() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.active != nil {
+		close(n.active)
+		n.active = nil
+	}
+}
+
+func showNotification() error {
+	return touchNotification.show(startTouchNotification)
+}
+
+func startTouchNotification() (func(), error) {
+	const title = "YubiKey-Agent touch requested"
+	const message = "Please touch your YubiKey now."
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		var args []string
+		if !quietNotify {
+			args = append(args, "-e", "beep")
+		}
+		dialog := fmt.Sprintf(`display dialog "%s" buttons "This alert will automatically clear itself." with title "%s"`, message, title)
+		cmd = exec.Command("osascript", append(args, "-e", dialog)...)
+	case "linux":
+		powershell, err := exec.LookPath(wslPathToPowershell)
+		if err != nil {
+			return startDesktopNotification(title, message)
+		}
+		const popup = `$wshShell = New-Object -ComObject WScript.Shell
+$options = 0x0 + 0x30 + 0x1000 # OK button + exclamation icon + always-on-top
+$wshShell.Popup("%s", 0, "%s", $options)`
+		cmd = wslGeneratePowershellCmd(powershell, fmt.Sprintf(popup, message, title))
+	default:
+		return nil, fmt.Errorf("touch notifications are unsupported on %s", runtime.GOOS)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start touch notification: %w", err)
+	}
+	return func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		_ = cmd.Wait()
+	}, nil
+}
+
+func startDesktopNotification(title, message string) (func(), error) {
+	// Keep the same connection for Notify and CloseNotification. Stop the
+	// connection deadline once the bus handshake finishes.
+	ctx, cancel := context.WithCancel(context.Background())
+	deadline := time.AfterFunc(dbusTimeout, cancel)
+	conn, err := dbus.ConnectSessionBus(dbus.WithContext(ctx))
+	deadline.Stop()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("connect to the desktop session bus: %w", err)
+	}
+	const service = "org.freedesktop.Notifications"
+	desktop := conn.Object(service, "/org/freedesktop/Notifications")
+	callCtx, finish := context.WithTimeout(ctx, dbusTimeout)
+	var id uint32
+	err = desktop.CallWithContext(callCtx, service+".Notify", 0,
+		"YubiKey-Agent", uint32(0), "dialog-password", title, message,
+		[]string{}, map[string]dbus.Variant{}, int32(touchNotificationTimeout.Milliseconds())).Store(&id)
+	finish()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("send desktop notification: %w", err)
+	}
+	return func() {
+		defer cancel()
+		closeCtx, finish := context.WithTimeout(ctx, dbusTimeout)
+		defer finish()
+		if err := desktop.CallWithContext(closeCtx, service+".CloseNotification", 0, id).Err; err != nil {
+			log.Println("Failed to dismiss desktop notification:", err)
+		}
+	}, nil
+}
