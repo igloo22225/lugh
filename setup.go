@@ -25,6 +25,7 @@ import (
 	"os"
 	"runtime/debug"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
@@ -355,6 +356,23 @@ func hasFIPSAttestation(cert *x509.Certificate) bool {
 	return hasFIPSFormfactor(cert)
 }
 
+func isKnownFIPSModel(yk interface {
+	AttestationCertificate() (*x509.Certificate, error)
+	Certificate(piv.Slot) (*x509.Certificate, error)
+}) bool {
+	if cert, err := yk.AttestationCertificate(); err == nil && hasFIPSAttestation(cert) {
+		return true
+	}
+	// Existing certificates may contain the same public extension. Reading
+	// them does not generate keys or invoke any user PIV private key.
+	for _, slot := range pivIdentitySlots() {
+		if cert, err := yk.Certificate(slot); err == nil && hasFIPSFormfactor(cert) {
+			return true
+		}
+	}
+	return false
+}
+
 // deriveSetupPQRecord uses the same derivation for newly generated and
 // authenticated, previously sealed seeds.
 func deriveSetupPQRecord(sc slotConfig, classical crypto.PublicKey, seed []byte) (*pqRecord, error) {
@@ -409,20 +427,98 @@ func deriveSetupPQRecord(sc slotConfig, classical crypto.PublicKey, seed []byte)
 	return &pqRecord{Slot: byte(sc.Slot.Key), Pub: pub.Marshal()}, nil
 }
 
+const pivCredentialMaxBytes = 8
+
+type pivCredentialPolicy struct {
+	minimum         int
+	countCharacters bool
+}
+
+func newPIVCredentialPolicy(version piv.Version, fips bool) pivCredentialPolicy {
+	policy := pivCredentialPolicy{minimum: 6}
+	if version.Major > 5 || (version.Major == 5 && version.Minor >= 7) {
+		policy.countCharacters = true
+		if fips {
+			policy.minimum = pivCredentialMaxBytes
+		}
+	}
+	return policy
+}
+
+func (p pivCredentialPolicy) lengthDescription() string {
+	if !p.countCharacters {
+		return "6–8 bytes"
+	}
+	if p.minimum == 8 {
+		return "exactly 8 characters (8 bytes)"
+	}
+	return "6–8 characters (up to 8 bytes in UTF-8)"
+}
+
+func (p pivCredentialPolicy) validate(pin []byte) error {
+	// PIV carries the credential in an eight-byte field even on firmware
+	// that counts Unicode code points for its minimum length.
+	if len(pin) > pivCredentialMaxBytes {
+		return fmt.Errorf("the input uses %d bytes; PIV allows at most %d", len(pin), pivCredentialMaxBytes)
+	}
+	length, unit := len(pin), "bytes"
+	if p.countCharacters {
+		length, unit = 0, "characters"
+		for remaining := pin; len(remaining) != 0; {
+			r, size := utf8.DecodeRune(remaining)
+			if r == utf8.RuneError && size == 1 {
+				return errors.New("the input is not valid UTF-8")
+			}
+			length++
+			remaining = remaining[size:]
+		}
+	}
+	if length < p.minimum {
+		return fmt.Errorf("the input has %d %s; at least %d are required", length, unit, p.minimum)
+	}
+	return nil
+}
+
+func explainPIVCredentialRejection(err error) error {
+	// For CHANGE REFERENCE DATA, 0x6985 is a rejection of the new value.
+	var cardErr interface{ Status() uint16 }
+	if errors.As(err, &cardErr) && cardErr.Status() == 0x6985 {
+		return fmt.Errorf("%w. The new value passed the length check; the card may have rejected a character or a value that fails its complexity policy. Try a different value", err)
+	}
+	return err
+}
+
+func readNewPIVCredential(policy pivCredentialPolicy) ([]byte, error) {
+	for {
+		fmt.Print("🔢 New YubiKey PIN/PUK: ")
+		pin, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			clear(pin)
+			return nil, err
+		}
+		if err := policy.validate(pin); err != nil {
+			clear(pin)
+			fmt.Printf("PIN/PUK rejected: %v. Expected %s. Try again.\n", err, policy.lengthDescription())
+			continue
+		}
+		return pin, nil
+	}
+}
+
 func setupPINAndManagementKey(yk *piv.YubiKey) []byte {
-	fmt.Println("🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
-	fmt.Println("❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")
+	policy := newPIVCredentialPolicy(yk.Version(), isKnownFIPSModel(yk))
+	fmt.Printf("\n🔢 Choose a YubiKey PIV PIN/PUK of %s.\n", policy.lengthDescription())
+	fmt.Println("    Setup uses the same value for both.")
+	fmt.Println("❌  If both are blocked by too many incorrect attempts, a PIV reset")
+	fmt.Println("    is required and erases the keys.")
 	fmt.Println("")
-	fmt.Print("Choose a new PIN/PUK: ")
-	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Print("\n")
+	pin, err := readNewPIVCredential(policy)
 	if err != nil {
 		log.Fatalln("Failed to read PIN:", err)
 	}
-	if len(pin) < 6 || len(pin) > 8 {
-		log.Fatalln("The PIN needs to be 6-8 characters.")
-	}
-	fmt.Print("Repeat PIN/PUK: ")
+	defer clear(pin)
+	fmt.Print("🔢 Repeat YubiKey PIN/PUK: ")
 	repeat, err := term.ReadPassword(int(os.Stdin.Fd()))
 	fmt.Print("\n")
 	if err != nil {
@@ -430,48 +526,53 @@ func setupPINAndManagementKey(yk *piv.YubiKey) []byte {
 	} else if !bytes.Equal(repeat, pin) {
 		log.Fatalln("PINs don't match!")
 	}
+	defer clear(repeat)
 
 	fmt.Println("")
 	fmt.Println("🧪 Reticulating splines...")
+
+	// Let the card validate both new codes before replacing its management key.
+	if err := setDefaultPIN(yk, string(pin), func() ([]byte, error) {
+		fmt.Print("🔢 Current YubiKey PIN: ")
+		defer fmt.Print("\n")
+		return term.ReadPassword(int(os.Stdin.Fd()))
+	}); err != nil {
+		log.Fatalf("Could not change the YubiKey PIV PIN: %v. Check `ykman piv info` before retrying.", explainPIVCredentialRejection(err))
+	}
+	if err := yk.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
+		log.Fatalf("Could not change the YubiKey PIV PUK: %v. The PIN has already changed. Check `ykman piv info` before retrying.", explainPIVCredentialRejection(err))
+	}
 
 	key := make([]byte, 24)
 	if _, err := rand.Read(key); err != nil {
 		log.Fatal(err)
 	}
 	if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
-		log.Println("‼️  The default Management Key did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		log.Fatalf("Could not change the PIV management key: %v. The PIN and PUK have already changed.", err)
 	}
 	if err := yk.SetMetadata(key, &piv.Metadata{
 		ManagementKey: &key,
 	}); err != nil {
-		log.Fatalln("Failed to store the Management Key on the device:", err)
-	}
-	if err := yk.SetPIN(piv.DefaultPIN, string(pin)); err != nil {
-		log.Println("‼️  The default PIN did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
-	}
-	if err := yk.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
-		log.Println("‼️  The default PUK did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		log.Fatalln("Failed to save management key metadata:", err)
 	}
 
 	return key
+}
+
+// setDefaultPIN replaces the factory PIN. A setup that stopped after this
+// step left the default management key, so a rerun asks for the PIN it set.
+func setDefaultPIN(yk interface{ SetPIN(string, string) error }, pin string, currentPIN func() ([]byte, error)) error {
+	err := yk.SetPIN(piv.DefaultPIN, pin)
+	if !errors.As(err, new(piv.AuthErr)) {
+		return err
+	}
+	fmt.Println("The PIN is no longer the default; an earlier setup may have changed it.")
+	current, err := currentPIN()
+	if err != nil {
+		return err
+	}
+	defer clear(current)
+	return yk.SetPIN(string(current), pin)
 }
 
 func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, algorithm piv.Algorithm, attestation bool, touchPolicy piv.TouchPolicy) {

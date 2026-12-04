@@ -196,3 +196,11 @@ func (p *enrollmentPins) configs() ([]slotConfig, error) {
 }
 
 var errPendingEnrollment = errors.New("incomplete enrollment provisioning; finish or reset setup before using this token")
+
+func pivIdentitySlots() [24]piv.Slot {
+	slots := [24]piv.Slot{piv.SlotAuthentication, piv.SlotSignature, piv.SlotKeyManagement, piv.SlotCardAuthentication}
+	for id := uint32(0x82); id <= 0x95; id++ {
+		slots[4+id-0x82], _ = piv.RetiredKeyManagementSlot(id)
+	}
+	return slots
+}
