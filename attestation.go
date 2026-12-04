@@ -2,31 +2,17 @@ package main
 
 import (
 	"crypto"
+	"crypto/mldsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
 )
-
-func generateValidationCert(yk *piv.YubiKey, slot piv.Slot) string {
-	attest, err := yk.Attest(slot)
-	if err != nil {
-		log.Fatalf("Unable to attest for slot %s", slot.String())
-	}
-	intermediate, err := yk.AttestationCertificate()
-	if err != nil {
-		log.Fatalf("Unable to retrieve intermediate certificate.")
-	}
-	return fmt.Sprintf("%s|%s",
-		base64.StdEncoding.EncodeToString(attest.Raw),
-		base64.StdEncoding.EncodeToString(intermediate.Raw))
-}
 
 type attestationSource interface {
 	Attest(piv.Slot) (*x509.Certificate, error)
@@ -165,27 +151,70 @@ func printConfiguredPublicKey(out io.Writer, yk attestationToken, sc slotConfig,
 	return nil
 }
 
-func printKeys(yk *piv.YubiKey, slots []slotConfig, includeAttestations bool) {
+func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAttestations bool, f *pqIndex) error {
 	for _, sc := range slots {
+		if sc.componentOnly() {
+			continue
+		}
 		name := slotDisplayName(sc)
-		key, err := getPublicKey(yk, sc.Slot)
+		fmt.Fprintln(out, "------------------------------")
+		label, separator := "Key", " "
+		if sc.Purpose == PurposeEncryption {
+			label = "Key [encryption sidecar only - will not work for SSH]"
+		}
+		var encoded []byte
+		var key ssh.PublicKey
+		var err error
+		switch {
+		case sc.isSplit():
+			var r *pqRecord
+			r, err = sc.pqRecord(f)
+			if err == nil {
+				key, err = r.publicKey()
+			}
+		case sc.isPaired():
+			key, err = configuredPublicKey(yk, sc)
+		default:
+			var pub crypto.PublicKey
+			pub, err = getCryptoPublicKey(yk, sc.Slot)
+			if err == nil {
+				if _, ok := pub.(*mldsa.PublicKey); ok && sc.PostQuantum == "" {
+					label, separator = "Key [ML-DSA PIV public key, SPKI PEM]", "\n"
+					encoded, err = marshalPublicKeyPEM(pub)
+				} else {
+					key, err = unpairedPublicKey(sc, pub)
+				}
+			}
+		}
+		if err == nil && key != nil {
+			encoded = ssh.MarshalAuthorizedKey(key)
+		}
 		if err != nil {
-			fmt.Printf("------------------------------\n")
-			fmt.Printf("Key (%s): UNUSED\n", name)
-			if includeAttestations {
-				fmt.Printf("Attestation (%s): N/A\n", name)
+			if errors.Is(err, piv.ErrNotFound) && !sc.isPaired() {
+				// The key can be absent while its certificate object still exists.
+				_, certErr := yk.Certificate(sc.Slot)
+				switch {
+				case certErr == nil:
+					fmt.Fprintf(out, "Key (%s): NO KEY (certificate object present)\n", name)
+				case errors.Is(certErr, piv.ErrNotFound):
+					fmt.Fprintf(out, "Key (%s): UNUSED\n", name)
+				default:
+					fmt.Fprintf(out, "Key (%s): ERROR: %v\n", name, certErr)
+				}
+			} else {
+				fmt.Fprintf(out, "Key (%s): ERROR: %v\n", name, err)
 			}
-		} else {
-			fmt.Printf("------------------------------\n")
-			label := "Key"
-			if sc.Purpose == PurposeEncryption {
-				label = "Key [encryption only - will not work for SSH]"
-			}
-			fmt.Printf("%s (%s): %s", label, name, ssh.MarshalAuthorizedKey(key))
-			if includeAttestations {
-				fmt.Printf("Attestation (%s): %s\n", name, generateValidationCert(yk, sc.Slot))
+			continue
+		}
+		if _, err := fmt.Fprintf(out, "%s (%s):%s%s", label, name, separator, encoded); err != nil {
+			return err
+		}
+		if includeAttestations {
+			if err := printIdentityAttestation(out, yk, sc); err != nil {
+				return err
 			}
 		}
 	}
-	fmt.Println("")
+	_, err := fmt.Fprintln(out)
+	return err
 }

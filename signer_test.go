@@ -2,11 +2,171 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/binary"
+	"errors"
+	"io"
 	"testing"
+
+	"github.com/go-piv/piv-go/v2/piv"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
+
+type standaloneTestToken struct {
+	*enrollmentTestToken
+	key          *ecdsa.PrivateKey
+	preparations int
+	operations   int
+	secret       []byte
+}
+
+func (*standaloneTestToken) AttestationCertificate() (*x509.Certificate, error) {
+	return &x509.Certificate{}, nil
+}
+func (*standaloneTestToken) Retries() (int, error) { return 3, nil }
+func (*standaloneTestToken) Close() error          { return nil }
+func (t *standaloneTestToken) PrivateKey(slot piv.Slot, public crypto.PublicKey, auth piv.KeyAuth) (crypto.PrivateKey, error) {
+	t.preparations++
+	if slot != piv.SlotKeyManagement || !t.key.PublicKey.Equal(public) || auth.PINPrompt == nil {
+		return nil, errors.New("unexpected private-key request")
+	}
+	return &standaloneTestPrivateKey{token: t}, nil
+}
+
+type standaloneTestPrivateKey struct{ token *standaloneTestToken }
+
+func (k *standaloneTestPrivateKey) Public() crypto.PublicKey { return &k.token.key.PublicKey }
+func (k *standaloneTestPrivateKey) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return k.token.key.Sign(r, digest, opts)
+}
+func (k *standaloneTestPrivateKey) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
+	k.token.operations++
+	if k.token.secret != nil {
+		return bytes.Clone(k.token.secret), nil
+	}
+	key, err := k.token.key.ECDH()
+	if err != nil {
+		return nil, err
+	}
+	return key.ECDH(peer)
+}
+
+func TestStandaloneECDHAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		curve     elliptic.Curve
+		ecdhCurve ecdh.Curve
+		algorithm piv.Algorithm
+		flag      agent.SignatureFlags
+		format    string
+		secretLen int
+	}{
+		{"P-256 existing identity", elliptic.P256(), ecdh.P256(), piv.AlgorithmEC256, 0x40000000, "ecdh-sha2-nistp256", 32},
+		{"P-384 identity", elliptic.P384(), ecdh.P384(), piv.AlgorithmEC384, 0x01000000, "ecdh-sha2-nistp384", 48},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer, err := tc.ecdhCurve.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keyECDH, err := key.ECDH()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := peer.ECDH(keyECDH.PublicKey())
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot := slotConfig{Slot: piv.SlotKeyManagement, Name: "KeyManagement", Purpose: PurposeEncryption, Provider: "legacy"}
+			card := &standaloneTestToken{
+				enrollmentTestToken: &enrollmentTestToken{serial: 962, version: piv.Version{Major: 5, Minor: 4}, infos: map[piv.Slot]piv.KeyInfo{
+					piv.SlotKeyManagement: {Algorithm: tc.algorithm, PublicKey: &key.PublicKey},
+				}},
+				key: key,
+			}
+			if err := validateSlotPurposes(card, []slotConfig{slot}); err != nil {
+				t.Fatal(err)
+			}
+			session := &ykSession{yk: card, serial: card.serial, slots: []slotConfig{slot}}
+			a := &Agent{yks: session, slotConfig: slot}
+			public, err := configuredPublicKey(card, slot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(sig *ssh.Signature, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sig.Format != tc.format || len(sig.Blob) != 4+tc.secretLen || binary.BigEndian.Uint32(sig.Blob[:4]) != uint32(tc.secretLen) || !bytes.Equal(sig.Blob[4:], want) {
+					t.Fatalf("wrong ECDH response: format=%q blob=%x", sig.Format, sig.Blob)
+				}
+			}
+			check(a.SignWithFlags(public, peer.PublicKey().Bytes(), tc.flag))
+			client := testPQClient(t, session, slot)
+			keys, err := client.List()
+			if err != nil || len(keys) != 1 {
+				t.Fatalf("list: %v, %v", keys, err)
+			}
+			check(client.SignWithFlags(keys[0], peer.PublicKey().Bytes(), tc.flag))
+
+			otherFlag := SignatureFlagECDH
+			if tc.flag == SignatureFlagECDH {
+				otherFlag = SignatureFlagECDHP384
+			}
+			valid := peer.PublicKey().Bytes()
+			offCurve := make([]byte, len(valid))
+			offCurve[0] = 4
+			for _, invalid := range []struct {
+				name  string
+				data  []byte
+				flags agent.SignatureFlags
+			}{
+				{"wrong ECDH flag", valid, otherFlag},
+				{"extra flag", valid, tc.flag | agent.SignatureFlagRsaSha256},
+				{"truncated peer", valid[:len(valid)-1], tc.flag},
+				{"off-curve peer", offCurve, tc.flag},
+			} {
+				t.Run(invalid.name, func(t *testing.T) {
+					beforePrepare, beforeOps := card.preparations, card.operations
+					if _, err := a.SignWithFlags(public, invalid.data, invalid.flags); err == nil {
+						t.Fatal("invalid operation accepted")
+					}
+					if card.preparations != beforePrepare || card.operations != beforeOps {
+						t.Fatal("invalid operation reached the private key")
+					}
+				})
+			}
+			beforePrepare, beforeOps := card.preparations, card.operations
+			a.slotConfig.Purpose = PurposeSignature
+			if _, err := a.SignWithFlags(public, valid, tc.flag); err == nil {
+				t.Fatal("ECDH accepted on a signature-only slot")
+			}
+			a.slotConfig.Purpose = PurposeEncryption
+			if _, err := a.SignWithFlags(public, valid, 0); err == nil {
+				t.Fatal("signature accepted on an encryption-only slot")
+			}
+			if card.preparations != beforePrepare || card.operations != beforeOps {
+				t.Fatal("wrong-purpose request reached the private key")
+			}
+			before := card.operations
+			card.secret = make([]byte, tc.secretLen-1)
+			if _, err := a.SignWithFlags(public, valid, tc.flag); err == nil || card.operations != before+1 {
+				t.Fatalf("invalid card response was lost or retried: operations=%d error=%v", card.operations-before, err)
+			}
+		})
+	}
+}
 
 type fixedStandaloneAgreement struct {
 	secret []byte

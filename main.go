@@ -70,8 +70,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Dump:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -dump\n")
-		fmt.Fprintf(os.Stderr, "\t\tShow all public keys on the connected YubiKey for slots\n")
-		fmt.Fprintf(os.Stderr, "\t\tdefined in the config (or the Authentication slot by default).\n")
+		fmt.Fprintf(os.Stderr, "\t\tShow all public keys in the layout saved on the connected YubiKey\n")
+		fmt.Fprintf(os.Stderr, "\t\t(the Authentication slot on legacy or unprovisioned keys).\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -dump -config CONFIG\n")
 		fmt.Fprintf(os.Stderr, "\t\tShow public keys for identities in the config file. If\n")
@@ -85,8 +85,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Agent:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH\n")
-		fmt.Fprintf(os.Stderr, "\t\tRun the agent with a single socket at PATH, using the\n")
-		fmt.Fprintf(os.Stderr, "\t\tAuthentication slot (9a). This is the default behavior.\n")
+		fmt.Fprintf(os.Stderr, "\t\tRun the saved enrollment (default legacy socket: PATH).\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH -config CONFIG\n")
 		fmt.Fprintf(os.Stderr, "\t\tRun one socket per identity; paired classical slots are components only.\n")
@@ -177,7 +176,21 @@ func main() {
 	if *dumpFlag {
 		log.SetFlags(0)
 		yk := connectForSetup()
-		printKeys(yk, cfg.Slots, cfg.Attestation)
+		defer yk.Close()
+		slots, err := resolveRuntimeSlots(yk, cfg)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var f *pqIndex
+		if hasSplitSlots(slots) {
+			f, err = boundPQIndex(yk, slots)
+			if err != nil {
+				log.Fatal(err)
+			}
+		}
+		if err := printKeys(os.Stdout, yk, slots, cfg.Attestation, f); err != nil {
+			log.Fatal(err)
+		}
 	} else if *setupFlag {
 		log.SetFlags(0)
 		algorithm, err := parseSetupAlgorithm(*algorithmFlag)
@@ -250,14 +263,25 @@ func main() {
 			flag.Usage()
 			os.Exit(1)
 		}
-		runAgent(*socketPath, cfg.Slots)
+		runAgent(*socketPath, cfg)
 	}
 }
 
-func validateSlotPurposes(yk *piv.YubiKey, slots []slotConfig) error {
+func validateSlotPurposes(yk runtimeToken, slots []slotConfig) error {
 	for _, sc := range slots {
+		if sc.isPaired() || sc.PostQuantum == PostQuantumPQ || sc.isSplit() {
+			if !sc.isSplit() && !hardwarePQEnabled {
+				return errHardwareBuildRequired
+			}
+			// Validate complete new identities per request so other sockets remain usable.
+			continue
+		}
 		pub, err := getCryptoPublicKey(yk, sc.Slot)
 		if err != nil {
+			continue
+		}
+		if _, ok := pub.(*mldsa.PublicKey); ok {
+			// Keep other configured sockets usable; this slot is gated per request.
 			continue
 		}
 		switch sc.Purpose {
@@ -272,6 +296,10 @@ func validateSlotPurposes(yk *piv.YubiKey, slots []slotConfig) error {
 				if p == nil || p.Curve() != ecdh.X25519() {
 					return fmt.Errorf("slot %s is configured for encryption but contains an unsupported ECDH key (only NIST P-256, P-384, and X25519 are supported)",
 						slotDisplayName(sc))
+				}
+			case *mlkem.EncapsulationKey768:
+				if sc.PostQuantum == PostQuantumClassical {
+					return fmt.Errorf("slot %s is configured as classical but contains ML-KEM", slotDisplayName(sc))
 				}
 			default:
 				return fmt.Errorf("slot %s is configured for encryption but contains a %T key (expected ECDSA P-256, P-384, or X25519)",
@@ -289,7 +317,7 @@ func validateSlotPurposes(yk *piv.YubiKey, slots []slotConfig) error {
 	return nil
 }
 
-func runAgent(socketPath string, slots []slotConfig) {
+func runAgent(socketPath string, cfg parsedConfig) {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
 		log.Println("Running multiple instances is likely to lead to conflicts.")
@@ -298,89 +326,200 @@ func runAgent(socketPath string, slots []slotConfig) {
 
 	// All agents share a single YubiKey session and mutex, since PIV
 	// smartcards can only handle one transaction at a time.
-	var agents []*Agent
-	yks := &ykSession{mu: &sync.Mutex{}}
-
-	if yk, err := openYK(); err == nil {
-		yks.serial, _ = yk.Serial()
-		if err := validateSlotPurposes(yk, slots); err != nil {
-			yk.Close()
-			log.Fatalln("Slot configuration mismatch:", err)
+	yks := &ykSession{cfg: cfg, socketPath: socketPath, connect: func() (agentToken, error) { return openYK() }, notify: showNotification}
+	var err error
+	if yk, openErr := yks.connect(); openErr == nil {
+		yks.slots, err = resolveRuntimeSlots(yk, cfg)
+		if err == nil {
+			err = yks.setToken(yk)
 		}
-		yks.yk = yk
-	}
-
-	for _, sc := range slots {
-		agentSocketPath := socketPathForSlot(socketPath, sc)
-		a := &Agent{yks: yks, slot: sc.Slot, slotConfig: sc}
-
-		os.Remove(agentSocketPath)
-		if err := os.MkdirAll(filepath.Dir(agentSocketPath), 0777); err != nil {
-			log.Fatalln("Failed to create UNIX socket folder:", err)
-		}
-		l, err := net.Listen("unix", agentSocketPath)
 		if err != nil {
-			log.Fatalln("Failed to listen on UNIX socket:", err)
+			yk.Close()
 		}
-
-		log.Printf("Listening on %s (slot %s)", agentSocketPath, slotDisplayName(sc))
-
-		go func() {
-			for {
-				c, err := l.Accept()
-				if err != nil {
-					type temporary interface {
-						Temporary() bool
-					}
-					if err, ok := err.(temporary); ok && err.Temporary() {
-						log.Println("Temporary Accept error, sleeping 1s:", err)
-						time.Sleep(1 * time.Second)
-						continue
-					}
-					log.Fatalln("Failed to accept connections:", err)
-				}
-				go a.serveConn(c)
-			}
-		}()
-
-		agents = append(agents, a)
+	} else {
+		yks.slots, err = offlineRuntimeSlots(cfg)
+		yks.offline = true
 	}
+	if err != nil {
+		log.Fatalln("Slot configuration mismatch:", err)
+	}
+
+	yks.mu.Lock()
+	for _, sc := range yks.slots {
+		if sc.componentOnly() {
+			continue
+		}
+		if err := yks.listen(sc); err != nil {
+			log.Fatalln(err)
+		}
+	}
+	yks.mu.Unlock()
+	defer func() {
+		yks.mu.Lock()
+		defer yks.mu.Unlock()
+		for _, l := range yks.listeners {
+			l.Close()
+		}
+	}()
 
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGHUP)
-	for range c {
-		for _, a := range agents {
-			a.Close()
+	signal.Notify(c, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(c)
+	for s := range c {
+		yks.mu.Lock()
+		yks.closing = s != syscall.SIGHUP
+		yks.closeToken()
+		yks.mu.Unlock()
+		if s != syscall.SIGHUP {
+			return
 		}
 	}
+}
+
+// listen serves sc on its UNIX socket. The caller must hold s.mu.
+func (s *ykSession) listen(sc slotConfig) error {
+	agentSocketPath := socketPathForSlot(s.socketPath, sc)
+	a := &Agent{yks: s, slotConfig: sc}
+
+	if info, err := os.Lstat(agentSocketPath); err == nil && info.Mode()&os.ModeSocket != 0 {
+		if err := os.Remove(agentSocketPath); err != nil {
+			return fmt.Errorf("failed to remove old agent socket: %w", err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(agentSocketPath), 0777); err != nil {
+		return fmt.Errorf("failed to create UNIX socket folder: %w", err)
+	}
+	l, err := net.Listen("unix", agentSocketPath)
+	if err != nil {
+		return fmt.Errorf("failed to listen on UNIX socket: %w", err)
+	}
+	if err := os.Chmod(agentSocketPath, 0600); err != nil {
+		l.Close()
+		return fmt.Errorf("failed to restrict UNIX socket permissions: %w", err)
+	}
+	s.agents = append(s.agents, a)
+	s.listeners = append(s.listeners, l)
+
+	log.Printf("Listening on %s (%s)", agentSocketPath, slotDisplayName(sc))
+
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				type temporary interface {
+					Temporary() bool
+				}
+				if err, ok := err.(temporary); ok && err.Temporary() {
+					log.Println("Temporary Accept error, sleeping 1s:", err)
+					time.Sleep(1 * time.Second)
+					continue
+				}
+				log.Fatalln("Failed to accept connections:", err)
+			}
+			go a.serveConn(c)
+		}
+	}()
+	return nil
+}
+
+// adopt replaces the layout guessed at an offline start with the one on the
+// first connected token, opening sockets for any new identities.
+func (s *ykSession) adopt(yk agentToken) error {
+	slots, err := resolveRuntimeSlots(yk, s.cfg)
+	if err == nil {
+		err = validateSlotPurposes(yk, slots)
+	}
+	if err != nil {
+		return err
+	}
+	for _, sc := range slots {
+		if sc.componentOnly() {
+			continue
+		}
+		i := slices.IndexFunc(s.agents, func(a *Agent) bool { return a.slotConfig.Name == sc.Name })
+		if i >= 0 {
+			s.agents[i].slotConfig = sc
+		} else if err := s.listen(sc); err != nil {
+			return err
+		}
+	}
+	s.slots, s.offline = slots, false
+	return nil
 }
 
 // ykSession holds the shared YubiKey connection state. All Agent instances
 // share a single ykSession so that reconnections are visible across goroutines
 // and the physical smartcard is never accessed concurrently.
 type ykSession struct {
-	yk     *piv.YubiKey
-	mu     *sync.Mutex
-	serial uint32
+	yk         agentToken
+	mu         sync.Mutex
+	closing    bool
+	offline    bool // started without a token; adopt the first one's layout
+	serial     uint32
+	cfg        parsedConfig
+	slots      []slotConfig
+	socketPath string
+	agents     []*Agent
+	listeners  []net.Listener
+	connect    func() (agentToken, error)
+	pinPrompt  func(uint32, int) (string, error)
+	notify     func() error
 }
 
-// Agent services a single PIV slot over its own UNIX socket. Multiple Agents
-// share the same ykSession (and its mutex) to coordinate YubiKey access.
+type agentToken interface {
+	runtimeToken
+	AttestationCertificate() (*x509.Certificate, error)
+	PrivateKey(piv.Slot, crypto.PublicKey, piv.KeyAuth) (crypto.PrivateKey, error)
+	Retries() (int, error)
+	Close() error
+}
+
+func (s *ykSession) setToken(token agentToken) error {
+	serial, err := token.Serial()
+	if err != nil {
+		return fmt.Errorf("cannot identify YubiKey: %w", err)
+	}
+	if serial == 0 {
+		return errors.New("YubiKey has no usable serial")
+	}
+	s.serial = serial
+	if err := validateSlotPurposes(token, s.slots); err != nil {
+		return err
+	}
+	s.yk = token
+	return nil
+}
+
+func (s *ykSession) closeToken() error {
+	defer wslDetachLastConnectedBusID()
+	if s.yk == nil {
+		return nil
+	}
+	token := s.yk
+	s.yk = nil
+	return token.Close()
+}
+
+// Agent services one logical identity over its UNIX socket. A paired identity
+// owns two PIV slots on the same shared YubiKey connection.
 type Agent struct {
 	yks        *ykSession
-	slot       piv.Slot
 	slotConfig slotConfig
 }
 
 var _ agent.ExtendedAgent = &Agent{}
 
 func (a *Agent) serveConn(c net.Conn) {
+	defer c.Close()
 	if err := agent.ServeAgent(a, c); err != io.EOF {
 		log.Println("Agent client connection ended with error:", err)
 	}
 }
 
-func healthy(yk *piv.YubiKey) bool {
+func healthy(yk agentToken) bool {
 	// We can't use Serial because it locks the session on older firmwares, and
 	// can't use Retries because it fails when the session is unlocked.
 	_, err := yk.AttestationCertificate()
@@ -388,35 +527,48 @@ func healthy(yk *piv.YubiKey) bool {
 }
 
 func (a *Agent) ensureYK() error {
-	err := wslFindAndAttachYubiKey()
-	if err != nil {
-		return err
+	if a.yks.closing {
+		return errors.New("agent is stopping")
 	}
 	if a.yks.yk == nil || !healthy(a.yks.yk) {
-		if a.yks.yk != nil {
-			log.Println("Reconnecting to the YubiKey...")
-			a.yks.yk.Close()
-		} else {
-			log.Println("Connecting to the YubiKey...")
-		}
-		yk, err := a.connectToYK()
-		if err != nil {
+		if err := a.yks.reconnect(); err != nil {
 			return err
 		}
-		a.yks.yk = yk
+	}
+	if !slices.Contains(a.yks.slots, a.slotConfig) {
+		// A socket opened at an offline start that the token doesn't have.
+		return errors.New("YubiKey enrollment has no identity for this socket")
 	}
 	return nil
 }
 
-func (a *Agent) connectToYK() (*piv.YubiKey, error) {
-	yk, err := openYK()
-	if err != nil {
-		return nil, err
+func (s *ykSession) reconnect() error {
+	if s.yk != nil {
+		s.closeToken()
 	}
-	// Cache the serial number locally because requesting it on older firmwares
-	// requires switching application, which drops the PIN cache.
-	a.yks.serial, _ = yk.Serial()
-	return yk, nil
+	yk, err := s.connect()
+	if err != nil {
+		return err
+	}
+	if s.offline {
+		err = s.adopt(yk)
+	}
+	if err == nil {
+		err = s.setToken(yk)
+	}
+	if err != nil {
+		yk.Close()
+		return err
+	}
+	slots, err := resolveRuntimeSlots(yk, s.cfg)
+	if err == nil && !slices.Equal(slots, s.slots) {
+		err = errors.New("YubiKey enrollment does not match the daemon's listeners; restart with the intended token")
+	}
+	if err != nil {
+		s.closeToken()
+		return err
+	}
+	return nil
 }
 
 func openYK() (yk *piv.YubiKey, err error) {
@@ -445,22 +597,22 @@ func openYK() (yk *piv.YubiKey, err error) {
 func (a *Agent) Close() error {
 	a.yks.mu.Lock()
 	defer a.yks.mu.Unlock()
-	if a.yks.yk != nil {
-		log.Println("Received HUP, dropping YubiKey transaction...")
-		err := a.yks.yk.Close()
-		a.yks.yk = nil
-		return err
+	return a.yks.closeToken()
+}
+
+// promptPIN uses the same PIN UI for card operations without implying touch.
+func (s *ykSession) promptPIN() (string, error) {
+	retries, _ := s.yk.Retries()
+	if s.pinPrompt != nil {
+		return s.pinPrompt(s.serial, retries)
 	}
-	return nil
+	return getPIN(s.serial, retries)
 }
 
 func (a *Agent) getPIN() (string, error) {
-	r, _ := a.yks.yk.Retries()
-
 	// attempt to remove the notification if there's a PIN prompt and notify again later
 	removeNotification()
-
-	pin, err := getPIN(a.yks.serial, r)
+	pin, err := a.yks.promptPIN()
 
 	// re-notify if a PIN was successfully entered (not cancelled, or errored)
 	if err == nil {
@@ -478,15 +630,11 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	a.yks.mu.Lock()
 	defer a.yks.mu.Unlock()
 
-	if err := wslFindAndAttachYubiKey(); err != nil {
-		return nil, err
-	}
-
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
 
-	pk, err := getPublicKey(a.yks.yk, a.slot)
+	pk, _, err := a.publicKey()
 	if err != nil {
 		return nil, err
 	}
@@ -495,30 +643,6 @@ func (a *Agent) List() ([]*agent.Key, error) {
 		Blob:    pk.Marshal(),
 		Comment: fmt.Sprintf("YubiKey #%d PIV Slot %s", a.yks.serial, slotDisplayName(a.slotConfig)),
 	}}, nil
-}
-
-func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
-	pubKey, err := getCryptoPublicKey(yk, slot)
-	if err != nil {
-		return nil, err
-	}
-	// X25519 keys are not supported by ssh.NewPublicKey; wrap them in our
-	// custom type that uses the ssh-ed25519 wire format.
-	if ecdhPub, ok := pubKey.(*ecdh.PublicKey); ok {
-		return newX25519SSHPublicKey(ecdhPub), nil
-	}
-	switch pubKey.(type) {
-	case *ecdsa.PublicKey:
-	case *rsa.PublicKey:
-	case ed25519.PublicKey:
-	default:
-		return nil, fmt.Errorf("unexpected public key type: %T", pubKey)
-	}
-	pk, err := ssh.NewPublicKey(pubKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to process public key: %w", err)
-	}
-	return pk, nil
 }
 
 func configuredPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) {
@@ -627,39 +751,58 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 	a.yks.mu.Lock()
 	defer a.yks.mu.Unlock()
 
-	if err := wslFindAndAttachYubiKey(); err != nil {
-		return nil, err
-	}
-
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
 
-	s, err := a.signer()
+	pk, _, err := a.publicKey()
 	if err != nil {
 		return nil, err
 	}
-	return []ssh.Signer{s}, nil
+	if _, ok := pk.(*kemPublicKey); ok {
+		return nil, errors.New("KEM identities do not support SSH signatures")
+	}
+	return []ssh.Signer{&agentSigner{agent: a, public: pk}}, nil
 }
 
-func (a *Agent) signer() (*yubiKeySigner, error) {
-	pub, err := getCryptoPublicKey(a.yks.yk, a.slot)
-	if err != nil {
-		return nil, err
+func (a *Agent) privateKey(slot piv.Slot, public crypto.PublicKey) (crypto.PrivateKey, error) {
+	auth := piv.KeyAuth{PINPrompt: a.getPIN}
+	if a.slotConfig.isPaired() || a.slotConfig.isSplit() {
+		// Public key binding has checked the on-card PIN policies.
+		auth.PINPolicy = piv.PINPolicyOnce
 	}
-	priv, err := a.yks.yk.PrivateKey(
-		a.slot,
-		pub,
-		piv.KeyAuth{PINPrompt: a.getPIN},
-	)
+	return a.yks.yk.PrivateKey(slot, public, auth)
+}
+
+func (a *Agent) signer(pk ssh.PublicKey, f *pqIndex) (ssh.AlgorithmSigner, error) {
+	if public, ok := pk.(*compositePublicKey); ok {
+		if f != nil {
+			r, err := a.slotConfig.pqRecord(f)
+			if err != nil {
+				return nil, err
+			}
+			classical, err := a.privateKey(a.slotConfig.Slot, public.classical)
+			if err != nil {
+				return nil, err
+			}
+			return newCompositeSigner(public, &lazyPQSigner{a: a, f: f, r: r, pub: public.pq}, classical)
+		}
+		return a.hardwareSigner(public)
+	}
+	var public crypto.PublicKey
+	switch pk := pk.(type) {
+	case *x25519SSHPublicKey:
+		public = pk.pub
+	case ssh.CryptoPublicKey:
+		public = pk.CryptoPublicKey()
+	default:
+		return nil, fmt.Errorf("key type %s cannot sign", pk.Type())
+	}
+	priv, err := a.privateKey(a.slotConfig.Slot, public)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare private key: %w", err)
 	}
-	s, err := NewSignerFromKey(priv)
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare signer: %w", err)
-	}
-	return s, nil
+	return NewSignerFromKey(priv)
 }
 
 func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
@@ -670,26 +813,42 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	a.yks.mu.Lock()
 	defer a.yks.mu.Unlock()
 
-	if err := wslFindAndAttachYubiKey(); err != nil {
-		return nil, err
-	}
-
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
-	defer wslDetachLastConnectedBusID()
-
-	s, err := a.signer()
-	if err != nil {
-		return nil, err
+	if !a.slotConfig.isSplit() && !a.slotConfig.isPaired() && !hasSplitSlots(a.yks.slots) {
+		defer func() {
+			if wslLastAttachedBusID != "" {
+				a.yks.closeToken()
+			}
+		}()
 	}
 
-	pk, err := getPublicKey(a.yks.yk, a.slot)
+	pk, f, err := a.publicKey()
 	if err != nil {
 		return nil, err
 	}
 	if key == nil || !bytes.Equal(pk.Marshal(), key.Marshal()) {
 		return nil, fmt.Errorf("no private keys match the requested public key")
+	}
+	if public, ok := pk.(*kemPublicKey); ok {
+		req, err := parseKEMRequest(public, data, flags)
+		if err != nil {
+			return nil, err
+		}
+		if !a.slotConfig.isPureSoftwareKEM() {
+			if err := a.showNotification(); err != nil {
+				log.Println("Notify failed:", err)
+			}
+			defer removeNotification()
+		}
+		return a.decapsulate(public, req, f)
+	}
+	if flags&(SignatureFlagMLKEM768|SignatureFlagMLKEM768X25519|SignatureFlagMLKEM768P256|SignatureFlagMLKEM768P384) != 0 {
+		return nil, errors.New("KEM request does not match this identity")
+	}
+	if _, ok := pk.(*compositePublicKey); ok && flags != 0 {
+		return nil, errors.New("composite SSH signatures do not accept operation or RSA flags")
 	}
 
 	alg, peer, err := standaloneSignAlgorithm(pk, data, flags)
@@ -705,6 +864,10 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		return nil, fmt.Errorf("signature requested on slot %s which is configured for encryption only",
 			slotDisplayName(a.slotConfig))
 	}
+	s, err := a.signer(pk, f)
+	if err != nil {
+		return nil, err
+	}
 
 	err = a.showNotification()
 	if err != nil {
@@ -715,7 +878,15 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 
 	log.Printf("Signature requested using key: %s / %s", ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
 	if peer != nil {
-		return s.ecdhPeer(peer)
+		pivSigner, ok := s.(*yubiKeySigner)
+		if !ok {
+			return nil, errors.New("signer does not support standalone ECDH")
+		}
+		return pivSigner.ecdhPeer(peer)
+	}
+	if _, ok := pk.(*compositePublicKey); ok {
+		// A failed half must not repeat a completed touch/signature operation.
+		return s.SignWithAlgorithm(rand.Reader, data, alg)
 	}
 
 	var signature *ssh.Signature
@@ -760,11 +931,54 @@ func standaloneSignAlgorithm(pk ssh.PublicKey, data []byte, flags agent.Signatur
 	return alg, nil, nil
 }
 
+func (a *Agent) pivECDH(slot piv.Slot, public *ecdh.PublicKey) (ecdhKeyAgreement, error) {
+	var pivPublic crypto.PublicKey = public
+	var curve elliptic.Curve
+	switch public.Curve() {
+	case ecdh.P256():
+		curve = elliptic.P256()
+	case ecdh.P384():
+		curve = elliptic.P384()
+	}
+	if curve != nil {
+		x, y := elliptic.Unmarshal(curve, public.Bytes())
+		// piv-go selects its NIST EC private key from an ECDSA public key.
+		pivPublic = &ecdsa.PublicKey{Curve: curve, X: x, Y: y}
+	}
+	key, err := a.privateKey(slot, pivPublic)
+	if err != nil {
+		return nil, err
+	}
+	agreement, ok := key.(ecdhKeyAgreement)
+	if !ok {
+		return nil, fmt.Errorf("PIV key in slot %s does not support ECDH", slot)
+	}
+	return agreement, nil
+}
+
+func (a *Agent) decapsulate(public *kemPublicKey, req kemRequest, f *pqIndex) (*ssh.Signature, error) {
+	if f != nil {
+		r, err := a.slotConfig.pqRecord(f)
+		if err != nil {
+			return nil, err
+		}
+		var agreement ecdhKeyAgreement
+		if public.classical != nil {
+			agreement, err = a.pivECDH(a.slotConfig.Slot, public.classical)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return decapsulateKEM(public, &lazyPQDecapsulator{a: a, f: f, r: r}, agreement, req)
+	}
+	return a.hardwareDecapsulate(public, req)
+}
+
 func (a *Agent) showNotification() error {
-	if a.slotConfig.SkipTouch {
+	if a.slotConfig.SkipTouch || a.yks.notify == nil {
 		return nil
 	}
-	return showNotification()
+	return a.yks.notify()
 }
 
 func (a *Agent) Extension(extensionType string, contents []byte) ([]byte, error) {

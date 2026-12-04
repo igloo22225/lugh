@@ -39,6 +39,39 @@ func marshalPQPublicKey(typ string, pq, classical []byte) []byte {
 	return append(blob, classical...)
 }
 
+// agentSigner routes in-process signers through the same locked request path
+// as socket clients, keeping both operations of a pair on one session.
+type agentSigner struct {
+	agent  *Agent
+	public ssh.PublicKey
+}
+
+func (s *agentSigner) PublicKey() ssh.PublicKey { return s.public }
+
+func (s *agentSigner) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) {
+	return s.agent.Sign(s.public, data)
+}
+
+func (s *agentSigner) SignWithAlgorithm(_ io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	var flags agent.SignatureFlags
+	switch {
+	case algorithm == "" || algorithm == s.public.Type():
+	case s.public.Type() == ssh.KeyAlgoRSA && algorithm == ssh.SigAlgoRSASHA2256:
+		flags = agent.SignatureFlagRsaSha256
+	case s.public.Type() == ssh.KeyAlgoRSA && algorithm == ssh.SigAlgoRSASHA2512:
+		flags = agent.SignatureFlagRsaSha512
+	case s.public.Type() == ssh.KeyAlgoECDSA256 && algorithm == KeyAlgoECDH256:
+		flags = SignatureFlagECDH
+	case s.public.Type() == ssh.KeyAlgoECDSA384 && algorithm == KeyAlgoECDH384:
+		flags = SignatureFlagECDHP384
+	case s.public.Type() == "x25519" && algorithm == KeyAlgoECDHX25519:
+		flags = SignatureFlagX25519ECDH
+	default:
+		return nil, fmt.Errorf("unsupported algorithm %q for %s", algorithm, s.public.Type())
+	}
+	return s.agent.SignWithFlags(s.public, data, flags)
+}
+
 // ssh.Signer interface
 type yubiKeySigner struct {
 	ssh.AlgorithmSigner

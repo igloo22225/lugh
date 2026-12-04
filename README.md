@@ -197,6 +197,8 @@ To alleviate the pain of swapping back and forth, `yubikey-agent` supports ECDH 
 
 Keys must be configured as `ecdh-classical` identities. X25519 keys must be generated as X25519 keys; Yubikey-hosted ED25519 keys cannot be used for ECDH.
 
+ML-KEM identities answer decapsulation requests the same way, with flag `0x10000000` for `mlkem768`, `0x08000000` for `mlkem768x25519`, `0x04000000` for `mlkem768p256`, and `0x02000000` for `mlkem768p384`. Hybrids return both shared secrets; combining them is up to the client.
+
 ### Changing PIN and PUK
 
 Use YubiKey Manager to change the PIN and PUK.
