@@ -34,7 +34,7 @@ import (
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
-	"golang.org/x/crypto/ssh/terminal"
+	"golang.org/x/term"
 )
 
 var existingNotificationChannel chan bool
@@ -196,7 +196,7 @@ func validateSlotPurposes(yk *piv.YubiKey, slots []slotConfig) error {
 }
 
 func runAgent(socketPath string, slots []slotConfig) {
-	if terminal.IsTerminal(int(os.Stdin.Fd())) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
 		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
 		log.Println("Running multiple instances is likely to lead to conflicts.")
 		log.Println("Consider using the launchd or systemd services.")
@@ -665,15 +665,19 @@ var ErrOperationUnsupported = errors.New("operation unsupported")
 func (a *Agent) Add(key agent.AddedKey) error {
 	return ErrOperationUnsupported
 }
+
 func (a *Agent) Remove(key ssh.PublicKey) error {
 	return ErrOperationUnsupported
 }
+
 func (a *Agent) RemoveAll() error {
 	return a.Close()
 }
+
 func (a *Agent) Lock(passphrase []byte) error {
 	return ErrOperationUnsupported
 }
+
 func (a *Agent) Unlock(passphrase []byte) error {
 	return ErrOperationUnsupported
 }
