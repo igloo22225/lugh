@@ -66,6 +66,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\t\tattestation is enabled in the config, attestation strings\n")
 		fmt.Fprintf(os.Stderr, "\t\tare printed alongside each key.\n")
 		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "  Verify attestations offline:\n")
+		fmt.Fprintf(os.Stderr, "\tyubikey-agent -config CONFIG -verify-attestation PAIRS -public-keys KEYS\n")
+		fmt.Fprintf(os.Stderr, "\t\tCheck certificate pairs against OpenSSH public keys, one entry per line.\n")
+		fmt.Fprintf(os.Stderr, "\t\tRequires attestation: true in CONFIG. Does not check a trusted root.\n")
+		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Agent:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH\n")
 		fmt.Fprintf(os.Stderr, "\t\tRun the agent with a single socket at PATH, using the\n")
@@ -99,12 +104,27 @@ func main() {
 	setupSlot := flag.String("slot", "", "setup: PIV slot to configure (Authentication, Signature, KeyManagement, CardAuthentication, or retired slot 82-95)")
 	touchFlag := flag.String("touch", "always", `setup: touch policy for generated keys ("always", "never", or "cached")`)
 	dumpFlag := flag.Bool("dump", false, "dump: show all public keys on the connected YubiKey")
+	verifyPath := flag.String("verify-attestation", "", "verify: path to attestation certificate pairs")
+	publicKeysPath := flag.String("public-keys", "", "verify: path to OpenSSH public keys")
 	quietFlag := flag.Bool("q", false, "quiet: Don't send beep on alert.")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
 		flag.Usage()
 		os.Exit(1)
+	}
+
+	visited := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	verifyRequested := visited["verify-attestation"] || visited["public-keys"]
+	if verifyRequested {
+		log.SetFlags(0)
+		if *verifyPath == "" || *publicKeysPath == "" {
+			log.Fatal("-verify-attestation and -public-keys must be used together")
+		}
+		if *setupFlag || *dumpFlag || visited["l"] || visited["slot"] || visited["touch"] || visited["really-delete-all-piv-keys"] {
+			log.Fatal("attestation verification cannot be combined with agent, dump, or setup options")
+		}
 	}
 
 	if *quietFlag {
@@ -120,6 +140,16 @@ func main() {
 		if err != nil {
 			log.Fatalln("Failed to load config:", err)
 		}
+	}
+
+	if verifyRequested {
+		if !cfg.Attestation {
+			log.Fatal("attestation verification requires attestation: true in the config")
+		}
+		if err := verifyAttestations(*verifyPath, *publicKeysPath, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	if *dumpFlag {

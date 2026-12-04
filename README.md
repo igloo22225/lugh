@@ -171,10 +171,14 @@ The public key of the attestation certificate is the same public key provided by
 Key attestation is toggled in the optional agent config:
 
 ```
-# attestation: when true, attestation certificates are printed during key generation (-setup) and when dumping keys (-dump). The attestation string
-# contains the base64-encoded attestation and intermediate certificates separated by a pipe (|). These certificates can be used to verify whether
-# a paticular public key was generated on Yubikey hardware and the relevant key policies. Default: false.
-- attestation: false
+# When true, attestation certificates are printed during -setup and -dump. Default: false.
+- attestation: true
+```
+
+With that config, you can also check attestations for standard OpenSSH keys offline. Put one `leaf|intermediate` pair per line in `pairs.txt` and the matching public keys in `keys.pub`. This checks each leaf against its intermediate and key, but not the intermediate against Yubico's root.
+
+```
+yubikey-agent -config config.yaml -verify-attestation pairs.txt -public-keys keys.pub
 ```
 
 ### Manual setup and technical details
