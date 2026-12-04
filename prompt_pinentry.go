@@ -12,7 +12,6 @@ package main
 import (
 	"fmt"
 	"os/exec"
-	"strings"
 
 	"github.com/twpayne/go-pinentry-minimal/pinentry"
 )
@@ -27,9 +26,9 @@ func getPIN(serial uint32, retries int) (string, error) {
 	client, err := pinentry.NewClient(
 		pinentry.WithBinaryNameFromGnuPGAgentConf(),
 		pinentry.WithGPGTTY(),
-		pinentry.WithTitle("yubikey-agent PIN Prompt"),
-		pinentry.WithDesc(fmt.Sprintf("YubiKey serial number: %d (%d tries remaining)", serial, retries)),
-		pinentry.WithPrompt("Please enter your PIN:"),
+		pinentry.WithTitle("🔢 YubiKey PIN"),
+		pinentry.WithDesc(fmt.Sprintf("🔢 Unlock YubiKey %d (%d tries remaining).", serial, retries)),
+		pinentry.WithPrompt("YubiKey PIN:"),
 		// Enable opt-in external PIN caching (in the OS keychain).
 		// https://gist.github.com/mdeguzis/05d1f284f931223624834788da045c65#file-info-pinentry-L324
 		pinentry.WithOption(pinentry.OptionAllowExternalPasswordCache),
@@ -49,7 +48,7 @@ func getPINWSL(powershell string, serial uint32, retries int) (string, error) {
 Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'yubikey-agent PIN prompt'
+$form.Text = '🔢 YubiKey PIN'
 $form.Size = New-Object System.Drawing.Size(340,180)
 $form.StartPosition = 'CenterScreen'
 $form.MaximizeBox = 0;
@@ -81,7 +80,7 @@ $form.Controls.Add($label)
 $label = New-Object System.Windows.Forms.Label
 $label.Location = New-Object System.Drawing.Point(10,40)
 $label.Size = New-Object System.Drawing.Size(300,20)
-$label.Text = 'Please enter your PIN:'
+$label.Text = '🔢 Enter the PIN that unlocks your YubiKey:'
 $form.Controls.Add($label)
 
 $textBox = New-Object System.Windows.Forms.TextBox
@@ -98,8 +97,9 @@ $form.Add_Shown({$textBox.Select()})
 $result = $form.ShowDialog()
 if ($result -eq [System.Windows.Forms.DialogResult]::OK)
 {
-    $x = $textBox.Text
-    $x
+    $pin = [System.Text.Encoding]::UTF8.GetBytes($textBox.Text)
+    [Console]::OpenStandardOutput().Write($pin, 0, $pin.Length)
+    [Array]::Clear($pin, 0, $pin.Length)
 }
 else
 {
@@ -111,5 +111,5 @@ else
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(pin)), nil
+	return string(pin), nil
 }

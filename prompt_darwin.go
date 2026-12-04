@@ -20,9 +20,9 @@ app.includeStandardAdditions = true
 app.displayDialog(
 	"YubiKey serial number: {{ .Serial }} " +
 	"({{ .Tries }} tries remaining)\n\n" +
-	"Please enter your PIN:", {
+	"🔢 Enter the PIN that unlocks your YubiKey:", {
     defaultAnswer: "",
-	withTitle: "yubikey-agent PIN prompt",
+	withTitle: "🔢 YubiKey PIN",
     buttons: ["Cancel", "OK"],
     defaultButton: "OK",
 	cancelButton: "Cancel",
