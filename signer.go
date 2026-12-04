@@ -19,10 +19,13 @@ const (
 	SignatureFlagECDH agent.SignatureFlags = 0x40000000
 	// SignatureFlagX25519ECDH requests ECDH using an X25519 key.
 	SignatureFlagX25519ECDH agent.SignatureFlags = 0x20000000
+	// SignatureFlagECDHP384 requests ECDH using a P-384 key.
+	SignatureFlagECDHP384 agent.SignatureFlags = 0x01000000
 )
 
 const (
 	KeyAlgoECDH256    = "ecdh-sha2-nistp256"
+	KeyAlgoECDH384    = "ecdh-sha2-nistp384"
 	KeyAlgoECDHX25519 = "ecdh-x25519"
 )
 
@@ -50,52 +53,6 @@ func (s *yubiKeySigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error
 	return s.AlgorithmSigner.Sign(rand, data)
 }
 
-func (s *yubiKeySigner) ecdhP256(data []byte) (*ssh.Signature, error) {
-	curve := ecdh.P256()
-	peer, err := curve.NewPublicKey(data)
-	if err != nil {
-		return nil, err
-	}
-
-	ecdsaKey, ok := s.PrivateKey.(*piv.ECDSAPrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("ECDH P-256 requested but private key is %T", s.PrivateKey)
-	}
-	secret, err := ecdsaKey.ECDH(peer)
-	if err != nil {
-		return nil, err
-	}
-
-	// Encode as an SSH string per RFC 4251 section 5.
-	var bigEndianLen [4]byte
-	binary.BigEndian.PutUint32(bigEndianLen[:], uint32(len(secret)))
-	blob := append(bigEndianLen[:], secret...)
-
-	return &ssh.Signature{Format: KeyAlgoECDH256, Blob: blob}, nil
-}
-
-func (s *yubiKeySigner) ecdhX25519(data []byte) (*ssh.Signature, error) {
-	peer, err := ecdh.X25519().NewPublicKey(data)
-	if err != nil {
-		return nil, err
-	}
-
-	x25519Key, ok := s.PrivateKey.(*piv.X25519PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("ECDH X25519 requested but private key is %T", s.PrivateKey)
-	}
-	secret, err := x25519Key.ECDH(peer)
-	if err != nil {
-		return nil, err
-	}
-
-	var bigEndianLen [4]byte
-	binary.BigEndian.PutUint32(bigEndianLen[:], uint32(len(secret)))
-	blob := append(bigEndianLen[:], secret...)
-
-	return &ssh.Signature{Format: KeyAlgoECDHX25519, Blob: blob}, nil
-}
-
 func parseECDHPeer(curve ecdh.Curve, data []byte) (*ecdh.PublicKey, error) {
 	peer, err := curve.NewPublicKey(data)
 	if err != nil {
@@ -110,12 +67,66 @@ func parseECDHPeer(curve ecdh.Curve, data []byte) (*ecdh.PublicKey, error) {
 	return peer, nil
 }
 
+func standaloneECDH(agreement ecdhKeyAgreement, peer *ecdh.PublicKey) (*ssh.Signature, error) {
+	curve := peer.Curve()
+	var format string
+	var secretSize int
+	switch curve {
+	case ecdh.P256():
+		format, secretSize = KeyAlgoECDH256, 32
+	case ecdh.P384():
+		format, secretSize = KeyAlgoECDH384, 48
+	case ecdh.X25519():
+		format, secretSize = KeyAlgoECDHX25519, 32
+	default:
+		return nil, errors.New("unsupported ECDH curve")
+	}
+	secret, err := agreement.ECDH(peer)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(secret)
+	if len(secret) != secretSize {
+		return nil, fmt.Errorf("invalid %s shared secret length %d", format, len(secret))
+	}
+	if curve == ecdh.X25519() {
+		var zero [32]byte
+		if subtle.ConstantTimeCompare(secret, zero[:]) == 1 {
+			return nil, errors.New("invalid all-zero X25519 shared secret")
+		}
+	}
+	blob := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(secret)), uint32(len(secret)))
+	blob = append(blob, secret...)
+	return &ssh.Signature{Format: format, Blob: blob}, nil
+}
+
+func (s *yubiKeySigner) ecdh(data []byte, curve ecdh.Curve, keyType string) (*ssh.Signature, error) {
+	if s.PublicKey().Type() != keyType {
+		return nil, fmt.Errorf("ECDH requested for %s key but private key uses %s", keyType, s.PublicKey().Type())
+	}
+	peer, err := parseECDHPeer(curve, data)
+	if err != nil {
+		return nil, err
+	}
+	return s.ecdhPeer(peer)
+}
+
+func (s *yubiKeySigner) ecdhPeer(peer *ecdh.PublicKey) (*ssh.Signature, error) {
+	agreement, ok := s.PrivateKey.(ecdhKeyAgreement)
+	if !ok {
+		return nil, fmt.Errorf("private key %T does not support ECDH", s.PrivateKey)
+	}
+	return standaloneECDH(agreement, peer)
+}
+
 func (s *yubiKeySigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
 	switch algorithm {
 	case KeyAlgoECDH256:
-		return s.ecdhP256(data)
+		return s.ecdh(data, ecdh.P256(), ssh.KeyAlgoECDSA256)
+	case KeyAlgoECDH384:
+		return s.ecdh(data, ecdh.P384(), ssh.KeyAlgoECDSA384)
 	case KeyAlgoECDHX25519:
-		return s.ecdhX25519(data)
+		return s.ecdh(data, ecdh.X25519(), "x25519")
 	}
 	return s.AlgorithmSigner.SignWithAlgorithm(rand, data, algorithm)
 }

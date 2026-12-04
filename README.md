@@ -133,7 +133,7 @@ This does not affect the FIDO2 functionality.
 
 While the agent is active, `yubikey-agent` holds a persistent transaction, necessitating that it be temporarily disabled for other applications (ex. [age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey)) to function as expected.
 
-To alleviate the pain of swapping back and forth, `yubikey-agent` supports ECDH requests in additional to traditional SSH socket operations. For ECDH using NIST P-256, requests should be sent using SSH agent flag `0x40000000`, while X25519 requests should be sent using flag `0x20000000`. 
+To alleviate the pain of swapping back and forth, `yubikey-agent` supports ECDH requests in additional to traditional SSH socket operations. For ECDH using NIST P-256, requests should be sent using SSH agent flag `0x40000000`, while X25519 requests should be sent using flag `0x20000000`, and P-384 requests using `0x01000000`.
 
 Keys must be configured as encryption keys in the PIV configuration. X25519 keys must be generated as X25519 keys; Yubikey-hosted ED25519 keys cannot be used for ECDH.
 

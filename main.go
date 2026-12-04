@@ -194,17 +194,17 @@ func validateSlotPurposes(yk *piv.YubiKey, slots []slotConfig) error {
 		case PurposeEncryption:
 			switch p := pub.(type) {
 			case *ecdsa.PublicKey:
-				if p.Curve != elliptic.P256() {
-					return fmt.Errorf("slot %s is configured for encryption but contains an ECDSA key on curve %s (only NIST P-256 and X25519 are supported)",
-						slotDisplayName(sc), p.Curve.Params().Name)
+				if p == nil || (p.Curve != elliptic.P256() && p.Curve != elliptic.P384()) {
+					return fmt.Errorf("slot %s is configured for encryption but contains an unsupported ECDSA key (only NIST P-256, P-384, and X25519 are supported)",
+						slotDisplayName(sc))
 				}
 			case *ecdh.PublicKey:
-				if p.Curve() != ecdh.X25519() {
-					return fmt.Errorf("slot %s is configured for encryption but contains an ECDH key (only NIST P-256 and X25519 are supported)",
+				if p == nil || p.Curve() != ecdh.X25519() {
+					return fmt.Errorf("slot %s is configured for encryption but contains an unsupported ECDH key (only NIST P-256, P-384, and X25519 are supported)",
 						slotDisplayName(sc))
 				}
 			default:
-				return fmt.Errorf("slot %s is configured for encryption but contains a %T key (expected ECDSA P-256 or X25519)",
+				return fmt.Errorf("slot %s is configured for encryption but contains a %T key (expected ECDSA P-256, P-384, or X25519)",
 					slotDisplayName(sc), pub)
 			}
 		default:
@@ -533,23 +533,20 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(pk.Marshal(), key.Marshal()) {
+	if key == nil || !bytes.Equal(pk.Marshal(), key.Marshal()) {
 		return nil, fmt.Errorf("no private keys match the requested public key")
 	}
 
-	ecdhP256 := flags&SignatureFlagECDH != 0
-	ecdhX25519 := flags&SignatureFlagX25519ECDH != 0
-	isECDH := ecdhP256 || ecdhX25519
-
-	if ecdhP256 && ecdhX25519 {
-		return nil, errors.New("cannot set both ECDH and X25519 ECDH flags")
+	alg, peer, err := standaloneSignAlgorithm(pk, data, flags)
+	if err != nil {
+		return nil, err
 	}
 
-	if isECDH && a.slotConfig.Purpose != PurposeEncryption {
+	if peer != nil && a.slotConfig.Purpose != PurposeEncryption {
 		return nil, fmt.Errorf("ECDH requested on slot %s which is configured for %s, not encryption",
 			slotDisplayName(a.slotConfig), a.slotConfig.Purpose)
 	}
-	if !isECDH && a.slotConfig.Purpose == PurposeEncryption {
+	if peer == nil && a.slotConfig.Purpose == PurposeEncryption {
 		return nil, fmt.Errorf("signature requested on slot %s which is configured for encryption only",
 			slotDisplayName(a.slotConfig))
 	}
@@ -561,19 +558,10 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	}
 	defer removeNotification()
 
-	alg := key.Type()
-	switch {
-	case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha256 != 0:
-		alg = ssh.SigAlgoRSASHA2256
-	case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha512 != 0:
-		alg = ssh.SigAlgoRSASHA2512
-	case alg == ssh.KeyAlgoECDSA256 && ecdhP256:
-		alg = KeyAlgoECDH256
-	case alg == "x25519" && ecdhX25519:
-		alg = KeyAlgoECDHX25519
-	}
-
 	log.Printf("Signature requested using key: %s / %s", ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
+	if peer != nil {
+		return s.ecdhPeer(peer)
+	}
 
 	var signature *ssh.Signature
 	for {
@@ -583,6 +571,38 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		}
 	}
 	return signature, err
+}
+
+// standaloneSignAlgorithm rejects ambiguous flags, wrong key types and malformed
+// ECDH peers before preparing or invoking the card's private key.
+func standaloneSignAlgorithm(pk ssh.PublicKey, data []byte, flags agent.SignatureFlags) (string, *ecdh.PublicKey, error) {
+	alg := pk.Type()
+	var curve ecdh.Curve
+	var expected string
+	switch flags {
+	case 0:
+		return alg, nil, nil
+	case agent.SignatureFlagRsaSha256:
+		expected, alg = ssh.KeyAlgoRSA, ssh.SigAlgoRSASHA2256
+	case agent.SignatureFlagRsaSha512:
+		expected, alg = ssh.KeyAlgoRSA, ssh.SigAlgoRSASHA2512
+	case SignatureFlagECDH:
+		expected, alg, curve = ssh.KeyAlgoECDSA256, KeyAlgoECDH256, ecdh.P256()
+	case SignatureFlagECDHP384:
+		expected, alg, curve = ssh.KeyAlgoECDSA384, KeyAlgoECDH384, ecdh.P384()
+	case SignatureFlagX25519ECDH:
+		expected, alg, curve = "x25519", KeyAlgoECDHX25519, ecdh.X25519()
+	default:
+		return "", nil, fmt.Errorf("unsupported or combined signature flags %#x", flags)
+	}
+	if pk.Type() != expected {
+		return "", nil, fmt.Errorf("operation flags %#x require a %s key, not %s", flags, expected, pk.Type())
+	}
+	if curve != nil {
+		peer, err := parseECDHPeer(curve, data)
+		return alg, peer, err
+	}
+	return alg, nil, nil
 }
 
 func (a *Agent) showNotification() error {
