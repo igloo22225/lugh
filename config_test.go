@@ -105,7 +105,9 @@ func TestBundledConfigs(t *testing.T) {
 	for _, path := range []string{
 		"config_default.yaml",
 		"config_example.yaml",
+		"config_example_hardware.yaml",
 		"config_test.yaml",
+		"config_test_hardware.yaml",
 	} {
 		t.Run(path, func(t *testing.T) {
 			cfg, err := loadConfig(path)

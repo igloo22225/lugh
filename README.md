@@ -118,6 +118,20 @@ This is what `make` builds. The classical key is generated on the YubiKey, as al
 
 Everything the agent needs is stored on the YubiKey, so to use it on another machine, just plug it in.
 
+### Hardware mode (beta)
+
+```
+make hardware
+```
+
+This build also applies [beta-piv.patch](contrib/piv-object-overlay/beta-piv.patch) to the temporary `piv-go` copy (it needs Git) and keeps the post-quantum key on the YubiKey, so it can't be copied. It only does that on compatible non-FIPS development YubiKeys with firmware 6 or later, which are not generally available. Test it with `go run ./contrib/piv-object-overlay -hardware test ./...`.
+
+Moving from software to hardware mode should feel like a hardware upgrade. The commands, config files, and socket names are the same, and the hardware build keeps serving software enrollments. On a fresh firmware 6 YubiKey, `-setup` puts ML-DSA-44 in the Signature slot (`9c`) and Ed25519 in Authentication (`9a`), still one identity on the base socket. Setup never moves an enrolled key between software and hardware, so you'll get a new public key to add to your servers, just like with a new YubiKey.
+
+With a config, setup picks a free standard slot for the post-quantum half of `ssh-mldsa44-ed25519`, `mlkem768x25519`, and `mlkem768` identities, and falls back to software if there isn't one. Set `pq-slot` on an identity to require hardware in that slot, or `auto-pq: false` to turn automatic placement off. See [config_example_hardware.yaml](config_example_hardware.yaml).
+
+Some development YubiKeys report firmware version `0.0.1`. Only the `make hardware` build can resolve the real version, so use that binary with them.
+
 ## Advanced topics
 
 ### Coexisting with other `ssh-agent`s

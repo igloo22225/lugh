@@ -1,0 +1,20 @@
+# Works with both make and make hardware. With make hardware on a compatible
+# non-FIPS development YubiKey with firmware 6+, setup places the PQ halves
+# on the YubiKey; otherwise they stay in software. Review the setup diff
+# before approving changes.
+# Automatic placement skips retired PIV slots 82–95 (used by age-plugin-yubikey).
+# If no suitable PQ slot is free, setup can use software. To require hardware
+# (make hardware only), uncomment the explicit pq-slot entries after checking
+# those slots are free.
+attestation: false
+auto-pq: true # The default; shown here to make the placement policy explicit.
+
+identities:
+  - name: "" # Use the base SSH agent socket.
+    algorithm: ssh-mldsa44-ed25519
+    piv-slot: "9a" # Ed25519 in Authentication.
+    # pq-slot: "9c" # Require ML-DSA-44 in Signature.
+  - name: kem
+    algorithm: mlkem768x25519
+    piv-slot: "9d" # X25519 in Key Management.
+    # pq-slot: "9e" # Require ML-KEM-768 in Card Authentication.

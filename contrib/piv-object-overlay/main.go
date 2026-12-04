@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file.
 
 // piv-object-overlay stages the pinned piv-go dependency and adds the agent's
-// PIV object methods.
+// PIV object methods. The optional beta build also patches in native PQ.
 package main
 
 import (
@@ -29,6 +29,9 @@ const (
 //go:embed object.go.txt
 var objectSource []byte
 
+//go:embed beta-piv.patch
+var betaPatch string
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		var exit *exec.ExitError
@@ -42,6 +45,7 @@ func main() {
 
 func run(args []string) error {
 	flags := flag.NewFlagSet("piv-object-overlay", flag.ContinueOnError)
+	hardware := flags.Bool("hardware", false, "enable the beta PIV provider (requires Git)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -50,12 +54,12 @@ func run(args []string) error {
 	}
 	args = flags.Args()
 	if len(args) == 0 || (args[0] != "build" && args[0] != "test" && args[0] != "run") {
-		return errors.New("usage: go run ./contrib/piv-object-overlay {build|test|run} [go arguments]")
+		return errors.New("usage: go run ./contrib/piv-object-overlay [-hardware] {build|test|run} [go arguments]")
 	}
 	for _, arg := range args[1:] {
 		name, _, _ := strings.Cut(arg, "=")
 		switch name {
-		case "-mod", "-modfile", "-overlay", "--mod", "--modfile", "--overlay":
+		case "-mod", "-modfile", "-overlay", "-tags", "--mod", "--modfile", "--overlay", "--tags":
 			return fmt.Errorf("%s is managed by the build wrapper", name)
 		}
 	}
@@ -105,6 +109,13 @@ func run(args []string) error {
 	if err := os.CopyFS(source, os.DirFS(downloaded.Dir)); err != nil {
 		return fmt.Errorf("stage piv-go outside the module cache: %w", err)
 	}
+	if *hardware {
+		cmd := exec.Command("git", "apply", "--whitespace=nowarn", "-")
+		cmd.Dir, cmd.Stdin, cmd.Stderr = source, strings.NewReader(betaPatch), os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("applying beta piv-go patch: %w", err)
+		}
+	}
 	file, err := os.OpenFile(filepath.Join(source, "piv", "agent_object_overlay.go"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -117,6 +128,9 @@ func run(args []string) error {
 		return err
 	}
 	command := []string{args[0], modFlag, "-mod=readonly"}
+	if *hardware {
+		command = append(command, "-tags=pivpqc")
+	}
 	cmd := goCommand(append(command, args[1:]...)...)
 	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
 	// Pass interrupts to go and wait for it, so the deferred cleanup runs.
