@@ -124,7 +124,7 @@ func slotOccupied(yk *piv.YubiKey, slot piv.Slot) bool {
 	// (X25519). KeyInfo requires firmware >= 5.3.0; only attempt this on
 	// firmware that could support X25519 (>= 5.7.0) to avoid confusing
 	// errors on older devices.
-	if supportsEd25519(yk) {
+	if supportsEd25519(yk.Version()) {
 		if ki, err := yk.KeyInfo(slot); err == nil && ki.PublicKey != nil {
 			return true
 		}
@@ -166,7 +166,7 @@ func runSetupSlots(yk *piv.YubiKey, slots []slotConfig, forceOverwrite bool, att
 	}
 
 	sigAlgorithm := piv.AlgorithmEC256
-	if supportsEd25519(yk) {
+	if supportsEd25519(yk.Version()) {
 		sigAlgorithm = piv.AlgorithmEd25519
 		log.Println("ℹ️  Using Ed25519 for signature slots, x25519 for encryption slots (firmware >= 5.7.0)")
 	} else {
@@ -192,6 +192,38 @@ func runSetupSlots(yk *piv.YubiKey, slots []slotConfig, forceOverwrite bool, att
 	fmt.Println(`set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
 	fmt.Println("")
 	fmt.Println("💭 Remember: everything breaks, have a backup plan for when this YubiKey does.")
+}
+
+// PIV attestation can identify a FIPS model for PIN/PUK length checks.
+// It does not report which algorithms the card currently accepts.
+func hasFIPSFormfactor(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal([]int{1, 3, 6, 1, 4, 1, 41482, 3, 9}) && len(ext.Value) == 1 {
+			switch piv.Formfactor(ext.Value[0]) {
+			case piv.FormfactorUSBAKeychainFIPS, piv.FormfactorUSBANanoFIPS,
+				piv.FormfactorUSBCKeychainFIPS, piv.FormfactorUSBCNanoFIPS,
+				piv.FormfactorUSBCLightningKeychainFIPS:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasFIPSAttestation(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	// The factory F9 certificate can carry a dedicated FIPS extension.
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal([]int{1, 3, 6, 1, 4, 1, 41482, 3, 10}) {
+			return true
+		}
+	}
+	return hasFIPSFormfactor(cert)
 }
 
 // deriveSetupPQRecord uses the same derivation for newly generated and
@@ -314,7 +346,7 @@ func setupPINAndManagementKey(yk *piv.YubiKey) []byte {
 }
 
 func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, algorithm piv.Algorithm, attestation bool, touchPolicy piv.TouchPolicy) {
-	if sc.Purpose == PurposeEncryption && supportsEd25519(yk) {
+	if sc.Purpose == PurposeEncryption && supportsEd25519(yk.Version()) {
 		algorithm = piv.AlgorithmX25519
 	}
 	if sc.SkipTouch {
@@ -395,8 +427,7 @@ func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, a
 	}
 }
 
-func supportsEd25519(yk *piv.YubiKey) bool {
-	v := yk.Version()
+func supportsEd25519(v piv.Version) bool {
 	return v.Major > 5 || (v.Major == 5 && v.Minor >= 7)
 }
 

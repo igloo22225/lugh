@@ -117,19 +117,37 @@ Host *
     IdentityAgent /usr/local/var/run/yubikey-agent.sock
 ```
 
-### Multiple PIV Keys
+### Configuration and multiple identities
 
-Yubikeys contain at least 4 keyslots, with keys on firmware >= 4.0 having 24 keyslots. Keyslots are configured in the optional configuration file:
+Yubikeys contain at least 4 keyslots, with keys on firmware >= 4.0 having 24 keyslots. Identities are configured in the optional configuration file, passed with `-config` to both `-setup` and the agent:
 
 ```
-- keyslots:
-  - Authentication:
-    - name: "main"
-    - purpose: "signature"
+attestation: false
+identities:
+  - name: ""
+    algorithm: ssh-mldsa44-ed25519
+    piv-slot: "9a"
+  - name: classic
+    algorithm: ssh-classical
+    piv-slot: "9c"
+  - name: kem
+    algorithm: mlkem768x25519
+    piv-slot: "9d"
 ```
-Keyslots may be used for one of two types of keys: signature, primarily used for SSH, and ECDH, used for seperate applications (ex. age).
 
-If multiple keyslots are used, the configured socket path will be treated as a prefix rather than as a specific path. For example, given `-l /opt/homebrew/var/run/yubikey-agent`, the agent would place the main socket in `/opt/homebrew/var/run/yubikey-agent-main`.
+`algorithm` is one of:
+
+* `ssh-classical`: a classical SSH key, as in original yubikey-agent.
+* `ssh-mldsa44-ed25519` or `ssh-mldsa87-p384`: a hybrid post-quantum SSH key.
+* `ecdh-classical`: a classical key-agreement key (see [ECDH](#ecdh)).
+* `mlkem768x25519`, `mlkem768p384`, or `mlkem768p256`: hybrid post-quantum encryption keys, ML-KEM-768 paired with X25519, P-384, or P-256. `mlkem768p256` is the one [age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey) can also use.
+* `mlkem768`: a pure ML-KEM-768 encryption key. It has no `piv-slot`, needs the PIN but no touch, and you can have only one.
+
+`piv-slot` is the slot for the classical key: `9a`, `9c`, `9d`, `9e`, or a retired slot `82` to `95` (quote them). Hybrids use it for their classical half. `pq-slot` (hardware mode only) puts the post-quantum half in a second slot; `mlkem768p256` doesn't take one and always keeps it in software. `skip-touch: true` generates a classical key that doesn't need a touch and silences its notifications; existing keys keep their touch policy. `requires` (`pre57`, `ed25519`, `x25519`, `fips`, or `native-pq`) limits an identity to matching YubiKeys, so one file can serve several models. With `requires`, the YubiKey must be plugged in when the agent starts.
+
+Each identity gets its own socket: with `-l /opt/homebrew/var/run/yubikey-agent` and `name: main`, the socket is `/opt/homebrew/var/run/yubikey-agent-main`. `name: ""` uses the path itself, and omitting `name` uses the slot name (`Authentication`, `Signature`, ...). See [config_example.yaml](config_example.yaml).
+
+The old `keyslots` config format is no longer accepted. Translate entries to `ssh-classical` or `ecdh-classical`, keeping the slot and name.
 
 ### Conflicts with `gpg-agent` and Yubikey Manager
 
@@ -149,7 +167,7 @@ While the agent is active, `yubikey-agent` holds a persistent transaction, neces
 
 To alleviate the pain of swapping back and forth, `yubikey-agent` supports ECDH requests in additional to traditional SSH socket operations. For ECDH using NIST P-256, requests should be sent using SSH agent flag `0x40000000`, while X25519 requests should be sent using flag `0x20000000`, and P-384 requests using `0x01000000`.
 
-Keys must be configured as encryption keys in the PIV configuration. X25519 keys must be generated as X25519 keys; Yubikey-hosted ED25519 keys cannot be used for ECDH.
+Keys must be configured as `ecdh-classical` identities. X25519 keys must be generated as X25519 keys; Yubikey-hosted ED25519 keys cannot be used for ECDH.
 
 ### Changing PIN and PUK
 
@@ -186,7 +204,7 @@ Key attestation is toggled in the optional agent config:
 
 ```
 # When true, attestation certificates are printed during -setup and -dump. Default: false.
-- attestation: true
+attestation: true
 ```
 
 With that config, you can also check attestations for standard OpenSSH keys offline. Put one `leaf|intermediate` pair per line in `pairs.txt` and the matching public keys in `keys.pub`. This checks each leaf against its intermediate and key, but not the intermediate against Yubico's root.

@@ -1,0 +1,4 @@
+# Same as setup without a config: PQ SSH signing on the base socket, no KEM.
+# Fresh tokens use 9a; the compatible beta hardware profile also uses 9c.
+# Firmware 4.3–5.6 uses ssh-mldsa87-p384; existing enrollments are preserved.
+attestation: false

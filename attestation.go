@@ -23,6 +23,10 @@ func generateValidationCert(yk *piv.YubiKey, slot piv.Slot) string {
 		base64.StdEncoding.EncodeToString(intermediate.Raw))
 }
 
+func supportsSlotAttestation(v piv.Version) bool {
+	return v.Major > 4 || (v.Major == 4 && v.Minor >= 3)
+}
+
 func printKeys(yk *piv.YubiKey, slots []slotConfig, includeAttestations bool) {
 	for _, sc := range slots {
 		name := slotDisplayName(sc)

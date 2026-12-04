@@ -54,7 +54,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\t\t  cached  - require a touch, then cache for 15 seconds\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -config CONFIG\n")
-		fmt.Fprintf(os.Stderr, "\t\tGenerate keys for all slots defined in the config file.\n")
+		fmt.Fprintf(os.Stderr, "\t\tProvision the identities defined in the config file.\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Dump:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -dump\n")
@@ -62,7 +62,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\t\tdefined in the config (or the Authentication slot by default).\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -dump -config CONFIG\n")
-		fmt.Fprintf(os.Stderr, "\t\tShow all public keys for slots in the config file. If\n")
+		fmt.Fprintf(os.Stderr, "\t\tShow public keys for identities in the config file. If\n")
 		fmt.Fprintf(os.Stderr, "\t\tattestation is enabled in the config, attestation strings\n")
 		fmt.Fprintf(os.Stderr, "\t\tare printed alongside each key.\n")
 		fmt.Fprintf(os.Stderr, "\n")
@@ -77,11 +77,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\t\tAuthentication slot (9a). This is the default behavior.\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH -config CONFIG\n")
-		fmt.Fprintf(os.Stderr, "\t\tRun the agent with multiple sockets, one per slot defined\n")
-		fmt.Fprintf(os.Stderr, "\t\tin the config file. PATH is used as a base: each named slot\n")
-		fmt.Fprintf(os.Stderr, "\t\tproduces PATH-<name> (e.g. -l /tmp/agent.sock with a slot\n")
-		fmt.Fprintf(os.Stderr, "\t\tnamed \"main\" creates /tmp/agent.sock-main). A slot with an\n")
-		fmt.Fprintf(os.Stderr, "\t\tempty name (\"\") uses PATH as-is, with no suffix.\n")
+		fmt.Fprintf(os.Stderr, "\t\tRun one socket per identity; paired classical slots are components only.\n")
+		fmt.Fprintf(os.Stderr, "\t\tPATH is used as a base: each named identity\n")
+		fmt.Fprintf(os.Stderr, "\t\tproduces PATH-<name> (e.g. -l /tmp/agent.sock with an identity\n")
+		fmt.Fprintf(os.Stderr, "\t\tnamed \"main\" creates /tmp/agent.sock-main). Use name: \"\"\n")
+		fmt.Fprintf(os.Stderr, "\t\tfor PATH itself; omitting name uses the slot name or mlkem768 for software-only KEM.\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Quiet:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -q\n")
@@ -167,7 +167,7 @@ func main() {
 			runReset(yk)
 		}
 		if *setupSlot != "" {
-			sc, err := slotForSetup(*setupSlot)
+			sc, err := slotForSetup(*setupSlot, cfg.Slots)
 			if err != nil {
 				log.Fatalln(err)
 			}
@@ -454,7 +454,7 @@ func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
 func getCryptoPublicKey(yk *piv.YubiKey, slot piv.Slot) (crypto.PublicKey, error) {
 	cert, err := yk.Certificate(slot)
 	if err != nil {
-		if supportsEd25519(yk) {
+		if supportsEd25519(yk.Version()) {
 			// KeyInfo is only available on firmware >= 5.3.0
 			// We only need to call this to check for x25519 keys due to them lacking certificates
 			// Thus, we'll only call it if there's a chance it could be an x25519 key

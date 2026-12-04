@@ -1,50 +1,45 @@
-# Multiple distinct keys can be held on a Yubikey in PIV mode. One socket will be created for each keyslot. 
-# It's a bad idea to do this if you use the PIV slots for their intended purposes (i.e. don't do this except on a PIV device you will only use for yubikey-agent).
-- keyslots:
-  # Slot 9A: PIV Authentication
-  # On a config-less installation, this slot will be used
-  - Authentication:
-    # Keyslots are allocated a name which will be used as a socket suffix.
-    - name: "main"
-    # Keyslots may have one of two purposes: signature (for authentication / signing; ex. SSH) and encryption (for ECDH). Default: "signature"
-    - purpose: "signature"
-    # Skip touch during -setup (overrides -touch) and suppress notifications for this key. Default: false.
-    # Existing keys retain their hardware touch policy.
-    - skip-touch: false
-  # Slot 9C: Digital Signature (note: this slot *could* be used for encryption; the slot name of Signature does not restrict it's use)
-  - Signature:
-    - name: "repositories"
-  # Slot 9D: Key Management
-  - KeyManagement:
-    - name: "backup"
-  # Slot 9E: Card Authentication (null = socket will not be run / keys will not be configured)
-  - CardAuthentication:
-  # Additional "Retired" Slots which can be used for additional keys
-  - 82:
-    - name: "testing-signature"
-    - purpose: "signature"
-  - 83: 
-    - name: "testing-encryption"
-    - purpose: "encryption"
-  - 84:
-  - 85:
-  - 86:
-  - 87:
-  - 88:
-  - 89:
-  - 8a:
-  - 8b:
-  - 8c:
-  - 8d:
-  - 8e:
-  - 8f:
-  - 90:
-  - 91:
-  - 92:
-  - 93:
-  - 94:
-  - 95:
-# attestation: when true, attestation certificates are printed during key generation (-setup) and when dumping keys (-dump). The attestation string
-# contains the base64-encoded attestation and intermediate certificates separated by a pipe (|). These certificates can be used to verify whether
-# a paticular public key was generated on Yubikey hardware and the relevant key policies. Default: false.
-- attestation: false
+# Multiple identities can use distinct PIV slots on a dedicated YubiKey.
+# Do not use these slots for other PIV purposes at the same time.
+# Runnable profiles: config_default.yaml, config_example_hardware.yaml.
+# The active identities below illustrate a custom classical enrollment.
+attestation: false
+# When true, print attestation certificates during -setup and -dump. They
+# describe hardware-generated public keys and policies, not software PQ keys.
+# Enrollment metadata is saved on the YubiKey.
+
+identities:
+  # A custom name is appended to the base socket path. Omit name for the
+  # canonical slot name, or set name: "" to use the base socket itself.
+  - name: main
+    algorithm: ssh-classical
+    piv-slot: "9a"             # Authentication
+    # Skip touch during setup (overrides -touch) and suppress notifications.
+    # Existing keys retain their hardware touch policy. Classical only.
+    skip-touch: false
+  - name: repositories
+    algorithm: ssh-classical
+    piv-slot: "9c"             # Signature
+  - name: backup
+    algorithm: ssh-classical
+    piv-slot: "9d"             # Key Management
+  - name: testing-encryption
+    algorithm: ecdh-classical
+    piv-slot: "9e"             # Card Authentication
+
+  # Omit an identity to leave its slot unconfigured. The examples below
+  # replace identities above rather than adding duplicate slot assignments.
+  # New software PQ seeds are PIN-sealed on the YubiKey. Hybrids also
+  # need a physical slot for their classical component:
+  # - name: ""
+  #   algorithm: ssh-mldsa44-ed25519  # or ssh-mldsa87-p384
+  #   piv-slot: "9a"
+  # - name: kem
+  #   algorithm: mlkem768x25519       # or mlkem768p384
+  #   piv-slot: "9d"
+  # Pure ML-KEM has no PIV key slot. Only one is permitted per enrollment:
+  # - name: pure-mlkem
+  #   algorithm: mlkem768
+  # For optional ML-KEM-768/P-256 interoperability with age-plugin-yubikey,
+  # see the explicit provisioning instructions in README.
+  # With the experimental build, add pq-slot: "9c" to select an on-card
+  # ML-DSA-44 key, or pq-slot: "9e" for on-card ML-KEM-768. See README.
