@@ -48,6 +48,65 @@ func (sc slotConfig) pqRecord(f *pqIndex) (*pqRecord, error) {
 	return f.record(slot, typ)
 }
 
+func validateSplitEnrollment(f *pqIndex, serial uint32, slots []slotConfig, keyInfo func(piv.Slot) (piv.KeyInfo, error)) error {
+	if f.Serial != serial {
+		return fmt.Errorf("PQ enrollment belongs to token %d, not %d", f.Serial, serial)
+	}
+	seen := make(map[string]bool)
+	for _, sc := range slots {
+		if !sc.isSplit() {
+			continue
+		}
+		r, err := sc.pqRecord(f)
+		if err != nil {
+			return fmt.Errorf("slot %s: %w", slotDisplayName(sc), err)
+		}
+		id := string(r.Pub)
+		if seen[id] {
+			return fmt.Errorf("split identity configured more than once")
+		}
+		seen[id] = true
+	}
+	// Validate every record, not only the identity requested on this socket.
+	for i := range f.Keys {
+		r := &f.Keys[i]
+		pub, err := r.publicKey()
+		if err != nil {
+			return fmt.Errorf("PQ record %d: %w", i, err)
+		}
+		if r.Slot == 0 {
+			// publicKey only permits pure KEMs in slot zero.
+			continue
+		}
+		slot, ok := lookupSlot(fmt.Sprintf("%x", r.Slot))
+		if !ok {
+			return fmt.Errorf("invalid classical slot %x", r.Slot)
+		}
+		info, err := keyInfo(slot)
+		if err != nil {
+			return fmt.Errorf("classical slot %s: %w", slot, err)
+		}
+		if info.PINPolicy != piv.PINPolicyOnce || info.TouchPolicy != piv.TouchPolicyAlways {
+			return fmt.Errorf("classical slot %s requires PIN-once and touch-always", slot)
+		}
+		switch k := pub.(type) {
+		case *compositePublicKey:
+			if !setupPublicEqual(info.PublicKey, k.classical) ||
+				(k.Type() == KeyAlgoMLDSA87P384 && info.Algorithm != 0 && info.Algorithm != piv.AlgorithmEC384) {
+				return fmt.Errorf("classical slot %s does not match PQ signing record", slot)
+			}
+		case *kemPublicKey:
+			p, err := pivKEMPublicKey(info.PublicKey)
+			if err != nil || !p.Equal(k.classical) {
+				return fmt.Errorf("classical slot %s does not match PQ KEM record", slot)
+			}
+		default:
+			return fmt.Errorf("unsupported PQ record type %q", pub.Type())
+		}
+	}
+	return nil
+}
+
 // Public enrollment metadata is stored on the card. A pending marker prevents
 // runtime use while setup changes the identity or its sealed seed.
 type enrollmentPins struct {

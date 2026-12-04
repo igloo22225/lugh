@@ -47,6 +47,135 @@ func init() {
 	Version = "(unknown version)"
 }
 
+func isMLDSAAlgorithm(algorithm piv.Algorithm) bool {
+	return algorithm == algorithmMLDSA44 || algorithm == algorithmMLDSA65 || algorithm == algorithmMLDSA87
+}
+
+// configuredSlotAlgorithm is the algorithm required by a configured role, or
+// zero when the slot follows the legacy firmware-dependent selection.
+func configuredSlotAlgorithm(sc slotConfig) piv.Algorithm {
+	switch {
+	case sc.isPureSoftwareKEM():
+		return algorithmMLKEM768
+	case sc.SignatureAlgorithm == KeyAlgoMLDSA87P384:
+		if sc.PostQuantum == PostQuantumPQ {
+			return algorithmMLDSA87
+		}
+		return piv.AlgorithmEC384
+	case sc.isSplit() && sc.Purpose == PurposeSignature:
+		return piv.AlgorithmEd25519
+	case sc.isSplit() && sc.KEMCurve == "p256":
+		return piv.AlgorithmEC256
+	case sc.isSplit() && sc.KEMCurve == "p384":
+		return piv.AlgorithmEC384
+	case sc.isSplit():
+		return piv.AlgorithmX25519
+	case sc.PostQuantum == PostQuantumPQ && sc.Purpose == PurposeSignature:
+		return algorithmMLDSA44
+	case sc.PostQuantum == PostQuantumPQ:
+		return algorithmMLKEM768
+	case sc.componentOnly() && sc.Purpose == PurposeSignature:
+		return piv.AlgorithmEd25519
+	case sc.componentOnly() && sc.KEMCurve == "p384":
+		return piv.AlgorithmEC384
+	case sc.componentOnly():
+		return piv.AlgorithmX25519
+	default:
+		return 0
+	}
+}
+
+func setupAlgorithm(version piv.Version, sc slotConfig, override piv.Algorithm) (piv.Algorithm, error) {
+	if !sc.validSignatureProfile(sc.SignatureAlgorithm) {
+		return 0, errors.New("invalid signature algorithm configuration")
+	}
+	if sc.isPureSoftwareKEM() {
+		if override != 0 && override != algorithmMLKEM768 {
+			return 0, errors.New("-algorithm conflicts with pure software ML-KEM")
+		}
+		return 0, nil
+	}
+	if (sc.isPaired() || sc.Provider == "hardware" || sc.PostQuantum == PostQuantumPQ) && !sc.isSplit() && !hardwarePQEnabled {
+		return 0, errors.New("hardware PQ provider is not available in this build")
+	}
+	if sc.isPaired() && version.Major < 6 {
+		return 0, errors.New(experimentalHardwarePQ)
+	}
+	if sc.isSplit() && (sc.KEMCurve == "p256" || sc.KEMCurve == "p384") && !supportsSlotAttestation(version) {
+		return 0, errors.New("split NIST-curve KEM needs PIV slot metadata or attestation (firmware 4.3+)")
+	}
+	if sc.isSplit() && sc.Purpose == PurposeSignature && sc.SignatureAlgorithm == KeyAlgoMLDSA87P384 && !supportsSlotAttestation(version) {
+		return 0, errors.New("P-384 split signature needs PIV slot metadata or attestation (firmware 4.3+)")
+	}
+	required := configuredSlotAlgorithm(sc)
+	if required != 0 && override != 0 && override != required {
+		return 0, errors.New("-algorithm conflicts with the configured role and purpose")
+	}
+
+	algorithm := required
+	if algorithm == 0 {
+		algorithm = override
+	}
+	if algorithm == 0 {
+		algorithm = piv.AlgorithmEC384
+		if version.Major < 4 {
+			// No P-384 before 4.0; use P-256 like the original setup.
+			algorithm = piv.AlgorithmEC256
+		}
+		if supportsEd25519(version) {
+			algorithm = piv.AlgorithmEd25519
+			if sc.Purpose == PurposeEncryption {
+				algorithm = piv.AlgorithmX25519
+			}
+		}
+	}
+	switch algorithm {
+	case piv.AlgorithmEC256:
+		if (!sc.isSplit() || sc.KEMCurve != "p256") && version.Major >= 4 {
+			return 0, errors.New("P-256 setup is only available for an explicit mlkem768p256 identity")
+		}
+	case piv.AlgorithmEC384:
+	case piv.AlgorithmEd25519:
+		if sc.Purpose != PurposeSignature {
+			return 0, errors.New("Ed25519 is incompatible with an encryption slot")
+		}
+	case piv.AlgorithmX25519:
+		if sc.Purpose != PurposeEncryption {
+			return 0, errors.New("X25519 is incompatible with a signature slot")
+		}
+	case algorithmMLDSA44, algorithmMLDSA65, algorithmMLDSA87:
+		if sc.Purpose != PurposeSignature || sc.PostQuantum == PostQuantumClassical {
+			return 0, errors.New("ML-DSA conflicts with the configured role or purpose")
+		}
+	case algorithmMLKEM768:
+		if sc.Purpose != PurposeEncryption || sc.PostQuantum == PostQuantumClassical {
+			return 0, errors.New("ML-KEM conflicts with the configured role or purpose")
+		}
+	default:
+		return 0, fmt.Errorf("unsupported setup algorithm %d", algorithm)
+	}
+	if algorithm == piv.AlgorithmEC384 && version.Major < 4 {
+		return 0, errors.New("P-384 key generation requires YubiKey firmware >= 4.0.0; upgrade the device or select a supported configuration")
+	}
+	if (algorithm == piv.AlgorithmEd25519 || algorithm == piv.AlgorithmX25519) && !supportsEd25519(version) {
+		return 0, errors.New("Ed25519 and X25519 require firmware >= 5.7.0")
+	}
+	if (isMLDSAAlgorithm(algorithm) || algorithm == algorithmMLKEM768) && !hardwarePQEnabled {
+		return 0, errors.New("hardware PQ provider is not available in this build")
+	}
+	if (isMLDSAAlgorithm(algorithm) || algorithm == algorithmMLKEM768) && version.Major < 6 {
+		return 0, errors.New(experimentalHardwarePQ)
+	}
+	return algorithm, nil
+}
+
+type setupSlot struct {
+	slotConfig
+	piv.Key
+	keepP256   bool
+	keepPolicy bool
+}
+
 func parseTouchPolicy(s string) (piv.TouchPolicy, error) {
 	switch s {
 	case "always":

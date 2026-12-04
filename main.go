@@ -13,8 +13,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -451,21 +454,106 @@ func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
 	return pk, nil
 }
 
-func getCryptoPublicKey(yk *piv.YubiKey, slot piv.Slot) (crypto.PublicKey, error) {
-	cert, err := yk.Certificate(slot)
-	if err != nil {
-		if supportsEd25519(yk.Version()) {
-			// KeyInfo is only available on firmware >= 5.3.0
-			// We only need to call this to check for x25519 keys due to them lacking certificates
-			// Thus, we'll only call it if there's a chance it could be an x25519 key
-			ki, kiErr := yk.KeyInfo(slot)
-			if kiErr == nil {
-				return ki.PublicKey, nil
-			}
+func configuredPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) {
+	if sc.isSplit() {
+		return nil, errors.New("split identity requires a bound on-card PQ record")
+	}
+	if sc.isPaired() {
+		if _, err := readClassicalCertificate(yk, sc.Slot); err != nil && !errors.Is(err, piv.ErrNotFound) {
+			return nil, err
 		}
-		return nil, fmt.Errorf("could not get public key: %w", err)
+		if _, err := readClassicalCertificate(yk, sc.PairedSlot); err != nil && !errors.Is(err, piv.ErrNotFound) {
+			return nil, err
+		}
+		return hardwarePairedPublicKey(yk, sc)
+	}
+	if sc.PostQuantum == PostQuantumPQ && !hardwarePQEnabled {
+		return nil, errHardwareBuildRequired
+	}
+	pub, err := getCryptoPublicKey(yk, sc.Slot)
+	if err != nil {
+		return nil, err
+	}
+	return unpairedPublicKey(sc, pub)
+}
+
+func unpairedPublicKey(sc slotConfig, pubKey crypto.PublicKey) (ssh.PublicKey, error) {
+	if kem, ok := pubKey.(*mlkem.EncapsulationKey768); ok && sc.Purpose == PurposeEncryption && sc.PostQuantum != PostQuantumClassical {
+		return newKEMPublicKey(kem, nil)
+	}
+	if sc.PostQuantum == PostQuantumPQ {
+		return nil, fmt.Errorf("slot %s does not contain the configured PQ identity", sc.Slot)
+	}
+	if _, ok := pubKey.(*mldsa.PublicKey); ok {
+		return nil, errors.New("an ML-DSA SSH identity requires a configured ML-DSA-44/Ed25519 pair")
+	}
+	// X25519 uses a private sidecar format; it is not an SSH signing key.
+	if ecdhPub, ok := pubKey.(*ecdh.PublicKey); ok {
+		return newX25519SSHPublicKey(ecdhPub), nil
+	}
+	switch pubKey.(type) {
+	case *ecdsa.PublicKey:
+	case *rsa.PublicKey:
+	case ed25519.PublicKey:
+	default:
+		return nil, fmt.Errorf("unexpected public key type: %T", pubKey)
+	}
+	pk, err := ssh.NewPublicKey(pubKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to process public key: %w", err)
+	}
+	return pk, nil
+}
+
+func getCryptoPublicKey(yk runtimeToken, slot piv.Slot) (crypto.PublicKey, error) {
+	cert, certErr := readClassicalCertificate(yk, slot)
+	if certErr != nil && !errors.Is(certErr, piv.ErrNotFound) {
+		return nil, certErr
+	}
+	if supportsKeyInfo(yk) {
+		info, err := yk.KeyInfo(slot)
+		if err == nil {
+			if info.PublicKey == nil {
+				return nil, errors.New("key metadata has no public key")
+			}
+			return info.PublicKey, nil
+		}
+		if !metadataCommandUnsupported(err) {
+			return nil, fmt.Errorf("could not get key metadata: %w", err)
+		}
+	}
+	if certErr != nil {
+		return nil, fmt.Errorf("could not get certificate: %w", certErr)
 	}
 	return cert.PublicKey, nil
+}
+
+func readClassicalCertificate(yk runtimeToken, slot piv.Slot) (*x509.Certificate, error) {
+	cert, err := yk.Certificate(slot)
+	if err != nil {
+		return nil, fmt.Errorf("checking certificate in slot %s: %w", slot, err)
+	}
+	if cert == nil {
+		return nil, fmt.Errorf("slot %s returned an empty certificate", slot)
+	}
+	if declaresPIVHybrid(cert) {
+		return nil, fmt.Errorf("slot %s has a PIV hybrid certificate; refusing to expose its classical component", slot)
+	}
+	return cert, nil
+}
+
+func supportsKeyInfo(yk interface{ Version() piv.Version }) bool {
+	v := yk.Version()
+	return v.Major > 5 || (v.Major == 5 && v.Minor >= 3)
+}
+
+func metadataCommandUnsupported(err error) bool {
+	var status interface{ Status() uint16 }
+	if !errors.As(err, &status) {
+		return false
+	}
+	// Function or instruction not supported, not a missing slot or other error.
+	return status.Status() == 0x6a81 || status.Status() == 0x6d00
 }
 
 func (a *Agent) Signers() ([]ssh.Signer, error) {
