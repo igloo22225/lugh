@@ -58,6 +58,9 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 	if err != nil {
 		return err
 	}
+	if err := preparePendingSetupRecovery(yk, s, &plan); err != nil {
+		return err
+	}
 	mutates := len(plan.dropPQ) != 0
 	var replacements bool
 	var hardwarePQ bool

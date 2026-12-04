@@ -133,6 +133,18 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 		managementKey = authorize()
 	}
 	f := s.store
+	if len(plan.recoverPQ) != 0 {
+		var err error
+		key, err = readCardPQKey(card)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(key)
+		f, err = recoverPendingSetupRecords(yk, card, s, &plan, key)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, change := range plan.changes {
 		if change.adopt == nil {
 			continue
