@@ -9,7 +9,6 @@ package main
 import (
 	"bytes"
 	"crypto"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -20,10 +19,12 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"os"
 	"runtime/debug"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -48,8 +49,42 @@ func init() {
 	Version = "(unknown version)"
 }
 
+// Zero selects the existing firmware- and purpose-dependent default.
+func parseSetupAlgorithm(s string) (piv.Algorithm, error) {
+	switch s {
+	case "auto":
+		return 0, nil
+	case "p384":
+		return piv.AlgorithmEC384, nil
+	case "ed25519":
+		return piv.AlgorithmEd25519, nil
+	case "x25519":
+		return piv.AlgorithmX25519, nil
+	case "ml-kem768":
+		return algorithmMLKEM768, nil
+	}
+	if hardwarePQEnabled {
+		switch s {
+		case "ml-dsa44":
+			return algorithmMLDSA44, nil
+		case "ml-dsa65":
+			return algorithmMLDSA65, nil
+		case "ml-dsa87":
+			return algorithmMLDSA87, nil
+		}
+	}
+	return 0, fmt.Errorf("invalid algorithm %q: choose %s", s, setupAlgorithmChoices())
+}
+
 func isMLDSAAlgorithm(algorithm piv.Algorithm) bool {
 	return algorithm == algorithmMLDSA44 || algorithm == algorithmMLDSA65 || algorithm == algorithmMLDSA87
+}
+
+func setupAlgorithmChoices() string {
+	if hardwarePQEnabled {
+		return "auto, p384, ed25519, x25519, ml-dsa44, ml-dsa65, ml-dsa87, or ml-kem768"
+	}
+	return "auto, p384, ed25519, or x25519 (ml-kem768 only with a pure software KEM slot)"
 }
 
 // configuredSlotAlgorithm is the algorithm required by a configured role, or
@@ -177,6 +212,59 @@ type setupSlot struct {
 	keepPolicy bool
 }
 
+// preflightSetup resolves all selected keys before any device mutation.
+func preflightSetup(version piv.Version, slots []slotConfig, override piv.Algorithm, touch piv.TouchPolicy) ([]setupSlot, error) {
+	if version == (piv.Version{Patch: 1}) {
+		return nil, errors.New("unresolved development firmware version 0.0.1")
+	}
+	planned := make([]setupSlot, 0, len(slots))
+	seen := make(map[uint32]bool, len(slots))
+	pureKEM := false
+	for _, sc := range slots {
+		if sc.isPaired() && !slices.ContainsFunc(slots, func(peer slotConfig) bool {
+			return peer.Slot == sc.PairedSlot && peer.PairedSlot == sc.Slot && peer.PostQuantum != sc.PostQuantum && peer.PostQuantum != "" && peer.Purpose == sc.Purpose
+		}) {
+			return nil, fmt.Errorf("slot %s requires its reciprocal pair in the same setup", slotDisplayName(sc))
+		}
+		if sc.isPureSoftwareKEM() {
+			if pureKEM {
+				return nil, errors.New("only one standalone software ML-KEM identity is supported per enrollment")
+			}
+			pureKEM = true
+		} else {
+			if seen[sc.Slot.Key] {
+				return nil, fmt.Errorf("slot %s is configured more than once for setup", slotDisplayName(sc))
+			}
+			seen[sc.Slot.Key] = true
+		}
+		if (sc.isPaired() || (sc.isSplit() && !sc.isPureSoftwareKEM())) && touch != piv.TouchPolicyAlways {
+			return nil, fmt.Errorf("slot %s requires -touch always for a fixed-policy pair", slotDisplayName(sc))
+		}
+		algorithm, err := setupAlgorithm(version, sc, override)
+		if err != nil {
+			return nil, fmt.Errorf("slot %s: %w", slotDisplayName(sc), err)
+		}
+		slotTouch := touch
+		if !sc.isSplit() && (sc.componentOnly() || (!sc.isPaired() && sc.SkipTouch)) {
+			slotTouch = piv.TouchPolicyNever
+		}
+		planned = append(planned, setupSlot{slotConfig: sc, Key: piv.Key{
+			Algorithm: algorithm, PINPolicy: piv.PINPolicyOnce, TouchPolicy: slotTouch,
+		}, keepP256: override == 0 && !sc.isSplit() && !sc.isPaired()})
+	}
+	return planned, nil
+}
+
+// A saved classical identity can be kept, but generating a new one on older
+// firmware (including replacing a lost or changed key) requires explicit YAML.
+func validateClassicalSigningGeneration(v piv.Version, cfg parsedConfig, sc setupSlot) error {
+	if !supportsEd25519(v) && (sc.Algorithm == piv.AlgorithmEC384 || sc.Algorithm == piv.AlgorithmEC256) && sc.Purpose == PurposeSignature && !sc.isSplit() &&
+		!(cfg.ExplicitSlots && slices.Contains(cfg.Slots, sc.slotConfig)) {
+		return fmt.Errorf("to generate a classical SSH key in %s on firmware older than 5.7, select ssh-classical for that slot in a YAML config", slotDisplayName(sc.slotConfig))
+	}
+	return nil
+}
+
 func parseTouchPolicy(s string) (piv.TouchPolicy, error) {
 	switch s {
 	case "always":
@@ -214,6 +302,9 @@ func retrieveManagementKey(yk *piv.YubiKey) []byte {
 	if err != nil {
 		log.Fatalln("Failed to retrieve management key (wrong PIN?):", err)
 	}
+	if md == nil || md.ManagementKey == nil {
+		log.Fatalln("No PIN-protected management key is stored on the device.")
+	}
 	return *md.ManagementKey
 }
 
@@ -231,7 +322,14 @@ func connectForSetup() *piv.YubiKey {
 }
 
 func runReset(yk *piv.YubiKey) {
-	fmt.Print(`Do you want to reset the PIV applet? This will delete all PIV keys. Type "delete": `)
+	if err := printDestructiveWarning(os.Stdout,
+		"DANGER: RESET PIV APPLET",
+		"This will permanently delete all PIV keys on this YubiKey.",
+		"SSH access may break and existing ciphertext may become",
+		"undecryptable."); err != nil {
+		log.Fatalln("Failed to display reset warning:", err)
+	}
+	fmt.Print(`To reset the PIV applet, type "delete": `)
 	var res string
 	if _, err := fmt.Scanln(&res); err != nil {
 		log.Fatalln("Failed to read response:", err)
@@ -285,68 +383,6 @@ func slotOccupied(yk *piv.YubiKey, slot piv.Slot) (bool, error) {
 	}
 }
 
-func runSetupSlots(yk *piv.YubiKey, slots []slotConfig, forceOverwrite bool, attestation bool, touchPolicy piv.TouchPolicy) {
-	// Check for occupied slots (based on what the user submitted in their config)
-	var occupied []slotConfig
-	for _, sc := range slots {
-		if busy, err := slotOccupied(yk, sc.Slot); err != nil || busy {
-			occupied = append(occupied, sc)
-		}
-	}
-
-	if len(occupied) > 0 && !forceOverwrite {
-		log.Println("‼️  The following slots already have keys configured:")
-		for _, sc := range occupied {
-			log.Printf("  %s", slotDisplayName(sc))
-		}
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Println("use --really-delete-all-piv-keys ⚠️")
-		log.Println("")
-		log.Println("To set up an additional slot without wiping, use -slot:")
-		log.Println("  yubikey-agent -setup -slot Signature")
-		log.Fatalln("Possible slots: Authentication, Signature, KeyManagement, CardAuthentication, or retired slots 82-95")
-	}
-
-	// Determine whether this is a fresh device or a previously provisioned one.
-	// A fresh device will still have the default management key.
-	var key []byte
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, piv.DefaultManagementKey); err == nil {
-		key = setupPINAndManagementKey(yk)
-	} else {
-		log.Println("Existing device configuration detected.")
-		key = retrieveManagementKey(yk)
-	}
-
-	sigAlgorithm := piv.AlgorithmEC256
-	if supportsEd25519(yk.Version()) {
-		sigAlgorithm = piv.AlgorithmEd25519
-		log.Println("ℹ️  Using Ed25519 for signature slots, x25519 for encryption slots (firmware >= 5.7.0)")
-	} else {
-		log.Println("ℹ️  Using ECDSA P-256 for signature and encryptionslots (Ed25519 requires firmware >= 5.7.0)")
-	}
-
-	if touchPolicy != piv.TouchPolicyAlways {
-		log.Printf("ℹ️  Touch policy: %s", touchPolicyLabel(touchPolicy))
-	}
-	for _, sc := range slots {
-		generateAndStoreKey(yk, key, sc, sigAlgorithm, attestation, touchPolicy)
-	}
-
-	fmt.Println("")
-	fmt.Println("✅ Done! This YubiKey is ready to go.")
-	if touchPolicy == piv.TouchPolicyAlways {
-		fmt.Println("🤏 When the YubiKey blinks, touch it to authorize the login.")
-	} else if touchPolicy == piv.TouchPolicyCached {
-		fmt.Println("🤏 When the YubiKey blinks, touch it to authorize the login (cached for 15s).")
-	}
-	fmt.Println("")
-	fmt.Println("Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
-	fmt.Println(`set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
-	fmt.Println("")
-	fmt.Println("💭 Remember: everything breaks, have a backup plan for when this YubiKey does.")
-}
-
 // PIV attestation can identify a FIPS model for PIN/PUK length checks.
 // It does not report which algorithms the card currently accepts.
 func hasFIPSFormfactor(cert *x509.Certificate) bool {
@@ -394,6 +430,234 @@ func isKnownFIPSModel(yk interface {
 		}
 	}
 	return false
+}
+
+func validateSetupSelection(cfg parsedConfig, selected []slotConfig) error {
+	if !cfg.ExplicitSlots || !hasSplitSlots(selected) {
+		return nil
+	}
+	for _, sc := range cfg.Slots {
+		if sc.isSplit() && !slices.Contains(selected, sc) {
+			return errors.New("selecting one slot would leave the configured split enrollment incomplete; set up all configured split roles together")
+		}
+	}
+	return nil
+}
+
+func printSetupProviderWarnings(out io.Writer, version piv.Version, slots []slotConfig, onTokenPQ bool) {
+	softwarePQ := hasSplitSlots(slots)
+	if hardwarePQEnabled && onTokenPQ {
+		fmt.Fprintln(out, "\n🧪 "+experimentalHardwarePQ)
+		if !softwarePQ {
+			fmt.Fprintln(out, "🔐 The PQ private operations run on the YubiKey.")
+		} else {
+			fmt.Fprintln(out, "🔐 Hardware-backed identities do their post-quantum work on the YubiKey.")
+		}
+	}
+	if softwarePQ {
+		fmt.Fprintln(out, "\n⚠️  Post-quantum protection runs on this computer for these identities:")
+		for _, sc := range slots {
+			switch {
+			case sc.isPureSoftwareKEM():
+				fmt.Fprintf(out, "    • %s (no PIV key slot)\n", slotDisplayName(sc))
+			case sc.isSplit():
+				fmt.Fprintf(out, "    • %s\n", slotDisplayName(sc))
+			}
+		}
+		fmt.Fprintln(out, `
+    This helps protect against attacks from future quantum computers
+    or against advances in traditional cryptanalysis.
+    Your YubiKey keeps the post-quantum part of your key encrypted.
+    After you unlock the YubiKey with your PIV PIN, your computer reads
+    that part to sign or decrypt.`)
+		if version.Major < 6 {
+			fmt.Fprintln(out, "    YubiKeys with firmware 6 or later can do this themselves,\n    but this one can't.")
+		}
+		fmt.Fprintln(out, `
+    Your computer could copy that part of your key. Only enter your PIN
+    on a computer you trust.`)
+		if slices.ContainsFunc(slots, func(sc slotConfig) bool { return sc.isSplit() && !sc.isPureSoftwareKEM() }) {
+			fmt.Fprintln(out, `
+    For hybrid keys, your YubiKey still handles the classical part of
+    signing or encryption. When it blinks, touch it once to approve.`)
+		}
+	}
+}
+
+func printSetupSSHCompatibilityWarning(out io.Writer, version piv.Version, plan setupReconciliation) {
+	isP384Hybrid := func(sc slotConfig) bool {
+		return sc.SignatureAlgorithm == KeyAlgoMLDSA87P384
+	}
+	if !slices.ContainsFunc(plan.slots, isP384Hybrid) {
+		return
+	}
+	if !supportsEd25519(version) && slices.ContainsFunc(plan.changes, func(change setupChange) bool {
+		_, recovering := plan.recoverPQ[byte(change.slot.Slot.Key)]
+		return change.newPQ && !recovering && isP384Hybrid(change.slot.slotConfig)
+	}) {
+		fmt.Fprintln(out, `
+⚠️  Mainline OpenSSH does not support ssh-mldsa87-p384.
+    Your yubikey does not support ed25519, which is used in the supported
+    ssh-mldsa44-ed25519 construction. We're going to generate a
+    ssh-mldsa87-p384 key for you, but it may not work with your
+    implementation of SSH, even if it's updated.
+
+    If your version of SSH does not support ssh-mldsa87-p384, it is
+    strongly recommended that you temporarily use software MLDSA-backed
+    keys until you are able to acquire a Yubikey with either firmware
+    5.7+ (which will keep ed25519 keys in hardware) or firmware 6.0+
+    (which will keep both ed25519 and MLDSA keys in hardware).`)
+		return
+	}
+	fmt.Fprintf(out, "\n⚠️  Mainline OpenSSH does not support %s.\n", KeyAlgoMLDSA87P384)
+	fmt.Fprintln(out, "    Use this hybrid when your SSH client and server both support it.")
+}
+
+func printClassicalSetupWarning(out io.Writer, sc slotConfig, algorithm piv.Algorithm) {
+	if sc.isSplit() || sc.isPaired() || sc.PostQuantum == PostQuantumPQ || isMLDSAAlgorithm(algorithm) || algorithm == algorithmMLKEM768 {
+		return
+	}
+	kind := "Classical"
+	switch algorithm {
+	case piv.AlgorithmEC256:
+		kind = "P-256"
+	case piv.AlgorithmEC384:
+		kind = "P-384"
+	case piv.AlgorithmEd25519:
+		kind = "Ed25519"
+	case piv.AlgorithmX25519:
+		kind = "X25519"
+	}
+	if sc.Purpose == PurposeEncryption {
+		fmt.Fprintf(out, "❌  NOT POST-QUANTUM: %s key agreement in slot %s has no ML-KEM component.\n", kind, slotDisplayName(sc))
+		return
+	}
+	if algorithm == piv.AlgorithmEC256 || algorithm == piv.AlgorithmEC384 {
+		kind = "ECDSA " + kind
+	}
+	fmt.Fprintf(out, "❌  NOT POST-QUANTUM: %s SSH signing in slot %s has no ML-DSA component.\n", kind, slotDisplayName(sc))
+}
+
+func runResetSetup(yk *piv.YubiKey, slots []setupSlot, attestation bool, touchPolicy piv.TouchPolicy) {
+	var standalone []slotConfig
+	var hasPQKeys bool
+	for _, sc := range slots {
+		hasPQKeys = hasPQKeys || isMLDSAAlgorithm(sc.Algorithm) || sc.Algorithm == algorithmMLKEM768
+		if !isMLDSAAlgorithm(sc.Algorithm) {
+			standalone = append(standalone, sc.slotConfig)
+		}
+	}
+	card, ok := any(yk).(pqObjectCard)
+	if !ok {
+		log.Fatal("on-card enrollment needs the PIV object overlay; rebuild with make")
+	}
+	serial, err := yk.Serial()
+	if err != nil {
+		log.Fatalf("Cannot read token serial: %v", err)
+	}
+	if serial == 0 {
+		log.Fatal("YubiKey has no usable serial")
+	}
+	printSetupProviderWarnings(os.Stdout, yk.Version(), nil, hasPQKeys)
+	for _, sc := range slots {
+		printClassicalSetupWarning(os.Stdout, sc.slotConfig, sc.Algorithm)
+	}
+	runReset(yk)
+	if len(standalone) != 0 {
+		if err := preflightEnrollmentPins(yk, serial, standalone, nil); err != nil {
+			log.Fatalf("Enrollment metadata preflight: %v", err)
+		}
+	}
+	key := setupPINAndManagementKey(yk, false)
+	defer clear(key)
+	if len(standalone) != 0 {
+		marker := &enrollmentPins{Version: 1, Serial: serial, Pending: true}
+		if err := writeEnrollmentPins(card, key, marker, false); err != nil {
+			log.Fatalf("Reserving pending enrollment: %v", err)
+		}
+	}
+	if touchPolicy != piv.TouchPolicyAlways {
+		log.Printf("ℹ️  Touch policy: %s", touchPolicyLabel(touchPolicy))
+	}
+	for _, sc := range slots {
+		generateAndStoreKey(yk, key, sc, attestation)
+	}
+	if len(standalone) != 0 {
+		pins, err := makeEnrollmentPins(yk, serial, standalone, nil)
+		if err != nil {
+			log.Fatalf("Verifying enrollment: %v", err)
+		}
+		if err := writeEnrollmentPins(card, key, pins, true); err != nil {
+			log.Fatalf("Writing enrollment metadata to the YubiKey: %v", err)
+		}
+	}
+	printSetupComplete(os.Stdout, slots, hasPQKeys)
+}
+
+func printSetupComplete(out io.Writer, slots []setupSlot, hasPQKeys bool) {
+	fmt.Fprintln(out)
+	if hasPQKeys {
+		fmt.Fprintln(out, "✅ Key provisioning completed.")
+	} else {
+		fmt.Fprintln(out, "✅ Done! This YubiKey is ready to go.")
+	}
+	var touch piv.TouchPolicy
+	for _, sc := range slots {
+		if sc.isPureSoftwareKEM() {
+			continue
+		}
+		if sc.TouchPolicy == piv.TouchPolicyAlways {
+			touch = piv.TouchPolicyAlways
+			break
+		}
+		if sc.TouchPolicy == piv.TouchPolicyCached {
+			touch = piv.TouchPolicyCached
+		}
+	}
+	switch touch {
+	case piv.TouchPolicyAlways:
+		fmt.Fprintln(out, "🤏 When the YubiKey blinks, touch it to authorize the operation.")
+	case piv.TouchPolicyCached:
+		fmt.Fprintln(out, "🤏 When the YubiKey blinks, touch it to authorize the operation (cached for 15s).")
+	}
+	if !hasPQKeys {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
+		fmt.Fprintln(out, `set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
+	}
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "💭 Remember: everything breaks, have a backup plan.")
+}
+
+func makeSetupPQInputs(slots []slotConfig, classical map[piv.Slot]crypto.PublicKey) (_ []pqInput, err error) {
+	var inputs []pqInput
+	defer func() {
+		if err != nil {
+			clearSetupPQInputs(inputs)
+		}
+	}()
+	for _, sc := range slots {
+		if !sc.isSplit() {
+			continue
+		}
+		seedSize := mlkem.SeedSize
+		if sc.Purpose == PurposeSignature {
+			seedSize = mldsa.PrivateKeySize
+		}
+		seed := make([]byte, seedSize)
+		if _, err = rand.Read(seed); err != nil {
+			clear(seed)
+			return nil, err
+		}
+		inputs = append(inputs, pqInput{Seed: seed})
+		r, err := deriveSetupPQRecord(sc, classical[sc.Slot], seed)
+		if err != nil {
+			return nil, err
+		}
+		inputs[len(inputs)-1].Slot = r.Slot
+		inputs[len(inputs)-1].Pub = r.Pub
+	}
+	return inputs, nil
 }
 
 // deriveSetupPQRecord uses the same derivation for newly generated and
@@ -448,6 +712,44 @@ func deriveSetupPQRecord(sc slotConfig, classical crypto.PublicKey, seed []byte)
 		return nil, err
 	}
 	return &pqRecord{Slot: byte(sc.Slot.Key), Pub: pub.Marshal()}, nil
+}
+
+func clearSetupPQInputs(inputs []pqInput) {
+	for i := range inputs {
+		clear(inputs[i].Seed)
+	}
+}
+
+func printSetupPQKeys(out io.Writer, yk attestationSource, f *pqIndex, slots []slotConfig, attestation bool) error {
+	for _, sc := range slots {
+		if !sc.isSplit() {
+			continue
+		}
+		r, err := sc.pqRecord(f)
+		if err != nil {
+			return err
+		}
+		pub, err := r.publicKey()
+		if err != nil {
+			return err
+		}
+		if sc.isPureSoftwareKEM() {
+			fmt.Fprintf(out, "\n🔑 %s public key (no PIV key slot):\n", slotDisplayName(sc))
+		} else {
+			fmt.Fprintf(out, "\n🔑 Slot %s split public key:\n", slotDisplayName(sc))
+		}
+		if _, err := out.Write(ssh.MarshalAuthorizedKey(pub)); err != nil {
+			return err
+		}
+		if attestation {
+			if err := printIdentityAttestation(out, yk, sc); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Fprintln(out, "🔐 Encrypted PQ seeds and public enrollment metadata saved on the YubiKey.")
+	fmt.Fprintln(out, "💾 Keep a backup identity; losing or resetting this YubiKey loses its stored PQ seeds.")
+	return nil
 }
 
 const pivCredentialMaxBytes = 8
@@ -529,7 +831,7 @@ func readNewPIVCredential(policy pivCredentialPolicy) ([]byte, error) {
 	}
 }
 
-func setupPINAndManagementKey(yk *piv.YubiKey) []byte {
+func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool) []byte {
 	policy := newPIVCredentialPolicy(yk.Version(), isKnownFIPSModel(yk))
 	fmt.Printf("\n🔢 Choose a YubiKey PIV PIN/PUK of %s.\n", policy.lengthDescription())
 	fmt.Println("    Setup uses the same value for both.")
@@ -578,6 +880,11 @@ func setupPINAndManagementKey(yk *piv.YubiKey) []byte {
 	}); err != nil {
 		log.Fatalln("Failed to save management key metadata:", err)
 	}
+	if authorizePIN {
+		if err := yk.VerifyPIN(string(pin)); err != nil {
+			log.Fatalf("Could not verify the new PIV PIN before sealing PQ seeds: %v", err)
+		}
+	}
 
 	return key
 }
@@ -598,31 +905,52 @@ func setDefaultPIN(yk interface{ SetPIN(string, string) error }, pin string, cur
 	return yk.SetPIN(string(current), pin)
 }
 
-func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, algorithm piv.Algorithm, attestation bool, touchPolicy piv.TouchPolicy) {
-	if sc.Purpose == PurposeEncryption && supportsEd25519(yk.Version()) {
-		algorithm = piv.AlgorithmX25519
-	}
-	if sc.SkipTouch {
-		touchPolicy = piv.TouchPolicyNever
-	}
-	pub, err := yk.GenerateKey(managementKey, sc.Slot, piv.Key{
-		Algorithm:   algorithm,
-		PINPolicy:   piv.PINPolicyOnce,
-		TouchPolicy: touchPolicy,
-	})
+func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc setupSlot, attestation bool) crypto.PublicKey {
+	pub, err := yk.GenerateKey(managementKey, sc.Slot, sc.Key)
 	if err != nil {
-		log.Fatalln("Failed to generate key:", err)
+		log.Fatalf("Could not generate the requested key in PIV slot %s: %v. Setup stopped without switching algorithms.", sc.Slot, err)
 	}
-	var sshKey ssh.PublicKey
+	if !sc.isPaired() && !sc.isSplit() {
+		if sc.Algorithm == algorithmMLKEM768 {
+			if err := printConfiguredPublicKey(os.Stdout, yk, sc.slotConfig, attestation); err != nil {
+				log.Fatalf("Failed to print configured public key for slot %s: %v", sc.Slot.String(), err)
+			}
+		} else {
+			storeAndPrintStandaloneKey(yk, managementKey, sc.slotConfig, sc.Algorithm, pub)
+			if attestation {
+				if err := printIdentityAttestation(os.Stdout, yk, sc.slotConfig); err != nil {
+					log.Fatal(err)
+				}
+			}
+		}
+	}
+	return pub
+}
 
-	if algorithm == piv.AlgorithmEC256 || algorithm == piv.AlgorithmEd25519 {
-		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func needsStoredCertificate(yk *piv.YubiKey, slot piv.Slot) bool {
+	if !supportsKeyInfo(yk) {
+		return true
+	}
+	info, err := yk.KeyInfo(slot)
+	if metadataCommandUnsupported(err) {
+		return true
+	}
+	if err != nil {
+		log.Fatalln("Failed to read generated key metadata:", err)
+	}
+	if info.PublicKey == nil {
+		log.Fatalln("Generated key metadata has no public key")
+	}
+	return false
+}
+
+func storeAndPrintStandaloneKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, algorithm piv.Algorithm, pub crypto.PublicKey) {
+	if (algorithm == piv.AlgorithmEC256 || algorithm == piv.AlgorithmEC384 || algorithm == piv.AlgorithmEd25519) && needsStoredCertificate(yk, sc.Slot) {
+		priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if err != nil {
 			log.Fatalln("Failed to generate parent key:", err)
 		}
-		// Generate and store a certificate in the slot. We do this for two reasons:
-		// - We don't want to generate a fresh attestation every time we need the public key
-		// - We need to check if the slot is used when setting up (could be done with yk.KeyInfo on firmware >= 5.3.0)
+		// Legacy devices need this stored wrapper for public-key discovery.
 		parent := &x509.Certificate{
 			Subject: pkix.Name{
 				Organization:       []string{"yubikey-agent"},
@@ -650,19 +978,18 @@ func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, a
 		if err := yk.SetCertificate(managementKey, sc.Slot, cert); err != nil {
 			log.Fatalln("Failed to store certificate:", err)
 		}
-		sshKey, err = ssh.NewPublicKey(pub)
+	}
+	if isMLDSAAlgorithm(algorithm) {
+		pemKey, err := marshalPublicKeyPEM(pub)
 		if err != nil {
-			log.Fatalln("Failed to generate public key:", err)
+			log.Fatalln("Failed to encode PIV public key:", err)
 		}
-	} else if algorithm == piv.AlgorithmX25519 {
-		// X.509 doesn't support X25519 public keys
-		ecdhPub, ok := pub.(*ecdh.PublicKey)
-		if !ok {
-			log.Fatalln("Expected X25519 public key, got:", fmt.Sprintf("%T", pub))
-		}
-		sshKey = newX25519SSHPublicKey(ecdhPub)
-	} else {
-		log.Fatalln("Unknown algorithm:", algorithm)
+		fmt.Printf("\n🔑 Slot %s PIV public key (SPKI PEM, not an SSH identity):\n%s", sc.Slot, pemKey)
+		return
+	}
+	sshKey, err := unpairedPublicKey(sc, pub)
+	if err != nil {
+		log.Fatalln("Failed to generate public key:", err)
 	}
 
 	keyMsg := ""
@@ -674,10 +1001,6 @@ func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc slotConfig, a
 	fmt.Println("")
 	fmt.Printf("🔑 Slot %s SSH public key%s:\n", sc.Slot.String(), keyMsg)
 	os.Stdout.Write(ssh.MarshalAuthorizedKey(sshKey))
-	if attestation {
-		fmt.Printf("🧾 Slot %s Attestation:\n", sc.Slot.String())
-		fmt.Println(generateValidationCert(yk, sc.Slot))
-	}
 }
 
 func supportsEd25519(v piv.Version) bool {

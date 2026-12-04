@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"reflect"
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -24,9 +25,7 @@ type reconcileTestToken struct {
 }
 
 func (c *reconcileTestToken) Serial() (uint32, error) { return c.serial, nil }
-
-func (c *reconcileTestToken) Version() piv.Version { return c.version }
-
+func (c *reconcileTestToken) Version() piv.Version    { return c.version }
 func (c *reconcileTestToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
 	if err := c.infoErrors[slot]; err != nil {
 		return piv.KeyInfo{}, err
@@ -36,7 +35,6 @@ func (c *reconcileTestToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
 	}
 	return piv.KeyInfo{}, piv.ErrNotFound
 }
-
 func (c *reconcileTestToken) Certificate(slot piv.Slot) (*x509.Certificate, error) {
 	if cert, ok := c.certs[slot]; ok {
 		return cert, nil
@@ -157,6 +155,40 @@ func TestReconcileRejectsUnselectedAndCorruptBindings(t *testing.T) {
 	store.Serial++
 	if _, err := planSetupReconciliation(card, card.serial, selected, pins, store); err == nil {
 		t.Fatal("store for another token was accepted")
+	}
+}
+
+func TestReconcilePureSoftwareRecordIsGlobal(t *testing.T) {
+	const serial = 818
+	slot83 := reconcileRetired(t, 0x83)
+	kem, err := mlkem.NewDecapsulationKey768(bytes.Repeat([]byte{6}, mlkem.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := newKEMPublicKey(kem.EncapsulationKey(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pure := slotConfig{Slot: slot83, Name: "pure", Provider: "split", Purpose: PurposeEncryption, PostQuantum: PostQuantumPQ}
+	wire := pub.Marshal()
+	store := &pqIndex{Serial: serial, Keys: []pqRecord{{Slot: 0, Pub: wire}}}
+	pins := &enrollmentPins{Version: 1, Serial: serial, Slots: []enrollmentSlot{pinSlot(pure, wire)}, Records: []enrollmentRecord{{Slot: 0, Public: wire}}}
+	card := &setupObjectTestToken{
+		reconcileTestToken: reconcileTestToken{serial: serial, version: piv.Version{Major: 5, Minor: 7}, infos: make(map[piv.Slot]piv.KeyInfo)},
+		objects:            make(map[uint32][]byte),
+	}
+	physical := slotConfig{Slot: slot83, Name: "physical", Provider: "legacy", Purpose: PurposeEncryption}
+	pure.Slot = piv.Slot{}
+	if err := writeEnrollmentPins(card, nil, pins, false); err != nil {
+		t.Fatal(err)
+	}
+	layout, err := readAndValidateSplit(card, serial, []slotConfig{pure})
+	if err != nil || !reflect.DeepEqual(layout, store) {
+		t.Fatalf("existing card pins should match slotless YAML: %+v, %v", layout, err)
+	}
+	plan, err := planSetupReconciliation(card, serial, []setupSlot{reconcileSlot(physical, piv.AlgorithmX25519), reconcileSlot(pure, 0)}, pins, store)
+	if err != nil || len(plan.slots) != 2 || !plan.changes[0].generate || plan.changes[1].newPQ || plan.changes[1].replace || len(plan.dropPQ) != 0 {
+		t.Fatalf("pure record was not retained independently of physical slot: %+v, %v", plan, err)
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,17 +45,25 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Setup:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup\n")
-		fmt.Fprintf(os.Stderr, "\t\tGenerate a key on the Authentication slot (default).\n")
+		fmt.Fprintf(os.Stderr, "\t\tProvision PQ signing on a fresh supported token; KEM requires explicit YAML configuration.\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -slot SLOT\n")
 		fmt.Fprintf(os.Stderr, "\t\tGenerate a key on a specific slot. Can be run on an already-\n")
 		fmt.Fprintf(os.Stderr, "\t\tprovisioned YubiKey to add a slot without wiping existing keys.\n")
+		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -slot SLOT -algorithm ALGORITHM\n")
+		fmt.Fprintf(os.Stderr, "\t\tChoose %s.\n", setupAlgorithmChoices())
+		if hardwarePQEnabled {
+			fmt.Fprintf(os.Stderr, "\t\t%s\n", experimentalHardwarePQ)
+		}
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -touch POLICY\n")
 		fmt.Fprintf(os.Stderr, "\t\tSet the touch policy for generated keys. POLICY is one of:\n")
 		fmt.Fprintf(os.Stderr, "\t\t  always  - require a physical touch for every operation (default)\n")
 		fmt.Fprintf(os.Stderr, "\t\t  never   - never require a touch\n")
 		fmt.Fprintf(os.Stderr, "\t\t  cached  - require a touch, then cache for 15 seconds\n")
+		fmt.Fprintf(os.Stderr, "\t\tnever and cached only apply to classical and standalone keys;\n")
+		fmt.Fprintf(os.Stderr, "\t\tpost-quantum pairs need always.\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -config CONFIG\n")
 		fmt.Fprintf(os.Stderr, "\t\tProvision the identities defined in the config file.\n")
@@ -105,6 +114,7 @@ func main() {
 	resetFlag := flag.Bool("really-delete-all-piv-keys", false, "setup: reset the PIV applet")
 	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
 	setupSlot := flag.String("slot", "", "setup: PIV slot to configure (Authentication, Signature, KeyManagement, CardAuthentication, or retired slot 82-95)")
+	algorithmFlag := flag.String("algorithm", "auto", "setup: key algorithm ("+setupAlgorithmChoices()+")")
 	touchFlag := flag.String("touch", "always", `setup: touch policy for generated keys ("always", "never", or "cached")`)
 	dumpFlag := flag.Bool("dump", false, "dump: show all public keys on the connected YubiKey")
 	verifyPath := flag.String("verify-attestation", "", "verify: path to attestation certificate pairs")
@@ -125,9 +135,16 @@ func main() {
 		if *verifyPath == "" || *publicKeysPath == "" {
 			log.Fatal("-verify-attestation and -public-keys must be used together")
 		}
-		if *setupFlag || *dumpFlag || visited["l"] || visited["slot"] || visited["touch"] || visited["really-delete-all-piv-keys"] {
+		if *setupFlag || *dumpFlag || visited["l"] || visited["algorithm"] ||
+			visited["slot"] || visited["touch"] || visited["really-delete-all-piv-keys"] {
 			log.Fatal("attestation verification cannot be combined with agent, dump, or setup options")
 		}
+	}
+	if *setupFlag && *dumpFlag {
+		log.Fatalln("-setup and -dump are mutually exclusive")
+	}
+	if !*setupFlag && (visited["algorithm"] || visited["slot"] || visited["touch"] || visited["really-delete-all-piv-keys"]) {
+		log.Fatalln("-algorithm, -slot, -touch, and -really-delete-all-piv-keys require -setup")
 	}
 
 	if *quietFlag {
@@ -155,28 +172,78 @@ func main() {
 		return
 	}
 
+	protectPQMemory()
+
 	if *dumpFlag {
 		log.SetFlags(0)
 		yk := connectForSetup()
 		printKeys(yk, cfg.Slots, cfg.Attestation)
 	} else if *setupFlag {
 		log.SetFlags(0)
+		algorithm, err := parseSetupAlgorithm(*algorithmFlag)
+		if err != nil {
+			log.Fatalln(err)
+		}
+		if algorithm != 0 && !visited["slot"] {
+			log.Fatalln("a non-auto -algorithm requires an explicit -slot")
+		}
 		touchPolicy, err := parseTouchPolicy(*touchFlag)
 		if err != nil {
 			log.Fatalln(err)
 		}
 		yk := connectForSetup()
-		if *resetFlag {
-			runReset(yk)
+		defer yk.Close()
+		conditional := cfg.conditional != nil
+		selected := cfg.Slots
+		if conditional || !visited["slot"] || len(cfg.AutoPQ) != 0 {
+			resolved, err := selectSetupSlots(yk, cfg, algorithm != 0 || *resetFlag)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if cfg.ExplicitSlots {
+				cfg.Slots, cfg.AutoPQ = resolved, nil
+			}
+			selected = resolved
 		}
-		if *setupSlot != "" {
-			sc, err := slotForSetup(*setupSlot, cfg.Slots)
+		if visited["slot"] {
+			sc, err := slotForSetup(*setupSlot, selected)
 			if err != nil {
 				log.Fatalln(err)
 			}
-			runSetupSlots(yk, []slotConfig{sc}, *resetFlag, cfg.Attestation, touchPolicy)
+			if conditional && !slices.Contains(selected, sc) {
+				log.Fatalf("slot %s is not configured for the connected YubiKey", sc.Slot)
+			}
+			selected = []slotConfig{sc}
+		}
+		if algorithm == algorithmMLKEM768 && (!cfg.ExplicitSlots || configuredSlotAlgorithm(selected[0]) != algorithmMLKEM768) {
+			log.Fatalln("ML-KEM generation requires an explicit KEM identity in the YAML configuration")
+		}
+		if err := validateSetupSelection(cfg, selected); err != nil {
+			log.Fatal(err)
+		}
+		if *resetFlag && slices.ContainsFunc(selected, func(sc slotConfig) bool { return sc.isSplit() || sc.isPaired() }) {
+			log.Fatal("cannot reset PIV to provision a hybrid enrollment")
+		}
+		plan, err := preflightSetup(yk.Version(), selected, algorithm, touchPolicy)
+		if err != nil {
+			log.Fatalln(err)
+		}
+		if *resetFlag {
+			for _, sc := range plan {
+				if err := validateClassicalSigningGeneration(yk.Version(), cfg, sc); err != nil {
+					log.Fatal(err)
+				}
+			}
+			runResetSetup(yk, plan, cfg.Attestation, touchPolicy)
 		} else {
-			runSetupSlots(yk, cfg.Slots, *resetFlag, cfg.Attestation, touchPolicy)
+			if !cfg.ExplicitSlots && !visited["slot"] && !visited["touch"] {
+				for i := range plan {
+					plan[i].keepPolicy = true
+				}
+			}
+			if err := runSetupReconciliation(yk, plan, cfg, *configPath != ""); err != nil {
+				log.Fatal(err)
+			}
 		}
 	} else {
 		if *socketPath == "" {

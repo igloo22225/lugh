@@ -31,9 +31,7 @@ type enrollmentTestToken struct {
 }
 
 func (t *enrollmentTestToken) Serial() (uint32, error) { return t.serial, t.serialErr }
-
-func (t *enrollmentTestToken) Version() piv.Version { return t.version }
-
+func (t *enrollmentTestToken) Version() piv.Version    { return t.version }
 func (t *enrollmentTestToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
 	t.infoCalls++
 	info, ok := t.infos[slot]
@@ -42,7 +40,6 @@ func (t *enrollmentTestToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
 	}
 	return info, nil
 }
-
 func (t *enrollmentTestToken) Certificate(slot piv.Slot) (*x509.Certificate, error) {
 	if cert := t.certs[slot]; cert != nil {
 		return cert, nil
@@ -85,6 +82,80 @@ func defaultSplitSlots() []slotConfig {
 	return []slotConfig{
 		{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split"},
 		{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split"},
+	}
+}
+
+func TestSplitPreflightAndFreshSelection(t *testing.T) {
+	enrollmentTestEnv(t)
+	cfg := parsedConfig{Slots: defaultSlotConfig()}
+	token := &enrollmentTestToken{serial: 41, version: piv.Version{Major: 5, Minor: 7}, infos: make(map[piv.Slot]piv.KeyInfo)}
+	occupied := map[piv.Slot]bool{}
+	isOccupied := func(slot piv.Slot) (bool, error) { return occupied[slot], nil }
+	selectSlots := func() ([]slotConfig, error) { return selectSetupForToken(token, cfg, false, isOccupied) }
+	for _, v := range []piv.Version{{Major: 5, Minor: 7}, {Major: 6}} {
+		token.version = v
+		slots, err := selectSlots()
+		want := defaultSplitSigningSlots()
+		if v.Major == 6 && hardwarePQEnabled {
+			want = freshHardwareSigningSlots()
+		}
+		if err != nil || !reflect.DeepEqual(slots, want) {
+			t.Fatalf("fresh selection %v: %+v, %v", v, slots, err)
+		}
+	}
+	token.version = piv.Version{Major: 5, Minor: 4, Patch: 3}
+	slots, err := selectSlots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPlan, err := preflightSetup(token.version, slots, 0, piv.TouchPolicyAlways)
+	if err != nil || len(oldPlan) != 1 || oldPlan[0].Slot != piv.SlotAuthentication ||
+		oldPlan[0].Algorithm != piv.AlgorithmEC384 || !oldPlan[0].isSplit() ||
+		oldPlan[0].SignatureAlgorithm != KeyAlgoMLDSA87P384 || oldPlan[0].Name != "" {
+		t.Fatalf("firmware %v must provision only the P-384 hybrid on the base socket: %+v, %v", token.version, oldPlan, err)
+	}
+	occupied[piv.SlotAuthentication] = true
+	if _, err := selectSlots(); err == nil {
+		t.Fatal("default hybrid setup did not protect the occupied Authentication slot")
+	}
+	classical := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "legacy"}
+	classicalPlan := reconcileSlot(classical, piv.AlgorithmEC384)
+	if err := validateClassicalSigningGeneration(token.version, cfg, classicalPlan); err == nil {
+		t.Fatal("allowed implicit classical signing key generation")
+	}
+	explicit := parsedConfig{ExplicitSlots: true, Slots: []slotConfig{classical}}
+	if err := validateClassicalSigningGeneration(token.version, explicit, classicalPlan); err != nil {
+		t.Fatalf("explicit ssh-classical was rejected: %v", err)
+	}
+	token.version = piv.Version{Patch: 1}
+	if _, err := selectSlots(); err == nil {
+		t.Fatal("accepted unresolved development firmware")
+	}
+	token.version = piv.Version{Major: 5, Minor: 7}
+	occupied[piv.SlotAuthentication] = true
+	slots, err = selectSlots()
+	if err != nil || !reflect.DeepEqual(slots, defaultSlotConfig()) {
+		t.Fatalf("legacy populated token: %+v, %v", slots, err)
+	}
+	delete(occupied, piv.SlotAuthentication)
+	occupied[piv.SlotKeyManagement] = true
+	if _, err := selectSlots(); err == nil {
+		t.Fatal("accepted partially occupied split slots")
+	}
+	plan, err := preflightSetup(token.version, defaultSplitSlots(), 0, piv.TouchPolicyAlways)
+	if err != nil || len(plan) != 2 || plan[0].Algorithm != piv.AlgorithmEd25519 || plan[1].Algorithm != piv.AlgorithmX25519 || plan[0].TouchPolicy != piv.TouchPolicyAlways || plan[1].TouchPolicy != piv.TouchPolicyAlways {
+		t.Fatalf("split plan: %+v, %v", plan, err)
+	}
+	if _, err := preflightSetup(token.version, defaultSplitSlots(), 0, piv.TouchPolicyNever); err == nil {
+		t.Fatal("split allowed without touch")
+	}
+	defaults := defaultSplitSlots()
+	twoRoles := parsedConfig{ExplicitSlots: true, Slots: defaults}
+	if err := validateSetupSelection(twoRoles, defaults[:1]); err == nil {
+		t.Fatal("single named slot silently selected half a split enrollment")
+	}
+	if err := validateSetupSelection(twoRoles, defaults); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -323,7 +394,6 @@ func (t restrictedCertificateToken) AttestationCertificate() (*x509.Certificate,
 	}
 	return t.attestation, nil
 }
-
 func (t restrictedCertificateToken) Certificate(slot piv.Slot) (*x509.Certificate, error) {
 	if cert := t.certificates[slot]; cert != nil {
 		return cert, nil

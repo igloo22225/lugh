@@ -4,14 +4,16 @@ yubikey-agent is a seamless ssh-agent for YubiKeys.
 
 * **Easy to use.** A one-command setup, one environment variable, and it just runs in the background.
 * **Indestructible.** Tolerates unplugging, sleep, and suspend. Never needs restarting.
-* **Compatible.** Provides a public key that works with all services and servers.
-* **Secure.** The key is generated on the YubiKey and can't be extracted. Every session requires the PIN, every login requires a touch. Setup takes care of PUK and management key.
+* **Post-quantum.** Setup generates a hybrid post-quantum SSH key by default, and classical keys keep working for servers that need them.
+* **Secure.** The classical key is generated on the YubiKey and can't be extracted. Every session requires the PIN, every login requires a touch. Setup takes care of PUK and management key.
 
 Written in pure Go, it's based on [github.com/go-piv/piv-go](https://github.com/go-piv/piv-go) and [golang.org/x/crypto/ssh](https://golang.org/x/crypto/ssh).
 
 ![](https://user-images.githubusercontent.com/1225294/81489747-63a03b00-9247-11ea-923a-b7434bcf7fd1.png)
 
 ## Installation
+
+The packages below install upstream yubikey-agent, which doesn't have the post-quantum keys described here. To get those, [build from source](#building-from-source).
 
 ### macOS
 
@@ -94,6 +96,28 @@ This builds `./yubikey-agent`. Use `make` rather than `go build`: it adds a smal
 go run ./contrib/piv-object-overlay test ./...
 ```
 
+## Post-quantum keys
+
+On a fresh YubiKey, `yubikey-agent -setup` generates one hybrid SSH key on the base socket. A hybrid combines a classical key with a post-quantum one, so it stays secure as long as either half does.
+
+* Firmware 5.7 and later get `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519).
+* Firmware 4.3 to 5.6 get `ssh-mldsa87-p384` (ML-DSA-87 + ECDSA P-384). Mainline OpenSSH doesn't support this one.
+* Older firmware has no default; use a config with `ssh-classical` (P-384, or P-256 before firmware 4.0). As in original yubikey-agent, setup on these keys only spots existing keys by their certificate.
+
+Both your SSH client and the server need to support the key type. If they don't, configure an `ssh-classical` identity instead (see [Configuration](#configuration-and-multiple-identities)).
+
+Setup doesn't replace or migrate existing keys unless you approve it. If the Authentication slot already has a key, such as one made by original `yubikey-agent -setup`, it's kept and keeps working. Use `yubikey-agent -dump` to print the public keys again later.
+
+There are two ways to run the post-quantum half: in software, which works with any supported YubiKey, and on the YubiKey itself, which needs beta hardware.
+
+### Software mode
+
+This is what `make` builds. The classical key is generated on the YubiKey, as always. The post-quantum key is a seed that setup encrypts and stores on the YubiKey, next to the classical key. After you unlock the YubiKey with your PIN, the computer reads the seed and does the post-quantum math.
+
+**Only enter your PIN on a computer you trust: it could copy the post-quantum half of the key.** Keep an independent backup key in case the YubiKey is lost or reset.
+
+Everything the agent needs is stored on the YubiKey, so to use it on another machine, just plug it in.
+
 ## Advanced topics
 
 ### Coexisting with other `ssh-agent`s
@@ -147,6 +171,10 @@ identities:
 
 Each identity gets its own socket: with `-l /opt/homebrew/var/run/yubikey-agent` and `name: main`, the socket is `/opt/homebrew/var/run/yubikey-agent-main`. `name: ""` uses the path itself, and omitting `name` uses the slot name (`Authentication`, `Signature`, ...). See [config_example.yaml](config_example.yaml).
 
+Setup saves the layout on the YubiKey, so the agent works without the config file after that. To add identities, rerun `yubikey-agent -setup -config ...`: it shows what will change, reuses compatible keys, and keeps everything not in the config. If a key really has to be replaced, it says so and asks you to type a confirmation. Check your SSH authorized keys and anything encrypted to that key first.
+
+Default setup and automatic placement leave the retired slots alone, since age-plugin-yubikey uses them. To share an identity with it, configure `mlkem768p256` in a free retired slot, run setup, and export it with `age-plugin-yubikey --identity --slot N` (the plugin numbers retired slots 1 to 20). Only provision with one tool at a time.
+
 The old `keyslots` config format is no longer accepted. Translate entries to `ssh-classical` or `ecdh-classical`, keeping the slot and name.
 
 ### Conflicts with `gpg-agent` and Yubikey Manager
@@ -198,7 +226,7 @@ If the PUK is also entered incorrectly three times, the key is permanently irrec
 Keys generated on-yubikey can receive an attestation certificate verifying that the key was generated on-device, the policy of the key (i.e. is touch required / is a pin required) and some details about the yubikey (serial, version, etc...).
 The public key of the attestation certificate is the same public key provided by Yubikey-agent, allowing a third party to verify that a paticular key was generated in accordance with a paticular policy.
 
-`yubikey-agent` can produce attestation information as two base64-encoded certificates seperated by a pipe. The first is the per-key certificate while the second is a per-device intermediate. Copies of the root certificate can be found on [Yubico's website](https://developers.yubico.com/PIV/Introduction/PIV_attestation.html).
+`yubikey-agent` can produce attestation information as base64-encoded certificates seperated by pipes. The first is the per-key certificate while the last is a per-device intermediate; a hybrid that's fully on the YubiKey has a certificate for each half. In software mode only the classical half is attested, not the post-quantum seed. Copies of the root certificate can be found on [Yubico's website](https://developers.yubico.com/PIV/Introduction/PIV_attestation.html).
 
 Key attestation is toggled in the optional agent config:
 

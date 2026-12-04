@@ -1,10 +1,13 @@
 package main
 
 import (
+	"crypto"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -28,6 +31,55 @@ func generateValidationCert(yk *piv.YubiKey, slot piv.Slot) string {
 type attestationSource interface {
 	Attest(piv.Slot) (*x509.Certificate, error)
 	AttestationCertificate() (*x509.Certificate, error)
+}
+
+type attestationToken interface {
+	runtimeToken
+	attestationSource
+}
+
+// A hardware pair has two slot certificates issued by the same device
+// certificate. Keep both leaves together and include the issuer only once.
+func printIdentityAttestation(out io.Writer, yk attestationSource, sc slotConfig) error {
+	name := slotDisplayName(sc)
+	if sc.isPureSoftwareKEM() {
+		_, err := fmt.Fprintf(out, "\nAttestation (%s): N/A (software-only KEM)\n", name)
+		return err
+	}
+	leaf, err := yk.Attest(sc.Slot)
+	if err != nil {
+		return fmt.Errorf("attesting slot %s: %w", sc.Slot, err)
+	}
+	var classical *x509.Certificate
+	if sc.isPaired() {
+		classical, err = yk.Attest(sc.PairedSlot)
+		if err != nil {
+			return fmt.Errorf("attesting slot %s: %w", sc.PairedSlot, err)
+		}
+	}
+	issuer, err := yk.AttestationCertificate()
+	if err != nil {
+		return fmt.Errorf("reading device attestation certificate: %w", err)
+	}
+	if leaf == nil || len(leaf.Raw) == 0 || issuer == nil || len(issuer.Raw) == 0 ||
+		(sc.isPaired() && (classical == nil || len(classical.Raw) == 0)) {
+		return fmt.Errorf("incomplete attestation for %s", name)
+	}
+	encoding := base64.StdEncoding
+	size := encoding.EncodedLen(len(leaf.Raw)) + 1 + encoding.EncodedLen(len(issuer.Raw))
+	if classical != nil {
+		name += "; both hardware components"
+		size += 1 + encoding.EncodedLen(len(classical.Raw))
+	} else if sc.isSplit() {
+		name += "; classical component only"
+	}
+	bundle := encoding.AppendEncode(make([]byte, 0, size), leaf.Raw)
+	if classical != nil {
+		bundle = encoding.AppendEncode(append(bundle, '|'), classical.Raw)
+	}
+	bundle = encoding.AppendEncode(append(bundle, '|'), issuer.Raw)
+	_, err = fmt.Fprintf(out, "\nAttestation (%s): %s\n", name, bundle)
+	return err
 }
 
 func supportsSlotAttestation(v piv.Version) bool {
@@ -81,6 +133,36 @@ func splitKeyInfo(yk runtimeToken, serial uint32) func(piv.Slot) (piv.KeyInfo, e
 		}
 		return piv.KeyInfo{PublicKey: slotCert.PublicKey, PINPolicy: proof.PINPolicy, TouchPolicy: proof.TouchPolicy}, nil
 	}
+}
+
+func marshalPublicKeyPEM(pub crypto.PublicKey) ([]byte, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), nil
+}
+
+func printConfiguredPublicKey(out io.Writer, yk attestationToken, sc slotConfig, attestation bool) error {
+	key, err := configuredPublicKey(yk, sc)
+	if sc.isPaired() && errors.Is(err, piv.ErrNotFound) {
+		_, err := fmt.Fprintf(out, "Slot %s provisioned; pair %s/%s is incomplete: %v\n", sc.Slot, sc.Slot, sc.PairedSlot, err)
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("slot %s was provisioned but its public identity is unavailable: %w", sc.Slot, err)
+	}
+	identitySlot := sc.Slot
+	if sc.componentOnly() {
+		identitySlot = sc.PairedSlot
+	}
+	if _, err := fmt.Fprintf(out, "\n🔑 PIV identity for slot %s:\n%s", identitySlot, ssh.MarshalAuthorizedKey(key)); err != nil {
+		return err
+	}
+	if attestation {
+		return printIdentityAttestation(out, yk, sc)
+	}
+	return nil
 }
 
 func printKeys(yk *piv.YubiKey, slots []slotConfig, includeAttestations bool) {
