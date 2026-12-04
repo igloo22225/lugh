@@ -23,19 +23,20 @@ var slotNames = map[string]piv.Slot{
 	"CardAuthentication": piv.SlotCardAuthentication,
 }
 
-func parseRetiredSlot(name string) (piv.Slot, bool) {
-	id, err := strconv.ParseUint(name, 16, 32)
-	if err != nil {
-		return piv.Slot{}, false
-	}
-	return piv.RetiredKeyManagementSlot(uint32(id))
-}
-
 func lookupSlot(name string) (piv.Slot, bool) {
 	if slot, ok := slotNames[name]; ok {
 		return slot, true
 	}
-	return parseRetiredSlot(name)
+	id, err := strconv.ParseUint(name, 16, 32)
+	if err != nil {
+		return piv.Slot{}, false
+	}
+	for _, slot := range slotNames {
+		if slot.Key == uint32(id) {
+			return slot, true
+		}
+	}
+	return piv.RetiredKeyManagementSlot(uint32(id))
 }
 
 type slotConfig struct {
