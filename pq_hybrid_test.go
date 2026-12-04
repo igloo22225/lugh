@@ -9,9 +9,34 @@ import (
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/mlkem"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"testing"
+
+	"github.com/go-piv/piv-go/v2/piv"
 )
+
+type hybridTestCertificateCard struct {
+	cert   *x509.Certificate
+	writes int
+	drop   bool
+}
+
+func (c *hybridTestCertificateCard) Certificate(piv.Slot) (*x509.Certificate, error) {
+	if c.cert == nil {
+		return nil, piv.ErrNotFound
+	}
+	return c.cert, nil
+}
+
+func (c *hybridTestCertificateCard) SetCertificate(_ []byte, _ piv.Slot, cert *x509.Certificate) error {
+	c.writes++
+	if !c.drop {
+		c.cert = cert
+	}
+	return nil
+}
 
 func hybridTestRecords(t *testing.T) ([]*pqRecord, [][]byte) {
 	t.Helper()
@@ -116,6 +141,101 @@ func TestHybridSeedDER(t *testing.T) {
 		if _, _, err := decodeHybridSeed(input); err == nil {
 			t.Fatalf("accepted malformed private key %d", i)
 		}
+	}
+}
+
+func TestHybridCertificateRoundTrip(t *testing.T) {
+	records, _ := hybridTestRecords(t)
+	for i, r := range records {
+		cert, err := hybridCertificate(r)
+		if err != nil {
+			t.Fatalf("certificate %d: %v", i, err)
+		}
+		if len(cert.Raw) > 3052 {
+			t.Fatalf("certificate %d exceeds PIV size", i)
+		}
+		if cert.Version != 3 || len(cert.Signature) != 0 || len(cert.Extensions) != 1 || !cert.Extensions[0].Critical || !cert.Extensions[0].Id.Equal(hybridExtensionOID) {
+			t.Fatal("incorrect unsigned certificate")
+		}
+		var outer hybridUnsignedCertificate
+		if rest, err := asn1.Unmarshal(cert.Raw, &outer); err != nil || len(rest) != 0 || !outer.SignatureAlgorithm.Algorithm.Equal(hybridUnsignedOID) || len(outer.SignatureAlgorithm.Parameters.FullBytes) != 0 || outer.Signature.BitLength != 0 {
+			t.Fatal("incorrect RFC 9925 signature")
+		}
+		slot, _ := lookupSlot(fmtSlot(r.Slot))
+		card := &hybridTestCertificateCard{cert: cert}
+		got, err := readHybridRecord(card, slot)
+		if err != nil || got.Slot != r.Slot || !got.Certificate || !bytes.Equal(got.Pub, r.Pub) {
+			t.Fatalf("certificate round trip %d: %v", i, err)
+		}
+	}
+}
+
+func fmtSlot(slot byte) string {
+	const hex = "0123456789abcdef"
+	return string([]byte{hex[slot>>4], hex[slot&15]})
+}
+
+func TestHybridCertificateRejectsInvalidExtensions(t *testing.T) {
+	records, _ := hybridTestRecords(t)
+	cert, err := hybridCertificate(records[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outer hybridUnsignedCertificate
+	if _, err := asn1.Unmarshal(cert.Raw, &outer); err != nil {
+		t.Fatal(err)
+	}
+	var tbs hybridTBSCertificate
+	if _, err := asn1.Unmarshal(outer.TBS.FullBytes, &tbs); err != nil {
+		t.Fatal(err)
+	}
+	slot := piv.SlotAuthentication
+	for name, mutate := range map[string]func(*hybridTBSCertificate){
+		"missing":     func(v *hybridTBSCertificate) { v.Extensions = nil },
+		"noncritical": func(v *hybridTBSCertificate) { v.Extensions[0].Critical = false },
+		"wrong algorithm": func(v *hybridTBSCertificate) {
+			v.Extensions[0].Value = []byte{0x30, 0x08, 0x30, 0x03, 0x06, 0x01, 0x2a, 0x03, 0x01, 0x00}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := tbs
+			v.Extensions = append([]pkix.Extension(nil), tbs.Extensions...)
+			mutate(&v)
+			encoded, err := asn1.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			modified := outer
+			modified.TBS.FullBytes = encoded
+			encoded, err = asn1.Marshal(modified)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hybridRecordFromCertificate(&x509.Certificate{Raw: encoded}, slot); err == nil {
+				t.Fatal("invalid hybrid certificate accepted")
+			}
+		})
+	}
+	if _, err := hybridRecordFromCertificate(&x509.Certificate{Raw: append(bytes.Clone(cert.Raw), 0)}, slot); err == nil {
+		t.Fatal("trailing certificate data accepted")
+	}
+}
+
+func TestHybridCertificateWriteProtection(t *testing.T) {
+	records, _ := hybridTestRecords(t)
+	card := &hybridTestCertificateCard{}
+	if err := writeHybridCertificate(card, nil, records[0], nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHybridCertificate(card, nil, records[0], nil); err != nil || card.writes != 1 {
+		t.Fatalf("idempotent write: %v", err)
+	}
+	if err := writeHybridCertificate(card, nil, records[2], nil); err == nil || card.writes != 1 {
+		t.Fatal("overwrote existing certificate")
+	}
+	dropped := &hybridTestCertificateCard{drop: true}
+	if err := writeHybridCertificate(dropped, nil, records[0], nil); err == nil {
+		t.Fatal("failed certificate write reported success")
 	}
 }
 
