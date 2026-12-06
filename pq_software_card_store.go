@@ -15,17 +15,6 @@ import (
 	"golang.org/x/crypto/cryptobyte"
 )
 
-// These optional interfaces are provided by the PIV object overlay. In
-// particular, reads do not select an applet or change the PIN state.
-type pqObjectReader interface {
-	ReadObject(uint32) ([]byte, error)
-}
-
-type pqObjectCard interface {
-	pqObjectReader
-	WriteObject([]byte, uint32, []byte) error
-}
-
 const (
 	cardPQIrisObject  = uint32(0x5fc121)
 	cardPQDataBase    = uint32(0x5fa100)
@@ -45,11 +34,6 @@ const (
 )
 
 var errForeignCardPQObject = errors.New("foreign PIV data object")
-
-func cardPQPINRequired(err error) bool {
-	var status interface{ Status() uint16 }
-	return errors.As(err, &status) && status.Status() == 0x6982
-}
 
 // cardPQTLVs parses definite-length BER. FullBytes retains the original
 // encoding of every field, so unknown Iris fields survive an update unchanged.
