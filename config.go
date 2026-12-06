@@ -2,9 +2,11 @@ package main
 
 import (
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -53,6 +55,8 @@ type slotConfig struct {
 	Name               string
 	Purpose            SlotPurpose
 	SkipTouch          bool
+	pinPolicy          piv.PINPolicy
+	touchPolicy        piv.TouchPolicy
 	PostQuantum        PostQuantumRole
 	PairedSlot         piv.Slot
 	KEMCurve           string
@@ -60,11 +64,15 @@ type slotConfig struct {
 	Provider           string
 }
 
-func (sc slotConfig) isSplit() bool { return sc.Provider == "split" }
-
-func (sc slotConfig) isPureSoftwareKEM() bool {
-	return sc.isSplit() && sc.Purpose == PurposeEncryption && sc.PostQuantum == PostQuantumPQ
+func validPQPINPolicy(p piv.PINPolicy) bool {
+	return p == piv.PINPolicyNever || p == piv.PINPolicyOnce || p == piv.PINPolicyAlways
 }
+
+func validPQTouchPolicy(t piv.TouchPolicy) bool {
+	return t == piv.TouchPolicyNever || t == piv.TouchPolicyAlways || t == piv.TouchPolicyCached
+}
+
+func (sc slotConfig) isSplit() bool { return sc.Provider == "split" }
 
 func (sc slotConfig) isPaired() bool {
 	return sc.PairedSlot.Key != 0
@@ -76,30 +84,49 @@ func (sc slotConfig) componentOnly() bool {
 
 type configFile struct {
 	Identities  []identityConfig `yaml:"identities"`
-	AutoPQ      *bool            `yaml:"auto-pq,omitempty"`
 	Attestation bool             `yaml:"attestation"`
 }
 
 type identityConfig struct {
-	Name      *string `yaml:"name"`
-	Algorithm string  `yaml:"algorithm"`
-	PIVSlot   string  `yaml:"piv-slot"`
-	PQSlot    string  `yaml:"pq-slot"`
-	SkipTouch bool    `yaml:"skip-touch"`
-	Requires  string  `yaml:"requires,omitempty"`
+	Name        *string `yaml:"name"`
+	Algorithm   string  `yaml:"algorithm"`
+	PIVSlot     string  `yaml:"piv-slot"`
+	PQSlot      string  `yaml:"pq-slot"`
+	SkipTouch   bool    `yaml:"skip-touch"`
+	PINPolicy   string  `yaml:"pin-policy"`
+	TouchPolicy string  `yaml:"touch-policy"`
+	Requires    string  `yaml:"requires,omitempty"`
 }
 
 type parsedConfig struct {
 	Slots         []slotConfig
-	AutoPQ        []int // Indices in Slots eligible for automatic on-token placement.
 	Attestation   bool
 	ExplicitSlots bool
 	conditional   []identityConfig
-	autoPQ        bool
 }
 
 func (id identityConfig) slots() ([]slotConfig, error) {
 	sc := slotConfig{Purpose: PurposeSignature, Provider: "legacy", SkipTouch: id.SkipTouch}
+	if id.PINPolicy != "" {
+		var err error
+		sc.pinPolicy, err = parsePINPolicy(id.PINPolicy)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pin-policy: %w", err)
+		}
+	}
+	if id.TouchPolicy != "" {
+		var err error
+		sc.touchPolicy, err = parseTouchPolicy(id.TouchPolicy)
+		if err != nil {
+			return nil, fmt.Errorf("invalid touch-policy: %w", err)
+		}
+	}
+	if sc.SkipTouch && sc.touchPolicy != 0 && sc.touchPolicy != piv.TouchPolicyNever {
+		return nil, errors.New("skip-touch conflicts with touch-policy other than never")
+	}
+	if sc.touchPolicy == piv.TouchPolicyNever {
+		sc.SkipTouch = true
+	}
 	if id.PIVSlot != "" {
 		var ok bool
 		sc.Slot, ok = lookupSlot(id.PIVSlot)
@@ -126,17 +153,7 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		if sc.Slot.Key == 0 || pqSlot.Key != 0 {
 			return nil, fmt.Errorf("%s requires a piv-slot and no PQ key", id.Algorithm)
 		}
-	case KeyAlgoMLKEM768:
-		if sc.Slot.Key != 0 {
-			return nil, fmt.Errorf("%s cannot have a classical piv-slot", id.Algorithm)
-		}
-		sc.Purpose, sc.PostQuantum = PurposeEncryption, PostQuantumPQ
-		if pqSlot.Key == 0 {
-			sc.Provider = "split"
-		} else {
-			sc.Slot, sc.Provider = pqSlot, "hardware"
-		}
-	case KeyAlgoMLDSA44ED25519, KeyAlgoMLDSA87P384, KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P256, KeyAlgoMLKEM768P384:
+	case KeyAlgoMLDSA44ED25519, KeyAlgoMLDSA87P384, KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P384:
 		if sc.Slot.Key == 0 {
 			return nil, fmt.Errorf("%s requires a classical piv-slot", id.Algorithm)
 		}
@@ -147,33 +164,23 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		default:
 			sc.Purpose = PurposeEncryption
 			switch id.Algorithm {
-			case KeyAlgoMLKEM768P256:
-				sc.KEMCurve = "p256"
 			case KeyAlgoMLKEM768P384:
 				sc.KEMCurve = "p384"
 			}
 		}
 		sc.Provider = "split"
-		if pqSlot.Key != 0 && id.Algorithm == KeyAlgoMLKEM768P256 {
-			return nil, fmt.Errorf("%s does not support an explicit on-token pq-slot", id.Algorithm)
-		}
 	default:
 		return nil, fmt.Errorf("unknown identity algorithm %q", id.Algorithm)
-	}
-	if sc.SkipTouch && (sc.isSplit() || pqSlot.Key != 0) {
-		return nil, fmt.Errorf("skip-touch is only supported for classical identities")
 	}
 	switch {
 	case id.Name != nil:
 		sc.Name = *id.Name
-	case id.Algorithm == KeyAlgoMLKEM768:
-		sc.Name = KeyAlgoMLKEM768
 	default:
 		sc.Name = slotName(sc.Slot)
 	}
 	if pqSlot.Key != 0 && pqSlot != sc.Slot {
 		classical := slotConfig{Slot: sc.Slot, Purpose: sc.Purpose, Provider: "hardware", PostQuantum: PostQuantumClassical,
-			PairedSlot: pqSlot, KEMCurve: sc.KEMCurve, SignatureAlgorithm: sc.SignatureAlgorithm}
+			PairedSlot: pqSlot, KEMCurve: sc.KEMCurve, SignatureAlgorithm: sc.SignatureAlgorithm, pinPolicy: sc.pinPolicy}
 		sc.Slot, sc.PairedSlot = pqSlot, classical.Slot
 		sc.Provider, sc.PostQuantum = "hardware", PostQuantumPQ
 		return []slotConfig{classical, sc}, nil
@@ -196,8 +203,7 @@ func loadConfig(path string) (parsedConfig, error) {
 	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
 		return parsedConfig{}, fmt.Errorf("expected a single YAML configuration document")
 	}
-	autoPQ := cfg.AutoPQ == nil || *cfg.AutoPQ
-	out := parsedConfig{Attestation: cfg.Attestation, autoPQ: autoPQ}
+	out := parsedConfig{Attestation: cfg.Attestation}
 	if len(cfg.Identities) == 0 {
 		out.Slots = defaultSlotConfig()
 		return out, nil
@@ -231,9 +237,6 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 		if err != nil {
 			return parsedConfig{}, fmt.Errorf("identity %d: %w", i+1, err)
 		}
-		if cfg.autoPQ && hardwarePQEnabled && id.PQSlot == "" && supportsAutomaticPQPlacement(id.Algorithm) {
-			cfg.AutoPQ = append(cfg.AutoPQ, len(cfg.Slots))
-		}
 		cfg.Slots = append(cfg.Slots, slots...)
 	}
 	if len(cfg.Slots) == 0 {
@@ -256,12 +259,12 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 		}
 		return parsedConfig{}, fmt.Errorf("YubiKey reported unresolved development firmware version 0.0.1")
 	}
-	if !supportsSlotAttestation(v) {
-		return parsedConfig{}, fmt.Errorf("conditional identities require YubiKey firmware 4.3 or later; the connected device reported %d.%d.%d", v.Major, v.Minor, v.Patch)
-	}
 	modern := supportsEd25519(v)
 	var fips bool
-	if modern {
+	needsFIPS := slices.ContainsFunc(cfg.conditional, func(id identityConfig) bool {
+		return id.Requires == "fips" || id.Requires == "x25519"
+	})
+	if modern && (needsFIPS || !tokenSupportsNativePQ(v)) {
 		token, ok := yk.(interface {
 			AttestationCertificate() (*x509.Certificate, error)
 		})
@@ -290,7 +293,7 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 		case "fips":
 			return modern && fips
 		case "native-pq":
-			return hardwarePQEnabled && v.Major >= 6 && !fips
+			return hardwarePQCapable(v)
 		default:
 			return false
 		}
@@ -305,6 +308,8 @@ func defaultSplitSigningSlots() []slotConfig {
 	return []slotConfig{{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split"}}
 }
 
+// normalizeKEMCurve canonicalizes the default X25519 KEM as "" in memory;
+// the on-card manifest encodes that default as enum 0.
 func normalizeKEMCurve(curve string) string {
 	if curve == "x25519" {
 		return ""
@@ -312,6 +317,8 @@ func normalizeKEMCurve(curve string) string {
 	return curve
 }
 
+// normalizeSignatureAlgorithm canonicalizes the default Ed25519 + ML-DSA-44
+// signing profile as "" in memory; the on-card manifest encodes it as enum 0.
 func normalizeSignatureAlgorithm(algorithm string) string {
 	if algorithm == KeyAlgoMLDSA44ED25519 {
 		return ""
@@ -358,12 +365,6 @@ func slotName(slot piv.Slot) string {
 }
 
 func slotDisplayName(sc slotConfig) string {
-	if sc.isPureSoftwareKEM() {
-		if sc.Name == "" {
-			return "Software ML-KEM-768"
-		}
-		return fmt.Sprintf("Software ML-KEM-768 / %s", sc.Name)
-	}
 	for name, s := range slotNames {
 		if s == sc.Slot {
 			if sc.Name != "" && sc.Name != name {
@@ -385,7 +386,7 @@ func slotForSetup(name string, slots []slotConfig) (slotConfig, error) {
 		return slotConfig{}, fmt.Errorf("unknown slot name %q (use a named slot, standard hex ID 9a/9c/9d/9e, or retired slot hex ID 82-95)", name)
 	}
 	for _, sc := range slots {
-		if sc.Slot == slot && !sc.isPureSoftwareKEM() {
+		if sc.Slot == slot {
 			return sc, nil
 		}
 	}

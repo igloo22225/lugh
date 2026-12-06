@@ -123,11 +123,11 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		associated[slot.Key] = true
 	}
 	for id := range 256 {
-		data, err := read(cardPQDataBase | uint32(id))
+		data, err := read(cardPQDataTag(byte(id)))
 		if err != nil {
 			return nil, err
 		}
-		if associated[id] || id == 0 && bytesHaveAgentSlotlessEntry(data) {
+		if associated[id] {
 			r.slots[id].data = len(data)
 		} else {
 			r.other += len(data)
@@ -203,11 +203,6 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		clear(data)
 	}
 	return r, nil
-}
-
-func bytesHaveAgentSlotlessEntry(data []byte) bool {
-	obj, err := parseCardPQObject(0, data)
-	return err == nil && obj.owned >= 0
 }
 
 // Count each verified inline public blob once. A blob with multiple owners,
@@ -301,7 +296,7 @@ func printPIVStorage(out io.Writer, yk pivStorageToken, verifyPIN func() error) 
 		if s.name != "" {
 			label += " / " + strconv.QuoteToGraphic(s.name)
 		}
-		if !s.key && id != 0 {
+		if !s.key {
 			label += " (key not verified)"
 		}
 		keys += n
@@ -314,7 +309,6 @@ func printPIVStorage(out io.Writer, yk pivStorageToken, verifyPIN func() error) 
 		}
 		row(slot.Key, fmt.Sprintf("%02x", slot.Key), label)
 	}
-	row(0, "—", "Slotless software PQ")
 	table.Flush()
 	fmt.Fprintf(&report, "\nPer-key data: %d bytes\nShared enrollment objects: %d bytes\nOther scanned PIV objects: %d bytes\n", keys, r.enrollment, r.other)
 	if r.protected != 0 {

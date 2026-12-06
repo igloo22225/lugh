@@ -2,9 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/mlkem"
 	"errors"
 	"fmt"
 	"testing"
@@ -91,20 +88,6 @@ func TestCardPQIrisOwnership(t *testing.T) {
 	}
 }
 
-func cardStoreTestPure(t *testing.T) (*pqRecord, []byte) {
-	t.Helper()
-	seed := bytes.Repeat([]byte{0x42}, mlkem.SeedSize)
-	key, err := mlkem.NewDecapsulationKey768(seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := newKEMPublicKey(key.EncapsulationKey(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &pqRecord{Slot: 0, Pub: pub.Marshal()}, seed
-}
-
 func TestCardPQRecordsOwnershipAndBinding(t *testing.T) {
 	card := &cardStoreTestCard{objects: make(map[uint32][]byte)}
 	key, err := ensureCardPQKey(card, nil)
@@ -113,70 +96,85 @@ func TestCardPQRecordsOwnershipAndBinding(t *testing.T) {
 	}
 	defer clear(key)
 	inputs := pqTestInputs(t)
-	pure, pureSeed := cardStoreTestPure(t)
-	records := []*pqRecord{{Slot: inputs[1].Slot, Pub: inputs[1].Pub}, pure}
-	seeds := [][]byte{inputs[1].Seed, pureSeed}
-	const serial = 12345678
-	for i, r := range records {
-		if err := preflightCardPQRecord(card, r.Slot, nil); err != nil {
+	records := []*pqRecord{{Slot: inputs[1].Slot, Pub: inputs[1].Pub}, {Slot: 0x82, Pub: inputs[1].Pub}}
+	for _, r := range records {
+		if err := preflightHybridPQRecord(card, r.Slot, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeCardPQRecord(card, nil, key, serial, r, seeds[i], nil); err != nil {
+		if err := writeCardPQRecord(card, nil, key, r, inputs[1].Seed, nil, true, true, nil); err != nil {
 			t.Fatal(err)
 		}
-		got, err := openCardPQRecord(card, key, serial, r)
-		if err != nil || !bytes.Equal(got, seeds[i]) {
+		got, err := openCardPQRecord(card, key, r, true)
+		if err != nil || !bytes.Equal(got, inputs[1].Seed) {
 			t.Fatalf("open slot %02x: %v", r.Slot, err)
 		}
 		clear(got)
-		if _, err := openCardPQRecord(card, key, serial+1, r); err == nil {
-			t.Fatal("wrong token serial accepted")
-		}
-		// Open with the specified piv-data AAD, independently of cardPQAAD.
-		obj, err := parseCardPQObject(r.Slot, card.objects[cardPQDataBase|uint32(r.Slot)])
-		if err != nil {
-			t.Fatal(err)
-		}
-		entry := obj.entries[obj.owned]
-		aad := []byte{0x5f, 0xa1, r.Slot}
-		aad = append(aad, obj.binding...)
-		aad = append(aad, entry.name...)
-		block, _ := aes.NewCipher(key)
-		aead, _ := cipher.NewGCM(block)
-		got, err = aead.Open(nil, entry.value[:12], entry.value[12:], aad)
-		if err != nil || !bytes.Equal(got, seeds[i]) {
-			t.Fatalf("nonconformant piv-data sealed entry: %v", err)
-		}
-		clear(got)
 	}
-	associatedTag := cardPQDataBase | uint32(records[0].Slot)
+	associatedTag := cardPQDataTag(records[0].Slot)
 	associated := bytes.Clone(card.objects[associatedTag])
-	card.objects[associatedTag][len(cardPQDataMagic)] ^= 1
-	if _, err := openCardPQRecord(card, key, serial, records[0]); err == nil {
+	card.objects[associatedTag][len(cardPQDataMagic)]++
+	if _, err := openCardPQRecord(card, key, records[0], true); err == nil {
 		t.Fatal("wrong classical binding accepted")
 	}
 	card.objects[associatedTag] = associated
 	// A foreign entry in the same object must survive discard.
-	foreign, err := cardPQEncodeEntry("other.example/entry", 0, []byte("keep"))
+	foreign, err := cardPQEncodeEntry("other.example/entry", cardPQEntryPlain, []byte("keep"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tag := cardPQDataBase
-	card.objects[tag] = append(card.objects[tag], foreign...)
-	if err := discardCardPQRecord(card, nil, key, serial, pure); err != nil {
+	tag := cardPQDataTag(records[1].Slot)
+	binding, err := cardPQBinding(records[1])
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(card.objects[tag], append([]byte(cardPQDataMagic), foreign...)) {
+	card.objects[tag] = append(card.objects[tag], foreign...)
+	if err := preflightHybridPQRecord(card, records[1].Slot, records[1], binding); err == nil {
+		t.Fatal("preflight allowed replacing a foreign entry's binding")
+	}
+	if err := writeCardPQRecord(card, nil, key, records[1], inputs[1].Seed, records[1], true, true, binding); err != nil {
+		t.Fatalf("replacement with unchanged binding: %v", err)
+	}
+	if !bytes.Contains(card.objects[tag], foreign) {
+		t.Fatal("replacement lost unrelated entry")
+	}
+	before := bytes.Clone(card.objects[tag])
+	newRecord := &pqRecord{Slot: records[1].Slot, Pub: inputs[0].Pub}
+	if err := writeCardPQRecord(card, nil, key, newRecord, inputs[0].Seed, records[1], true, true, binding); err == nil {
+		t.Fatal("replacement changed a foreign entry's binding")
+	}
+	if !bytes.Equal(card.objects[tag], before) {
+		t.Fatal("rejected replacement changed foreign entry")
+	}
+	if err := discardCardPQRecord(card, nil, key, records[1], true); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(card.objects[tag], append(append([]byte(cardPQDataMagic), binding...), foreign...)) {
 		t.Fatal("discard failed to remove seed or preserve unrelated entry")
 	}
-	// Discard without neighbors must replace the ciphertext with a tombstone.
-	sign := records[0]
-	if err := discardCardPQRecord(card, nil, key, serial, sign); err != nil {
+	// Without neighbors, leave an empty bound object that can be reused.
+	first := records[0]
+	if err := discardCardPQRecord(card, nil, key, first, true); err != nil {
 		t.Fatal(err)
 	}
-	obj, err := parseCardPQObject(sign.Slot, card.objects[cardPQDataBase|uint32(sign.Slot)])
-	if err != nil || obj.owned < 0 || obj.entries[obj.owned].name != cardPQTombstone {
-		t.Fatalf("missing owned tombstone: %v", err)
+	obj, err := readCardPQObject(card, first.Slot)
+	if err != nil || len(obj.entries) != 0 {
+		t.Fatalf("discard did not clear owned entries: %v", err)
+	}
+	if err := preflightHybridPQRecord(card, first.Slot, nil, obj.binding); err != nil {
+		t.Fatalf("empty object blocked preflight: %v", err)
+	}
+	if err := writeCardPQRecord(card, nil, key, first, inputs[1].Seed, nil, true, false, obj.binding); err != nil {
+		t.Fatalf("empty object blocked re-enrollment: %v", err)
+	}
+}
+
+func TestCardPQRejectsSlotZero(t *testing.T) {
+	card := &cardStoreTestCard{objects: map[uint32][]byte{cardPQDataBase: []byte(cardPQDataMagic)}}
+	if _, err := readCardPQObject(card, 0); err == nil {
+		t.Fatal("accepted an unassociated PQ object")
+	}
+	if _, err := parseCardPQObject(0, card.objects[cardPQDataBase]); err == nil {
+		t.Fatal("parsed an unassociated PQ object")
 	}
 }
 
@@ -187,37 +185,51 @@ func TestCardPQRejectsMalformedAndFailedWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer clear(key)
-	r, seed := cardStoreTestPure(t)
-	if err := writeCardPQRecord(card, nil, key, 1, r, seed, nil); err != nil {
+	input := pqTestInputs(t)[1]
+	r, seed := &pqRecord{Slot: input.Slot, Pub: input.Pub}, input.Seed
+	if err := writeCardPQRecord(card, nil, key, r, seed, nil, true, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	data := bytes.Clone(card.objects[cardPQDataBase])
-	obj, err := parseCardPQObject(0, data)
+	tag := cardPQDataTag(r.Slot)
+	data := bytes.Clone(card.objects[tag])
+	obj, err := parseCardPQObject(r.Slot, data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	card.objects[cardPQDataBase] = append(bytes.Clone(data), obj.entries[obj.owned].raw...)
-	if err := preflightCardPQRecord(card, 0, r); err == nil {
-		t.Fatal("duplicate seed entry accepted")
+	card.objects[tag] = append(bytes.Clone(data), obj.entries[obj.hybrid].raw...)
+	if err := preflightHybridPQRecord(card, r.Slot, r, nil); err == nil {
+		t.Fatal("duplicate hybrid entry accepted")
 	}
-	plaintext := bytes.Clone(data)
-	plaintext[len(cardPQDataMagic)+1+len(obj.entries[obj.owned].name)] = 0
-	card.objects[cardPQDataBase] = plaintext
-	if err := preflightCardPQRecord(card, 0, r); err == nil {
-		t.Fatal("plaintext seed entry accepted")
+	invalidType := bytes.Clone(data)
+	hybrid := obj.entries[obj.hybrid]
+	offset := len(data) - len(hybrid.raw) + 1 + len(hybrid.name)
+	invalidType[offset] = 2
+	card.objects[tag] = invalidType
+	if err := preflightHybridPQRecord(card, r.Slot, r, nil); err == nil {
+		t.Fatal("invalid hybrid entry type accepted")
 	}
 	tampered := bytes.Clone(data)
-	tampered[len(tampered)-1] ^= 1
-	card.objects[cardPQDataBase] = tampered
-	if _, err := openCardPQRecord(card, key, 1, r); err == nil {
+	tampered[len(tampered)-1]++
+	card.objects[tag] = tampered
+	if _, err := openCardPQRecord(card, key, r, true); err == nil {
 		t.Fatal("tampered ciphertext authenticated")
 	}
-	card.objects[cardPQDataBase] = bytes.Clone(data)
+	writes := card.writes
+	if err := writeCardPQRecord(card, nil, key, r, seed, r, true, true, nil); err == nil {
+		t.Fatal("replaced a record whose previous seed could not authenticate")
+	}
+	if err := discardCardPQRecord(card, nil, key, r, true); err == nil {
+		t.Fatal("discarded a record whose seed could not authenticate")
+	}
+	if card.writes != writes || !bytes.Equal(card.objects[tag], tampered) {
+		t.Fatal("failed authentication modified the on-card record")
+	}
+	card.objects[tag] = bytes.Clone(data)
 	card.dropWrites = true
-	if err := discardCardPQRecord(card, nil, key, 1, r); err == nil {
+	if err := discardCardPQRecord(card, nil, key, r, true); err == nil {
 		t.Fatal("discard reported success without erasing old ciphertext")
 	}
-	if !bytes.Equal(card.objects[cardPQDataBase], data) {
+	if !bytes.Equal(card.objects[tag], data) {
 		t.Fatal("test card unexpectedly changed")
 	}
 }

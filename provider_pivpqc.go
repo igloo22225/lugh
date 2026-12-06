@@ -8,6 +8,7 @@ import (
 	"crypto/mlkem"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
@@ -17,19 +18,11 @@ const hardwarePQEnabled = true
 
 const (
 	algorithmMLDSA44  = piv.AlgorithmMLDSA44
-	algorithmMLDSA65  = piv.AlgorithmMLDSA65
 	algorithmMLDSA87  = piv.AlgorithmMLDSA87
 	algorithmMLKEM768 = piv.AlgorithmMLKEM768
 )
 
 var errHardwareBuildRequired = errors.New("on-token PQ requires the optional hardware-enabled build")
-
-func freshHardwareSigningSlots() []slotConfig {
-	return []slotConfig{
-		{Slot: piv.SlotSignature, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: piv.SlotAuthentication},
-		{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumClassical, PairedSlot: piv.SlotSignature},
-	}
-}
 
 func hardwarePairedPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) {
 	if sc.componentOnly() {
@@ -43,9 +36,9 @@ func hardwarePairedPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, err
 	if err != nil {
 		return nil, fmt.Errorf("classical slot %s: %w", sc.PairedSlot, err)
 	}
-	if pq.PINPolicy != piv.PINPolicyOnce || classical.PINPolicy != piv.PINPolicyOnce ||
-		pq.TouchPolicy != piv.TouchPolicyAlways || classical.TouchPolicy != piv.TouchPolicyNever {
-		return nil, errors.New("paired keys require PIN-once on both slots, PQ touch-always, and classical touch-never")
+	if !validPQPINPolicy(pq.PINPolicy) || pq.PINPolicy != classical.PINPolicy ||
+		!validPQTouchPolicy(pq.TouchPolicy) || classical.TouchPolicy != piv.TouchPolicyNever {
+		return nil, errors.New("paired keys require matching PIN policies (never, once, or always), a valid PQ touch policy, and classical touch-never")
 	}
 	if sc.Purpose == PurposeSignature {
 		pqKey, ok := pq.PublicKey.(*mldsa.PublicKey)
@@ -75,20 +68,80 @@ func hardwarePairedPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, err
 	return newKEMPublicKey(pqKey, classicalKey)
 }
 
+// hardwarePairPrompt shares an always-required PIN only within one operation.
+func hardwarePairPrompt(a *Agent, pinPolicy piv.PINPolicy) (func() (string, error), func()) {
+	if pinPolicy != piv.PINPolicyAlways {
+		return nil, func() {}
+	}
+	var cached []byte
+	return func() (string, error) {
+		if cached == nil {
+			pin, err := a.getPIN()
+			if err != nil {
+				return "", err
+			}
+			cached = []byte(pin)
+		}
+		return string(cached), nil
+	}, func() {
+		clear(cached)
+		cached = nil
+	}
+}
+
+type hardwareCompositeSigner struct {
+	*compositeSigner
+	cleanup func()
+}
+
+func (s *hardwareCompositeSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	return s.SignWithAlgorithm(rand, data, s.pub.Type())
+}
+
+func (s *hardwareCompositeSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	defer s.cleanup()
+	return s.compositeSigner.SignWithAlgorithm(rand, data, algorithm)
+}
+
 func (a *Agent) hardwareSigner(public *compositePublicKey) (ssh.AlgorithmSigner, error) {
-	pq, err := a.privateKey(a.slotConfig.Slot, public.pq)
+	info, err := a.session.token.KeyInfo(a.slotConfig.Slot)
 	if err != nil {
+		return nil, fmt.Errorf("PQ slot %s: %w", a.slotConfig.Slot, err)
+	}
+	prompt, cleanup := hardwarePairPrompt(a, info.PINPolicy)
+	pq, err := a.privateKeyWithPolicy(a.slotConfig.Slot, public.pq, info.PINPolicy, prompt)
+	if err != nil {
+		cleanup()
 		return nil, err
 	}
-	classical, err := a.privateKey(a.slotConfig.PairedSlot, public.classical)
+	classical, err := a.privateKeyWithPolicy(a.slotConfig.PairedSlot, public.classical, info.PINPolicy, prompt)
 	if err != nil {
+		cleanup()
 		return nil, err
 	}
-	return newCompositeSigner(public, pq, classical)
+	signer, err := newCompositeSigner(public, pq, classical)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	return &hardwareCompositeSigner{compositeSigner: signer, cleanup: cleanup}, nil
 }
 
 func (a *Agent) hardwareDecapsulate(public *kemPublicKey, req kemRequest) (*ssh.Signature, error) {
-	pq, err := a.privateKey(a.slotConfig.Slot, public.pq)
+	info, err := a.session.token.KeyInfo(a.slotConfig.Slot)
+	if err != nil {
+		return nil, fmt.Errorf("PQ slot %s: %w", a.slotConfig.Slot, err)
+	}
+	if !validPQPINPolicy(info.PINPolicy) || !validPQTouchPolicy(info.TouchPolicy) {
+		return nil, fmt.Errorf("PQ slot %s has an unsupported PIN or touch policy", a.slotConfig.Slot)
+	}
+	var prompt func() (string, error)
+	if info.PINPolicy == piv.PINPolicyAlways {
+		var cleanup func()
+		prompt, cleanup = hardwarePairPrompt(a, info.PINPolicy)
+		defer cleanup()
+	}
+	pq, err := a.privateKeyWithPolicy(a.slotConfig.Slot, public.pq, info.PINPolicy, prompt)
 	if err != nil {
 		return nil, err
 	}
@@ -96,12 +149,9 @@ func (a *Agent) hardwareDecapsulate(public *kemPublicKey, req kemRequest) (*ssh.
 	if !ok {
 		return nil, errors.New("PIV key does not support ML-KEM decapsulation")
 	}
-	var agreement ecdhKeyAgreement
-	if public.classical != nil {
-		agreement, err = a.pivECDH(a.slotConfig.PairedSlot, public.classical)
-		if err != nil {
-			return nil, err
-		}
+	agreement, err := a.pivECDHWithPolicy(a.slotConfig.PairedSlot, public.classical, info.PINPolicy, prompt)
+	if err != nil {
+		return nil, err
 	}
 	return decapsulateKEM(public, decapsulator, agreement, req)
 }

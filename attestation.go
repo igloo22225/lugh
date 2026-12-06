@@ -28,10 +28,6 @@ type attestationToken interface {
 // certificate. Keep both leaves together and include the issuer only once.
 func printIdentityAttestation(out io.Writer, yk attestationSource, sc slotConfig) error {
 	name := slotDisplayName(sc)
-	if sc.isPureSoftwareKEM() {
-		_, err := fmt.Fprintf(out, "\nAttestation (%s): N/A (software-only KEM)\n", name)
-		return err
-	}
 	leaf, err := yk.Attest(sc.Slot)
 	if err != nil {
 		return fmt.Errorf("attesting slot %s: %w", sc.Slot, err)
@@ -151,7 +147,7 @@ func printConfiguredPublicKey(out io.Writer, yk attestationToken, sc slotConfig,
 	return nil
 }
 
-func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAttestations bool, f *pqIndex) error {
+func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAttestations bool, index *pqIndex) error {
 	for _, sc := range slots {
 		if sc.componentOnly() {
 			continue
@@ -167,10 +163,10 @@ func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAt
 		var err error
 		switch {
 		case sc.isSplit():
-			var r *pqRecord
-			r, err = sc.pqRecord(f)
+			var record *pqRecord
+			record, err = sc.pqRecord(index)
 			if err == nil {
-				key, err = r.publicKey()
+				key, err = record.publicKey()
 			}
 		case sc.isPaired():
 			key, err = configuredPublicKey(yk, sc)

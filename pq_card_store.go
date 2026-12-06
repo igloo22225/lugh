@@ -2,16 +2,14 @@ package main
 
 import (
 	"bytes"
-	"crypto/mlkem"
+	"crypto"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/asn1"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/cryptobyte"
@@ -33,10 +31,17 @@ const (
 	cardPQDataBase    = uint32(0x5fa100)
 	cardPQDataMagic   = "c2sp.org/piv-data"
 	cardPQNamespace   = "filippo.io/yubikey-agent/"
-	cardPQSeedPrefix  = cardPQNamespace + "pq-seed/v1/"
 	cardPQHybrid      = "c2sp.org/piv-hybrid"
 	cardPQHybridOwner = cardPQNamespace + "piv-hybrid/v1"
-	cardPQTombstone   = cardPQNamespace + "pq-deleted/v1"
+)
+
+func cardPQDataTag(slot byte) uint32 {
+	return cardPQDataBase + uint32(slot)
+}
+
+const (
+	cardPQEntryPlain  byte = 0
+	cardPQEntrySealed byte = 1
 )
 
 var errForeignCardPQObject = errors.New("foreign PIV data object")
@@ -204,34 +209,8 @@ func ensureCardPQKey(card pqObjectCard, managementKey []byte) ([]byte, error) {
 	return bytes.Clone(key), nil
 }
 
-// The entry name is part of piv-data's authenticated data. Including serial
-// and the full public identity hash binds them without changing the piv-data
-// sealing algorithm or its associated-data encoding.
-func cardPQName(serial uint32, r *pqRecord) (string, error) {
-	if serial == 0 {
-		return "", errors.New("invalid token serial for PQ record")
-	}
-	if err := r.validateLegacyKEM(); err != nil {
-		return "", err
-	}
-	id := sha256.Sum256(r.Pub)
-	return fmt.Sprintf("%s%08x/%x", cardPQSeedPrefix, serial, id), nil
-}
-
-func cardPQBinding(r *pqRecord) ([]byte, error) {
-	classical, err := setupRecordClassical(r)
-	if err != nil {
-		return nil, err
-	}
-	if r.Slot == 0 {
-		// publicKey already enforces pure ML-KEM for slot zero. The helper
-		// returns a typed nil *ecdh.PublicKey for that case.
-		return nil, nil
-	}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", r.Slot)); !ok || classical == nil {
-		return nil, errors.New("invalid associated PQ slot")
-	}
-	der, err := x509.MarshalPKIXPublicKey(classical)
+func cardKeyBinding(pub crypto.PublicKey) ([]byte, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
 	if err != nil {
 		return nil, fmt.Errorf("encoding classical public key: %w", err)
 	}
@@ -239,17 +218,56 @@ func cardPQBinding(r *pqRecord) ([]byte, error) {
 	return hash[:], nil
 }
 
+func currentSlotBinding(yk runtimeToken, slot piv.Slot) ([]byte, bool, error) {
+	if supportsKeyInfo(yk) {
+		info, err := yk.KeyInfo(slot)
+		if err == nil && info.PublicKey != nil {
+			binding, err := cardKeyBinding(info.PublicKey)
+			return binding, err == nil, err
+		}
+		if errors.Is(err, piv.ErrNotFound) {
+			return nil, false, nil
+		}
+		if !metadataCommandUnsupported(err) {
+			return nil, false, err
+		}
+	}
+	cert, err := yk.Certificate(slot)
+	if errors.Is(err, piv.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	pub, err := x509.ParsePKIXPublicKey(cert.RawSubjectPublicKeyInfo)
+	if err != nil {
+		return nil, false, fmt.Errorf("parsing classical public key: %w", err)
+	}
+	binding, err := cardKeyBinding(pub)
+	return binding, err == nil, err
+}
+
+func cardPQBinding(record *pqRecord) ([]byte, error) {
+	classical, err := setupRecordClassical(record)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := lookupSlot(fmt.Sprintf("%x", record.Slot)); !ok || classical == nil {
+		return nil, errors.New("invalid associated PQ slot")
+	}
+	return cardKeyBinding(classical)
+}
+
 type cardPQEntry struct {
-	name  string
-	typ   byte
-	value []byte
-	raw   []byte
+	name      string
+	entryType byte
+	value     []byte
+	raw       []byte
 }
 
 type cardPQObject struct {
 	binding []byte
 	entries []cardPQEntry
-	owned   int // index of the legacy seed or tombstone, or -1
 	hybrid  int // index of the standard piv-hybrid entry, or -1
 	owner   int // index of our hybrid ownership marker, or -1
 }
@@ -263,22 +281,20 @@ func parseCardPQObject(slot byte, data []byte) (*cardPQObject, error) {
 		return nil, errForeignCardPQObject
 	}
 	s := cryptobyte.String(data[len(cardPQDataMagic):])
-	obj := &cardPQObject{owned: -1, hybrid: -1, owner: -1}
-	if slot != 0 {
-		if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
-			return nil, errors.New("invalid associated PQ slot")
-		}
-		if !s.ReadBytes(&obj.binding, sha256.Size) {
-			return nil, errors.New("truncated PIV data binding")
-		}
+	obj := &cardPQObject{hybrid: -1, owner: -1}
+	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
+		return nil, errors.New("invalid associated PQ slot")
+	}
+	if !s.ReadBytes(&obj.binding, sha256.Size) {
+		return nil, errors.New("truncated PIV data binding")
 	}
 	seen := make(map[string]bool)
 	for !s.Empty() {
 		start := s
 		var nameBytes, value cryptobyte.String
-		var typ uint8
+		var entryType uint8
 		if !s.ReadUint8LengthPrefixed(&nameBytes) || nameBytes.Empty() ||
-			!s.ReadUint8(&typ) || !s.ReadUint16LengthPrefixed(&value) {
+			!s.ReadUint8(&entryType) || !s.ReadUint16LengthPrefixed(&value) {
 			return nil, errors.New("malformed PIV data entry")
 		}
 		for _, b := range nameBytes {
@@ -292,57 +308,40 @@ func parseCardPQObject(slot byte, data []byte) (*cardPQObject, error) {
 		}
 		seen[name] = true
 		// raw is the whole entry: everything consumed since start.
-		entry := cardPQEntry{name: name, typ: typ, value: value, raw: start[:len(start)-len(s)]}
+		entry := cardPQEntry{name: name, entryType: entryType, value: value, raw: start[:len(start)-len(s)]}
 		if name == cardPQHybrid {
 			obj.hybrid = len(obj.entries)
 		} else if name == cardPQHybridOwner {
-			if slot == 0 || typ != 0 || len(entry.value) != 0 {
+			if entryType != cardPQEntryPlain || len(entry.value) != 0 {
 				return nil, errors.New("invalid hybrid ownership marker")
 			}
 			obj.owner = len(obj.entries)
-		} else if strings.HasPrefix(name, cardPQNamespace) {
-			if obj.owned != -1 {
-				return nil, errors.New("duplicate owned PQ data entries")
-			}
-			switch {
-			case name == cardPQTombstone:
-				if typ != 0 || len(entry.value) != 0 {
-					return nil, errors.New("invalid PQ tombstone")
-				}
-			case strings.HasPrefix(name, cardPQSeedPrefix):
-				suffix := strings.TrimPrefix(name, cardPQSeedPrefix)
-				if len(suffix) != 8+1+2*sha256.Size || suffix[8] != '/' {
-					return nil, errors.New("invalid PQ entry identity")
-				}
-				var serial [4]byte
-				var identity [sha256.Size]byte
-				_, e1 := hex.Decode(serial[:], []byte(suffix[:8]))
-				_, e2 := hex.Decode(identity[:], []byte(suffix[9:]))
-				if e1 != nil || e2 != nil || serial == [4]byte{} ||
-					strings.ToLower(suffix) != suffix {
-					return nil, errors.New("invalid PQ entry identity")
-				}
-				if typ != 1 || len(value) != pqNonceSize+pqTagSize+mlkem.SeedSize {
-					return nil, errors.New("invalid or unsealed PQ data entry")
-				}
-			default:
-				return nil, errors.New("unknown yubikey-agent PIV data namespace")
-			}
-			obj.owned = len(obj.entries)
 		}
 		obj.entries = append(obj.entries, entry)
-	}
-	if len(obj.entries) == 0 {
-		return nil, errors.New("PIV data object has no entries")
 	}
 	return obj, nil
 }
 
 func readCardPQObject(card pqObjectReader, slot byte) (*cardPQObject, error) {
-	data, err := card.ReadObject(cardPQDataBase | uint32(slot))
+	return readCardPQObjectBound(card, slot, nil, false)
+}
+
+// A stale binding invalidates the entire associated object, including entries
+// that would otherwise fail parsing.
+func readCardPQObjectBound(card pqObjectReader, slot byte, currentBinding []byte, ignoreStale bool) (*cardPQObject, error) {
+	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
+		return nil, errors.New("invalid associated PQ slot")
+	}
+	data, err := card.ReadObject(cardPQDataTag(slot))
 	if err != nil {
 		clear(data)
 		return nil, fmt.Errorf("reading PQ data for slot %02x: %w", slot, err)
+	}
+	if ignoreStale && bytes.HasPrefix(data, []byte(cardPQDataMagic)) &&
+		len(data) >= len(cardPQDataMagic)+sha256.Size &&
+		!bytes.Equal(data[len(cardPQDataMagic):len(cardPQDataMagic)+sha256.Size], currentBinding) {
+		clear(data)
+		return nil, nil
 	}
 	obj, err := parseCardPQObject(slot, data)
 	if err != nil {
@@ -352,67 +351,26 @@ func readCardPQObject(card pqObjectReader, slot byte) (*cardPQObject, error) {
 	return obj, nil
 }
 
-func cardPQCheckPrevious(obj *cardPQObject, slot byte, previous *pqRecord) error {
-	return cardPQCheckLegacyPrevious(obj, slot, previous, nil, false)
-}
-
-// bindingKnown is set only after the new classical key is known. A foreign
-// entry can be retained only if its existing binding will remain unchanged.
-func cardPQCheckLegacyPrevious(obj *cardPQObject, slot byte, previous *pqRecord, binding []byte, bindingKnown bool) error {
-	if previous != nil && previous.Certificate {
-		return errors.New("refusing to replace a standard hybrid record with a legacy record")
-	}
-	if previous != nil && previous.Slot != slot {
-		return errors.New("previous PQ record has the wrong slot")
-	}
+func clearCardPQObject(obj *cardPQObject) {
 	if obj == nil {
-		if previous != nil {
-			return errors.New("previously pinned on-card PQ record is missing")
-		}
-		return nil
+		return
 	}
-	if obj.owned < 0 || obj.entries[obj.owned].name == cardPQTombstone {
-		if previous != nil {
-			return errors.New("previously pinned on-card PQ record is missing")
-		}
-	} else {
-		if previous == nil {
-			return errors.New("untracked on-card PQ seed; refusing to overwrite")
-		}
-		if err := previous.validateLegacyKEM(); err != nil {
-			return err
-		}
-		id := sha256.Sum256(previous.Pub)
-		if !strings.HasSuffix(obj.entries[obj.owned].name, fmt.Sprintf("/%x", id)) {
-			return errors.New("on-card PQ record does not match the previous pin")
-		}
-		binding, err := cardPQBinding(previous)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(binding, obj.binding) {
-			return errors.New("on-card PQ record has the wrong classical binding")
-		}
+	for _, entry := range obj.entries {
+		clear(entry.raw)
 	}
-	if slot != 0 && (obj.owned < 0 || len(obj.entries) != 1) &&
-		(!bindingKnown || !bytes.Equal(binding, obj.binding)) {
-		return errors.New("associated PIV data object contains other applications' entries; refusing replacement")
-	}
-	return nil
 }
 
-func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord, binding []byte, bindingKnown bool) error {
+// A foreign entry can be retained only if its existing binding will remain
+// unchanged; before generating a key the new binding is not yet known.
+func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord, binding []byte, bindingKnown bool, currentBinding []byte) error {
 	if slot == 0 {
 		return errors.New("hybrid record requires a physical slot")
 	}
 	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
 		return errors.New("invalid hybrid slot")
 	}
-	if previous != nil && !previous.Certificate {
-		if obj != nil && (obj.hybrid >= 0 || obj.owner >= 0) {
-			return errors.New("unapproved standard hybrid entry; refusing replacement")
-		}
-		return cardPQCheckLegacyPrevious(obj, slot, previous, binding, bindingKnown)
+	if previous == nil && obj != nil && !bytes.Equal(obj.binding, currentBinding) {
+		obj = nil
 	}
 	if previous != nil {
 		if previous.Slot != slot {
@@ -431,9 +389,6 @@ func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord,
 	if obj.owner >= 0 && obj.hybrid < 0 {
 		return errors.New("hybrid ownership marker has no hybrid entry")
 	}
-	if obj.owned >= 0 && obj.entries[obj.owned].name != cardPQTombstone {
-		return errors.New("untracked legacy PQ entry; refusing replacement")
-	}
 	if obj.hybrid >= 0 {
 		if previous == nil || !obj.ownsHybrid() {
 			return errors.New("unapproved standard hybrid entry; refusing replacement")
@@ -446,14 +401,14 @@ func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord,
 			return errors.New("on-card hybrid record has the wrong classical binding")
 		}
 		entry := obj.entries[obj.hybrid]
-		if entry.typ != 1 || len(entry.value) < pqNonceSize+pqTagSize {
-			return errors.New("invalid or unsealed hybrid entry")
+		if entry.entryType != cardPQEntryPlain && (entry.entryType != cardPQEntrySealed || len(entry.value) < pqNonceSize+pqTagSize) {
+			return errors.New("invalid hybrid entry")
 		}
 	} else if previous != nil {
 		return errors.New("previously pinned on-card hybrid record is missing")
 	}
 	for i := range obj.entries {
-		if i == obj.hybrid || i == obj.owner || i == obj.owned {
+		if i == obj.hybrid || i == obj.owner {
 			continue
 		}
 		if !bindingKnown || !bytes.Equal(binding, obj.binding) {
@@ -464,121 +419,74 @@ func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord,
 }
 
 // Called before generating a new traditional key, when its binding is unknown.
-func preflightHybridPQRecord(card pqObjectReader, slot byte, previous *pqRecord) error {
-	obj, err := readCardPQObject(card, slot)
+func preflightHybridPQRecord(card pqObjectReader, slot byte, previous *pqRecord, currentBinding []byte) error {
+	obj, err := readCardPQObjectBound(card, slot, currentBinding, previous == nil)
 	if errors.Is(err, piv.ErrNotFound) {
 		obj = nil
 	} else if err != nil {
 		return err
 	}
-	return cardPQCheckHybridPrevious(obj, slot, previous, nil, false)
-}
-
-func preflightCardPQRecord(card pqObjectReader, slot byte, previous *pqRecord) error {
-	if slot != 0 {
-		if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
-			return errors.New("invalid associated PQ slot")
-		}
-	}
-	obj, err := readCardPQObject(card, slot)
-	if errors.Is(err, piv.ErrNotFound) {
-		return cardPQCheckPrevious(nil, slot, previous)
-	}
-	if err != nil {
-		return err
-	}
-	return cardPQCheckPrevious(obj, slot, previous)
+	defer clearCardPQObject(obj)
+	return cardPQCheckHybridPrevious(obj, slot, previous, nil, false, currentBinding)
 }
 
 func cardPQAAD(slot byte, binding []byte, name string) []byte {
 	b := cryptobyte.NewBuilder(make([]byte, 0, 3+len(binding)+len(name)))
-	b.AddUint24(cardPQDataBase | uint32(slot))
+	b.AddUint24(cardPQDataTag(slot))
 	b.AddBytes(binding)
 	b.AddBytes([]byte(name))
 	return b.BytesOrPanic()
 }
 
-func cardPQOpenEntry(obj *cardPQObject, key []byte, serial uint32, r *pqRecord) ([]byte, error) {
-	if r == nil || obj == nil {
+func cardPQOpenEntry(obj *cardPQObject, key []byte, record *pqRecord, sealed bool) ([]byte, error) {
+	if record == nil || obj == nil {
 		return nil, errors.New("missing on-card PQ record")
 	}
-	if r.Certificate {
-		oid, err := hybridKeyOID(r)
-		if err != nil {
-			return nil, err
-		}
-		binding, err := cardPQBinding(r)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(obj.binding, binding) {
-			return nil, errors.New("on-card hybrid record has the wrong classical binding")
-		}
-		seed, storedOID, err := openHybridSeed(obj, key, r.Slot)
-		if err != nil {
-			return nil, err
-		}
-		if !oid.Equal(storedOID) {
-			clear(seed)
-			return nil, errors.New("hybrid private key algorithm does not match the certificate")
-		}
-		if err := checkPQSeed(r, seed); err != nil {
-			clear(seed)
-			return nil, err
-		}
-		return seed, nil
-	}
-	if len(key) != pqKeySize {
-		return nil, errors.New("invalid Iris sealing key length")
-	}
-	name, err := cardPQName(serial, r)
+	oid, err := hybridKeyOID(record)
 	if err != nil {
 		return nil, err
 	}
-	binding, err := cardPQBinding(r)
+	binding, err := cardPQBinding(record)
 	if err != nil {
 		return nil, err
 	}
 	if !bytes.Equal(obj.binding, binding) {
-		return nil, errors.New("on-card PQ record has the wrong classical binding")
+		return nil, errors.New("on-card hybrid record has the wrong classical binding")
 	}
-	if obj.owned < 0 || obj.entries[obj.owned].name != name {
-		return nil, errors.New("on-card PQ record does not match the pinned identity")
-	}
-	entry := obj.entries[obj.owned]
-	aead, err := pqGCM(key)
+	seed, storedOID, err := openHybridSeed(obj, key, record.Slot, sealed)
 	if err != nil {
 		return nil, err
 	}
-	seed, err := aead.Open(nil, entry.value[:pqNonceSize], entry.value[pqNonceSize:], cardPQAAD(r.Slot, binding, name))
-	if err != nil {
-		return nil, errors.New("on-card PQ record authentication failed")
+	if !oid.Equal(storedOID) {
+		clear(seed)
+		return nil, errors.New("hybrid private key algorithm does not match the certificate")
 	}
-	if err := checkPQSeed(r, seed); err != nil {
+	if err := checkPQSeed(record, seed); err != nil {
 		clear(seed)
 		return nil, err
 	}
 	return seed, nil
 }
 
-func openCardPQRecord(card pqObjectReader, key []byte, serial uint32, r *pqRecord) ([]byte, error) {
-	if r == nil {
+func openCardPQRecord(card pqObjectReader, key []byte, record *pqRecord, sealed bool) ([]byte, error) {
+	if record == nil {
 		return nil, errors.New("missing PQ record")
 	}
-	obj, err := readCardPQObject(card, r.Slot)
+	obj, err := readCardPQObject(card, record.Slot)
 	if err != nil {
 		return nil, err
 	}
-	return cardPQOpenEntry(obj, key, serial, r)
+	defer clearCardPQObject(obj)
+	return cardPQOpenEntry(obj, key, record, sealed)
 }
 
-func cardPQEncodeEntry(name string, typ byte, value []byte) ([]byte, error) {
+func cardPQEncodeEntry(name string, entryType byte, value []byte) ([]byte, error) {
 	if len(name) == 0 {
 		return nil, errors.New("invalid PIV data entry size")
 	}
 	b := cryptobyte.NewBuilder(make([]byte, 0, 4+len(name)+len(value)))
 	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes([]byte(name)) })
-	b.AddUint8(typ)
+	b.AddUint8(entryType)
 	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(value) })
 	out, err := b.Bytes()
 	if err != nil {
@@ -588,11 +496,13 @@ func cardPQEncodeEntry(name string, typ byte, value []byte) ([]byte, error) {
 }
 
 func cardPQWriteVerified(card pqObjectCard, managementKey []byte, slot byte, data []byte) error {
-	tag := cardPQDataBase | uint32(slot)
+	defer clear(data)
+	tag := cardPQDataTag(slot)
 	if err := card.WriteObject(managementKey, tag, data); err != nil {
 		return fmt.Errorf("writing PQ data for slot %02x: %w", slot, err)
 	}
 	check, err := card.ReadObject(tag)
+	defer clear(check)
 	if err != nil {
 		return fmt.Errorf("reading back PQ data for slot %02x: %w", slot, err)
 	}
@@ -617,102 +527,89 @@ func cardPQCheckKey(card pqObjectReader, key []byte) error {
 	return nil
 }
 
-func writeCardPQRecord(card pqObjectCard, managementKey, key []byte, serial uint32, r *pqRecord, seed []byte, previous *pqRecord) error {
-	if r == nil {
+func writeCardPQRecord(card pqObjectCard, managementKey, key []byte, record *pqRecord, seed []byte, previous *pqRecord, sealed, prevSealed bool, currentBinding []byte) error {
+	if record == nil {
 		return errors.New("missing PQ record")
 	}
-	name := cardPQHybrid
-	var err error
-	if r.Certificate {
-		if _, err := hybridKeyOID(r); err != nil {
-			return err
-		}
-	} else {
-		name, err = cardPQName(serial, r)
-		if err != nil {
-			return err
-		}
+	if _, err := hybridKeyOID(record); err != nil {
+		return err
 	}
-	binding, err := cardPQBinding(r)
+	binding, err := cardPQBinding(record)
 	if err != nil {
 		return err
 	}
-	if err := checkPQSeed(r, seed); err != nil {
+	if err := checkPQSeed(record, seed); err != nil {
 		return err
 	}
-	if err := cardPQCheckKey(card, key); err != nil {
-		return err
+	if sealed || previous != nil && prevSealed {
+		if err := cardPQCheckKey(card, key); err != nil {
+			return err
+		}
 	}
-	obj, err := readCardPQObject(card, r.Slot)
+	obj, err := readCardPQObjectBound(card, record.Slot, currentBinding, previous == nil)
 	if errors.Is(err, piv.ErrNotFound) {
 		obj = nil
 	} else if err != nil {
 		return err
 	}
-	if r.Certificate {
-		err = cardPQCheckHybridPrevious(obj, r.Slot, previous, binding, true)
-	} else {
-		err = cardPQCheckLegacyPrevious(obj, r.Slot, previous, binding, true)
-	}
-	if err != nil {
+	defer clearCardPQObject(obj)
+	if err := cardPQCheckHybridPrevious(obj, record.Slot, previous, binding, true, currentBinding); err != nil {
 		return err
 	}
 	if previous != nil {
-		oldSeed, err := cardPQOpenEntry(obj, key, serial, previous)
+		oldSeed, err := cardPQOpenEntry(obj, key, previous, prevSealed)
 		if err != nil {
 			return fmt.Errorf("authenticating previous on-card PQ record: %w", err)
 		}
 		clear(oldSeed)
 	}
-	aead, err := pqGCM(key)
+	value, err := encodeHybridSeed(record, seed)
 	if err != nil {
 		return err
 	}
-	nonce := make([]byte, pqNonceSize)
-	if _, err := rand.Read(nonce); err != nil {
-		return fmt.Errorf("generating PQ record nonce: %w", err)
-	}
-	plaintext := seed
-	if r.Certificate {
-		plaintext, err = encodeHybridSeed(r, seed)
+	defer clear(value)
+	entryType := cardPQEntryPlain
+	if sealed {
+		aead, err := pqGCM(key)
 		if err != nil {
 			return err
 		}
-		defer clear(plaintext)
+		nonce := make([]byte, pqNonceSize)
+		if _, err := rand.Read(nonce); err != nil {
+			return fmt.Errorf("generating PQ record nonce: %w", err)
+		}
+		value = aead.Seal(nonce, nonce, value, cardPQAAD(record.Slot, binding, cardPQHybrid))
+		entryType = cardPQEntrySealed
 	}
-	value := aead.Seal(nonce, nonce, plaintext, cardPQAAD(r.Slot, binding, name))
-	entry, err := cardPQEncodeEntry(name, 1, value)
+	entry, err := cardPQEncodeEntry(cardPQHybrid, entryType, value)
 	if err != nil {
 		return err
 	}
+	if !sealed {
+		defer clear(entry)
+	}
 	data := append([]byte(cardPQDataMagic), binding...)
-	if obj != nil {
+	if obj != nil && bytes.Equal(obj.binding, binding) {
 		for i, old := range obj.entries {
-			if i != obj.owned && (!r.Certificate || (i != obj.hybrid && i != obj.owner)) {
+			if i != obj.hybrid && i != obj.owner {
 				data = append(data, old.raw...)
 			}
 		}
 	}
-	if r.Certificate {
-		marker, err := cardPQEncodeEntry(cardPQHybridOwner, 0, nil)
-		if err != nil {
-			return err
-		}
-		data = append(data, marker...)
+	marker, err := cardPQEncodeEntry(cardPQHybridOwner, cardPQEntryPlain, nil)
+	if err != nil {
+		return err
 	}
+	data = append(data, marker...)
 	data = append(data, entry...)
-	return cardPQWriteVerified(card, managementKey, r.Slot, data)
+	return cardPQWriteVerified(card, managementKey, record.Slot, data)
 }
 
-func discardCardPQRecord(card pqObjectCard, managementKey, key []byte, serial uint32, previous *pqRecord) error {
+func discardCardPQRecord(card pqObjectCard, managementKey, key []byte, previous *pqRecord, prevSealed bool) error {
 	if previous == nil {
 		return errors.New("missing previously pinned PQ record")
 	}
-	if previous.Certificate {
-		if _, err := hybridKeyOID(previous); err != nil {
-			return err
-		}
-	} else if _, err := cardPQName(serial, previous); err != nil {
+	if _, err := hybridKeyOID(previous); err != nil {
 		return err
 	}
 	obj, err := readCardPQObject(card, previous.Slot)
@@ -722,45 +619,31 @@ func discardCardPQRecord(card pqObjectCard, managementKey, key []byte, serial ui
 	if err != nil {
 		return err
 	}
-	if previous.Certificate {
-		if obj.hybrid < 0 {
-			if obj.owner >= 0 {
-				return errors.New("hybrid ownership marker has no hybrid entry")
-			}
-			return nil
+	defer clearCardPQObject(obj)
+	if obj.hybrid < 0 {
+		if obj.owner >= 0 {
+			return errors.New("hybrid ownership marker has no hybrid entry")
 		}
-		if !obj.ownsHybrid() {
-			return errors.New("refusing to discard an unowned hybrid entry")
-		}
-	} else if obj.owned < 0 || obj.entries[obj.owned].name == cardPQTombstone {
 		return nil
 	}
-	if err := cardPQCheckKey(card, key); err != nil {
-		return err
+	if !obj.ownsHybrid() {
+		return errors.New("refusing to discard an unowned hybrid entry")
 	}
-	oldSeed, err := cardPQOpenEntry(obj, key, serial, previous)
+	if prevSealed {
+		if err := cardPQCheckKey(card, key); err != nil {
+			return err
+		}
+	}
+	oldSeed, err := cardPQOpenEntry(obj, key, previous, prevSealed)
 	if err != nil {
 		return fmt.Errorf("authenticating PQ record to discard: %w", err)
 	}
 	clear(oldSeed)
 	data := append([]byte(cardPQDataMagic), obj.binding...)
-	kept := 0
 	for i, entry := range obj.entries {
-		remove := i == obj.owned
-		if previous.Certificate {
-			remove = i == obj.hybrid || i == obj.owner
-		}
-		if !remove {
+		if i != obj.hybrid && i != obj.owner {
 			data = append(data, entry.raw...)
-			kept++
 		}
-	}
-	if kept == 0 {
-		tombstone, err := cardPQEncodeEntry(cardPQTombstone, 0, nil)
-		if err != nil {
-			return err
-		}
-		data = append(data, tombstone...)
 	}
 	return cardPQWriteVerified(card, managementKey, previous.Slot, data)
 }

@@ -38,15 +38,15 @@ type hybridPrivateKey struct {
 	PrivateKey []byte
 }
 
-// hybridKeyOID also rejects slotless KEMs and invalid split identities.
-func hybridKeyOID(r *pqRecord) (asn1.ObjectIdentifier, error) {
-	if r == nil || r.Slot == 0 {
+// hybridKeyOID validates the split identity and returns its algorithm OID.
+func hybridKeyOID(record *pqRecord) (asn1.ObjectIdentifier, error) {
+	if record == nil || record.Slot == 0 {
 		return nil, errors.New("hybrid record requires a physical slot")
 	}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", r.Slot)); !ok {
+	if _, ok := lookupSlot(fmt.Sprintf("%x", record.Slot)); !ok {
 		return nil, errors.New("invalid hybrid slot")
 	}
-	pub, err := r.publicKey()
+	pub, err := record.publicKey()
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +55,7 @@ func hybridKeyOID(r *pqRecord) (asn1.ObjectIdentifier, error) {
 		return hybridMLDSA44OID, nil
 	case KeyAlgoMLDSA87P384:
 		return hybridMLDSA87OID, nil
-	case KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P256, KeyAlgoMLKEM768P384:
+	case KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P384:
 		return hybridMLKEM768OID, nil
 	default:
 		return nil, errors.New("unsupported hybrid public key")
@@ -63,8 +63,8 @@ func hybridKeyOID(r *pqRecord) (asn1.ObjectIdentifier, error) {
 }
 
 // The RFC 5958 v1 value is zero; the inner [0] is IMPLICIT and primitive.
-func encodeHybridSeed(r *pqRecord, seed []byte) ([]byte, error) {
-	oid, err := hybridKeyOID(r)
+func encodeHybridSeed(record *pqRecord, seed []byte) ([]byte, error) {
+	oid, err := hybridKeyOID(record)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +86,7 @@ func encodeHybridSeed(r *pqRecord, seed []byte) ([]byte, error) {
 func decodeHybridSeed(der []byte) ([]byte, asn1.ObjectIdentifier, error) {
 	var key hybridPrivateKey
 	rest, err := asn1.Unmarshal(der, &key)
+	defer clear(key.PrivateKey)
 	if err != nil || len(rest) != 0 {
 		return nil, nil, errors.New("invalid hybrid private key DER")
 	}
@@ -115,30 +116,33 @@ func decodeHybridSeed(der []byte) ([]byte, asn1.ObjectIdentifier, error) {
 	return seed, key.Algorithm.Algorithm, nil
 }
 
-// Recovery authenticates the standard entry without a certificate. The
-// caller must verify the object's binding and, once available, the resulting
-// seed against the certificate and its algorithm.
-func readHybridSeedForRecovery(obj *cardPQObject, key []byte, slot byte) ([]byte, error) {
-	seed, _, err := openHybridSeed(obj, key, slot)
-	return seed, err
-}
-
-func openHybridSeed(obj *cardPQObject, key []byte, slot byte) ([]byte, asn1.ObjectIdentifier, error) {
+// openHybridSeed opens the entry without a certificate. Callers must verify
+// the object's binding, seed and algorithm against the certificate.
+func openHybridSeed(obj *cardPQObject, key []byte, slot byte, sealed bool) ([]byte, asn1.ObjectIdentifier, error) {
 	if slot == 0 {
 		return nil, nil, errors.New("hybrid seed requires a physical slot")
 	}
 	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
 		return nil, nil, errors.New("invalid hybrid slot")
 	}
-	if len(key) != pqKeySize {
-		return nil, nil, errors.New("invalid Iris sealing key length")
-	}
 	if obj == nil || len(obj.binding) != 32 || obj.hybrid < 0 || obj.hybrid >= len(obj.entries) {
 		return nil, nil, errors.New("missing on-card hybrid entry or binding")
 	}
 	entry := obj.entries[obj.hybrid]
-	if entry.name != cardPQHybrid || entry.typ != 1 || len(entry.value) < pqNonceSize+pqTagSize {
-		return nil, nil, errors.New("invalid or unsealed hybrid entry")
+	if entry.name != cardPQHybrid {
+		return nil, nil, errors.New("invalid hybrid entry")
+	}
+	if !sealed {
+		if entry.entryType != cardPQEntryPlain || len(entry.value) == 0 {
+			return nil, nil, errors.New("invalid plaintext hybrid entry")
+		}
+		return decodeHybridSeed(entry.value)
+	}
+	if len(key) != pqKeySize {
+		return nil, nil, errors.New("invalid Iris sealing key length")
+	}
+	if entry.entryType != cardPQEntrySealed || len(entry.value) < pqNonceSize+pqTagSize {
+		return nil, nil, errors.New("invalid sealed hybrid entry")
 	}
 	aead, err := pqGCM(key)
 	if err != nil {
@@ -152,12 +156,12 @@ func openHybridSeed(obj *cardPQObject, key []byte, slot byte) ([]byte, asn1.Obje
 	return decodeHybridSeed(der)
 }
 
-func hybridPublicSPKI(r *pqRecord) ([]byte, crypto.PublicKey, error) {
-	oid, err := hybridKeyOID(r)
+func hybridPublicSPKI(record *pqRecord) ([]byte, crypto.PublicKey, error) {
+	oid, err := hybridKeyOID(record)
 	if err != nil {
 		return nil, nil, err
 	}
-	pub, err := r.publicKey()
+	pub, err := record.publicKey()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -307,7 +311,7 @@ func hybridRecordFromCertificate(cert *x509.Certificate, slot piv.Slot) (*pqReco
 	if err != nil {
 		return nil, err
 	}
-	return &pqRecord{Slot: byte(slot.Key), Pub: pub.Marshal(), Certificate: true}, nil
+	return &pqRecord{Slot: byte(slot.Key), Pub: pub.Marshal()}, nil
 }
 
 func readHybridRecord(card interface {
@@ -342,8 +346,8 @@ type hybridUnsignedCertificate struct {
 	Signature          asn1.BitString
 }
 
-func hybridCertificate(r *pqRecord) (*x509.Certificate, error) {
-	pqDER, classical, err := hybridPublicSPKI(r)
+func hybridCertificate(record *pqRecord) (*x509.Certificate, error) {
+	pqDER, classical, err := hybridPublicSPKI(record)
 	if err != nil {
 		return nil, err
 	}
@@ -385,20 +389,18 @@ func hybridCertificate(r *pqRecord) (*x509.Certificate, error) {
 func writeHybridCertificate(card interface {
 	SetCertificate([]byte, piv.Slot, *x509.Certificate) error
 	Certificate(piv.Slot) (*x509.Certificate, error)
-}, managementKey []byte, r *pqRecord, approved *x509.Certificate) error {
-	cert, err := hybridCertificate(r)
+}, managementKey []byte, record *pqRecord) error {
+	cert, err := hybridCertificate(record)
 	if err != nil {
 		return err
 	}
-	slot, _ := lookupSlot(fmt.Sprintf("%x", r.Slot))
+	slot, _ := lookupSlot(fmt.Sprintf("%x", record.Slot))
 	previous, err := card.Certificate(slot)
 	if err == nil {
 		if previous != nil && bytes.Equal(previous.Raw, cert.Raw) {
 			return nil
 		}
-		if previous == nil || approved == nil || !bytes.Equal(previous.Raw, approved.Raw) {
-			return errors.New("slot has an unapproved certificate; refusing to overwrite")
-		}
+		return errors.New("slot has an existing certificate; refusing to overwrite")
 	} else if !errors.Is(err, piv.ErrNotFound) {
 		return fmt.Errorf("reading existing slot certificate: %w", err)
 	}

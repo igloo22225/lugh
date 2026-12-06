@@ -1,7 +1,7 @@
 # Multiple identities can use distinct PIV slots on a dedicated YubiKey.
 # Do not use these slots for other PIV purposes at the same time.
 # Runnable profiles: config_default.yaml, config_example_hardware.yaml.
-# The active identities below illustrate a custom classical enrollment.
+# The identities below use post-quantum hybrids.
 attestation: false
 # When true, print attestation certificates during -setup and -dump. They
 # describe hardware-generated public keys and policies, not software PQ keys.
@@ -11,35 +11,18 @@ identities:
   # A custom name is appended to the base socket path. Omit name for the
   # canonical slot name, or set name: "" to use the base socket itself.
   - name: main
-    algorithm: ssh-classical
+    algorithm: ssh-mldsa44-ed25519
     piv-slot: "9a"             # Authentication
     # Skip touch during setup (overrides -touch) and suppress notifications.
-    # Existing keys retain their hardware touch policy. Classical only.
+    # Existing keys retain their hardware touch policy.
     skip-touch: false
   - name: repositories
-    algorithm: ssh-classical
+    algorithm: ssh-mldsa87-p384
     piv-slot: "9c"             # Signature
-  - name: backup
-    algorithm: ssh-classical
+  - name: encryption
+    algorithm: mlkem768x25519
     piv-slot: "9d"             # Key Management
-  - name: testing-encryption
-    algorithm: ecdh-classical
-    piv-slot: "9e"             # Card Authentication
 
-  # Omit an identity to leave its slot unconfigured. The examples below
-  # replace identities above rather than adding duplicate slot assignments.
-  # New software PQ seeds are PIN-sealed on the YubiKey. Hybrids also
-  # need a physical slot for their classical component:
-  # - name: ""
-  #   algorithm: ssh-mldsa44-ed25519  # or ssh-mldsa87-p384
-  #   piv-slot: "9a"
-  # - name: kem
-  #   algorithm: mlkem768x25519       # or mlkem768p384
-  #   piv-slot: "9d"
-  # Pure ML-KEM has no PIV key slot. Only one is permitted per enrollment:
-  # - name: pure-mlkem
-  #   algorithm: mlkem768
-  # For optional ML-KEM-768/P-256 interoperability with age-plugin-yubikey,
-  # see the explicit provisioning instructions in README.
-  # With the experimental build, add pq-slot: "9c" to select an on-card
-  # ML-DSA-44 key, or pq-slot: "9e" for on-card ML-KEM-768. See README.
+  # Omit an identity to leave its slot unconfigured.
+  # Software PQ seeds are PIN-sealed on the YubiKey. With the experimental
+  # hardware build, add pq-slot in a free slot to select an on-card component.

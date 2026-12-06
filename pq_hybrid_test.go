@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"fmt"
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -42,8 +43,8 @@ func hybridTestRecords(t *testing.T) ([]*pqRecord, [][]byte) {
 	t.Helper()
 	inputs := pqTestInputs(t)
 	records := []*pqRecord{
-		{Slot: inputs[0].Slot, Pub: inputs[0].Pub, Certificate: true},
-		{Slot: inputs[1].Slot, Pub: inputs[1].Pub, Certificate: true},
+		{Slot: inputs[0].Slot, Pub: inputs[0].Pub},
+		{Slot: inputs[1].Slot, Pub: inputs[1].Pub},
 	}
 	seeds := [][]byte{inputs[0].Seed, inputs[1].Seed}
 	dsaSeed := bytes.Repeat([]byte{0x31}, mldsa.PrivateKeySize)
@@ -56,28 +57,22 @@ func hybridTestRecords(t *testing.T) ([]*pqRecord, [][]byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records = append(records, &pqRecord{Slot: 0x9a, Pub: pub.Marshal(), Certificate: true})
+	records = append(records, &pqRecord{Slot: 0x9a, Pub: pub.Marshal()})
 	seeds = append(seeds, dsaSeed)
 	kem, err := mlkem.NewDecapsulationKey768(inputs[1].Seed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bits := range []int{32, 48} {
-		curve := ecdh.P256()
-		if bits == 48 {
-			curve = ecdh.P384()
-		}
-		private, err := curve.NewPrivateKey(bytes.Repeat([]byte{0x23}, bits))
-		if err != nil {
-			t.Fatal(err)
-		}
-		pub, err := newKEMPublicKey(kem.EncapsulationKey(), private.PublicKey())
-		if err != nil {
-			t.Fatal(err)
-		}
-		records = append(records, &pqRecord{Slot: 0x9d, Pub: pub.Marshal(), Certificate: true})
-		seeds = append(seeds, inputs[1].Seed)
+	private, err := ecdh.P384().NewPrivateKey(bytes.Repeat([]byte{0x23}, 48))
+	if err != nil {
+		t.Fatal(err)
 	}
+	pubKEM, err := newKEMPublicKey(kem.EncapsulationKey(), private.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	records = append(records, &pqRecord{Slot: 0x9d, Pub: pubKEM.Marshal()})
+	seeds = append(seeds, inputs[1].Seed)
 	return records, seeds
 }
 
@@ -161,18 +156,13 @@ func TestHybridCertificateRoundTrip(t *testing.T) {
 		if rest, err := asn1.Unmarshal(cert.Raw, &outer); err != nil || len(rest) != 0 || !outer.SignatureAlgorithm.Algorithm.Equal(hybridUnsignedOID) || len(outer.SignatureAlgorithm.Parameters.FullBytes) != 0 || outer.Signature.BitLength != 0 {
 			t.Fatal("incorrect RFC 9925 signature")
 		}
-		slot, _ := lookupSlot(fmtSlot(r.Slot))
+		slot, _ := lookupSlot(fmt.Sprintf("%02x", r.Slot))
 		card := &hybridTestCertificateCard{cert: cert}
 		got, err := readHybridRecord(card, slot)
-		if err != nil || got.Slot != r.Slot || !got.Certificate || !bytes.Equal(got.Pub, r.Pub) {
+		if err != nil || got.Slot != r.Slot || !bytes.Equal(got.Pub, r.Pub) {
 			t.Fatalf("certificate round trip %d: %v", i, err)
 		}
 	}
-}
-
-func fmtSlot(slot byte) string {
-	const hex = "0123456789abcdef"
-	return string([]byte{hex[slot>>4], hex[slot&15]})
 }
 
 func TestHybridCertificateRejectsInvalidExtensions(t *testing.T) {
@@ -224,17 +214,17 @@ func TestHybridCertificateRejectsInvalidExtensions(t *testing.T) {
 func TestHybridCertificateWriteProtection(t *testing.T) {
 	records, _ := hybridTestRecords(t)
 	card := &hybridTestCertificateCard{}
-	if err := writeHybridCertificate(card, nil, records[0], nil); err != nil {
+	if err := writeHybridCertificate(card, nil, records[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeHybridCertificate(card, nil, records[0], nil); err != nil || card.writes != 1 {
+	if err := writeHybridCertificate(card, nil, records[0]); err != nil || card.writes != 1 {
 		t.Fatalf("idempotent write: %v", err)
 	}
-	if err := writeHybridCertificate(card, nil, records[2], nil); err == nil || card.writes != 1 {
+	if err := writeHybridCertificate(card, nil, records[2]); err == nil || card.writes != 1 {
 		t.Fatal("overwrote existing certificate")
 	}
 	dropped := &hybridTestCertificateCard{drop: true}
-	if err := writeHybridCertificate(dropped, nil, records[0], nil); err == nil {
+	if err := writeHybridCertificate(dropped, nil, records[0]); err == nil {
 		t.Fatal("failed certificate write reported success")
 	}
 }
@@ -248,18 +238,18 @@ func TestHybridCardOwnershipAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer clear(key)
-	if err := preflightHybridPQRecord(card, r.Slot, nil); err != nil {
+	if err := preflightHybridPQRecord(card, r.Slot, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeCardPQRecord(card, nil, key, 1, r, seed, nil); err != nil {
+	if err := writeCardPQRecord(card, nil, key, r, seed, nil, true, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	tag := cardPQDataBase | uint32(r.Slot)
+	tag := cardPQDataTag(r.Slot)
 	obj, err := readCardPQObject(card, r.Slot)
-	if err != nil || !obj.ownsHybrid() || obj.owned >= 0 || obj.hybrid < 0 {
+	if err != nil || !obj.ownsHybrid() || obj.hybrid < 0 {
 		t.Fatalf("wrong ownership: %v", err)
 	}
-	got, err := readHybridSeedForRecovery(obj, key, r.Slot)
+	got, _, err := openHybridSeed(obj, key, r.Slot, true)
 	if err != nil || !bytes.Equal(got, seed) {
 		t.Fatalf("recover: %v", err)
 	}
@@ -280,49 +270,53 @@ func TestHybridCardOwnershipAndRecovery(t *testing.T) {
 	if err != nil || obj.ownsHybrid() {
 		t.Fatal("external entry treated as owned")
 	}
-	got, err = openCardPQRecord(card, key, 1, r)
+	got, err = openCardPQRecord(card, key, r, true)
 	if err != nil || !bytes.Equal(got, seed) {
 		t.Fatalf("external entry not readable: %v", err)
 	}
 	clear(got)
-	if err := writeCardPQRecord(card, nil, key, 1, r, seed, r); err == nil {
+	if err := writeCardPQRecord(card, nil, key, r, seed, r, true, true, nil); err == nil {
 		t.Fatal("external entry was overwritten")
 	}
-	if err := discardCardPQRecord(card, nil, key, 1, r); err == nil {
+	if err := discardCardPQRecord(card, nil, key, r, true); err == nil {
 		t.Fatal("external entry was discarded")
 	}
 	if !bytes.Equal(card.objects[tag], external) {
 		t.Fatal("external entries changed")
 	}
-}
 
-func TestHybridLegacyMigrationAndDowngrade(t *testing.T) {
-	records, seeds := hybridTestRecords(t)
-	standard, seed := records[1], seeds[1]
-	legacy := *standard
-	legacy.Certificate = false
-	card := &cardStoreTestCard{objects: make(map[uint32][]byte)}
-	key, err := ensureCardPQKey(card, nil)
+	binding := bytes.Clone(obj.binding)
+	if err := preflightHybridPQRecord(card, r.Slot, nil, binding); err == nil {
+		t.Fatal("matching external entry was ignored")
+	}
+	foreign, err := cardPQEncodeEntry("other.example/entry", cardPQEntryPlain, []byte("stale"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer clear(key)
-	if err := writeCardPQRecord(card, nil, key, 1, &legacy, seed, nil); err != nil {
-		t.Fatal(err)
+	stale := append(bytes.Clone(external), foreign...)
+	stale[len(cardPQDataMagic)]++
+	card.objects[tag] = stale
+	if ignored, err := readCardPQObjectBound(card, r.Slot, binding, true); err != nil || ignored != nil {
+		t.Fatalf("stale binding was not ignored: %v", err)
 	}
-	if err := preflightCardPQRecord(card, legacy.Slot, &legacy); err != nil {
-		t.Fatal(err)
+	if err := preflightHybridPQRecord(card, r.Slot, nil, binding); err != nil {
+		t.Fatalf("stale binding blocked preflight: %v", err)
 	}
-	if err := writeCardPQRecord(card, nil, key, 1, standard, seed, &legacy); err != nil {
-		t.Fatalf("migration: %v", err)
+	if err := writeCardPQRecord(card, nil, nil, r, seed, nil, false, false, binding); err != nil {
+		t.Fatalf("replace stale entry with plaintext: %v", err)
 	}
-	obj, err := readCardPQObject(card, standard.Slot)
-	if err != nil || obj.owned >= 0 || !obj.ownsHybrid() {
-		t.Fatal("legacy entry was not cleanly migrated")
+	obj, err = readCardPQObject(card, r.Slot)
+	encoded, encodeErr := encodeHybridSeed(r, seed)
+	if err != nil || encodeErr != nil || !obj.ownsHybrid() || len(obj.entries) != 2 ||
+		obj.entries[obj.hybrid].entryType != cardPQEntryPlain || !bytes.Equal(obj.entries[obj.hybrid].value, encoded) {
+		t.Fatalf("invalid plaintext hybrid or stale entries retained: %v, %v", err, encodeErr)
 	}
-	if err := writeCardPQRecord(card, nil, key, 1, &legacy, seed, standard); err == nil {
-		t.Fatal("automatic downgrade allowed")
+	clear(encoded)
+	got, err = openCardPQRecord(card, nil, r, false)
+	if err != nil || !bytes.Equal(got, seed) {
+		t.Fatalf("open plaintext hybrid: %v", err)
 	}
+	clear(got)
 }
 
 func TestHybridSealingInteroperability(t *testing.T) {
@@ -334,7 +328,7 @@ func TestHybridSealingInteroperability(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer clear(key)
-	if err := writeCardPQRecord(card, nil, key, 1, r, seed, nil); err != nil {
+	if err := writeCardPQRecord(card, nil, key, r, seed, nil, true, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	obj, err := readCardPQObject(card, r.Slot)
@@ -375,11 +369,11 @@ func TestHybridSealingInteroperability(t *testing.T) {
 	tampered := *obj
 	tampered.entries = append([]cardPQEntry(nil), obj.entries...)
 	tampered.entries[obj.hybrid].value = value
-	recovered, err := readHybridSeedForRecovery(&tampered, key, r.Slot)
-	if err != nil || !bytes.Equal(recovered, seed) {
+	recovered, oid, err := openHybridSeed(&tampered, key, r.Slot, true)
+	if err != nil || !oid.Equal(hybridMLDSA87OID) || !bytes.Equal(recovered, seed) {
 		t.Fatalf("recovery could not parse the valid alternative OID: %v", err)
 	}
-	if _, err := cardPQOpenEntry(&tampered, key, 1, r); err == nil {
+	if _, err := cardPQOpenEntry(&tampered, key, r, true); err == nil {
 		t.Fatal("private key OID inconsistent with certificate accepted")
 	}
 }

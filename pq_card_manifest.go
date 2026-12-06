@@ -13,14 +13,13 @@ import (
 )
 
 // The manifest and its two public-data banks are disjoint from the 5fa1xx
-// seed objects. A pending manifest retains the active bank; publication writes
-// and verifies the inactive bank before switching the manifest to it.
+// seed objects. Publication writes and verifies the inactive bank before
+// switching the manifest to it.
 const (
 	cardManifestObject        = uint32(0x5fa200)
 	cardManifestBank0         = uint32(0x5fa201)
 	cardManifestBank1         = uint32(0x5fa241)
 	cardManifestObjectMax     = 3052
-	cardManifestReadMax       = 3072
 	cardManifestNameMax       = 40
 	cardManifestPublicMax     = 2900
 	cardManifestMaxSlots      = 25
@@ -34,14 +33,11 @@ const (
 	cardManifestCertificate   = uint16(0x8000)
 )
 
-// Yubico documents approximately 3052 bytes of custom-object contents; 3072
-// is the APDU buffer size, not the content limit. Keep the old read bound for
-// objects published by earlier versions.
+// Yubico documents approximately 3052 bytes of custom-object contents.
 // https://docs.yubico.com/yesdk/users-manual/application-piv/piv-objects.html
 // https://docs.yubico.com/yesdk/users-manual/application-piv/cert-size.html
 const cardManifestShardHeader = len(cardManifestShardMagic) + 4 + 1 + 1 + 2 + sha256.Size
 const cardManifestShardPayload = cardManifestObjectMax - cardManifestShardHeader
-const cardManifestLegacyShardPayload = cardManifestReadMax - cardManifestShardHeader
 
 // Blob descriptors retain the v1 uint16 length and digest. The high bit
 // instead marks a certificate reference, whose low byte is the physical slot;
@@ -69,6 +65,10 @@ func cardManifestShardTag(bank byte, index int) uint32 {
 		base = cardManifestBank1
 	}
 	return base + uint32(index)
+}
+
+func cardManifestOtherBank(bank byte) byte {
+	return 1 - bank
 }
 
 // Small enums keep the manifest bounded even for a full card.
@@ -103,9 +103,13 @@ func cardManifestSlotEnums(s enrollmentSlot) ([6]byte, error) {
 	if err != nil {
 		return values, err
 	}
-	values[3], err = cardManifestEnum(s.KEMCurve, "", "p256", "p384")
-	if err != nil {
-		return values, err
+	switch s.KEMCurve {
+	case "":
+		values[3] = 0
+	case "p384":
+		values[3] = 2 // Value 1 was used by the removed P-256 suite.
+	default:
+		return values, fmt.Errorf("unsupported enrollment value %q", s.KEMCurve)
 	}
 	values[4], err = cardManifestEnum(s.SignatureAlgorithm, "", KeyAlgoMLDSA87P384)
 	if err != nil {
@@ -127,7 +131,7 @@ func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
 	q.Slots = append(q.Slots, p.Slots...)
 	q.Records = append(q.Records, p.Records...)
 	if len(q.Slots) == 0 {
-		if !q.Pending || len(q.Records) != 0 {
+		if !q.Pending {
 			return nil, errors.New("empty card enrollment")
 		}
 		return q, nil
@@ -156,12 +160,13 @@ func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
 // Complete pins must have a matching public record for every split slot.
 // Other valid records can be dormant and must remain available for recovery.
 func validateCardManifestPins(p *enrollmentPins) error {
-	if len(p.Slots) == 0 {
-		return nil
-	}
-	slots, err := p.configs()
-	if err != nil {
-		return err
+	var slots []slotConfig
+	if len(p.Slots) != 0 {
+		var err error
+		slots, err = p.configs()
+		if err != nil {
+			return err
+		}
 	}
 	if len(p.Records) > 0 {
 		f := &pqIndex{Serial: p.Serial}
@@ -169,15 +174,10 @@ func validateCardManifestPins(p *enrollmentPins) error {
 			if len(r.Public) == 0 || len(r.Public) > cardManifestPublicMax {
 				return errors.New("invalid card enrollment record length")
 			}
-			if r.Certificate && r.Slot == 0 {
-				return errors.New("certificate-backed enrollment record requires a physical slot")
+			if _, ok := lookupSlot(fmt.Sprintf("%x", r.Slot)); !ok {
+				return errors.New("invalid card enrollment record slot")
 			}
-			if r.Slot != 0 {
-				if _, ok := lookupSlot(fmt.Sprintf("%x", r.Slot)); !ok {
-					return errors.New("invalid card enrollment record slot")
-				}
-			}
-			f.Keys = append(f.Keys, pqRecord{Slot: r.Slot, Pub: r.Public, Certificate: r.Certificate})
+			f.Keys = append(f.Keys, pqRecord{Slot: r.Slot, Pub: r.Public})
 		}
 		if err := validatePQIndex(f); err != nil {
 			return fmt.Errorf("invalid public enrollment records: %w", err)
@@ -199,9 +199,6 @@ func validateCardManifestPins(p *enrollmentPins) error {
 			continue
 		}
 		wantSlot := byte(sc.Slot.Key)
-		if sc.isPureSoftwareKEM() {
-			wantSlot = 0
-		}
 		found := false
 		for j, r := range p.Records {
 			if r.Slot == wantSlot && bytes.Equal(r.Public, pub) {
@@ -224,7 +221,8 @@ func validateCardManifestPins(p *enrollmentPins) error {
 }
 
 func cardManifestSamePins(a, b *enrollmentPins) bool {
-	if a == nil || b == nil || a.Version != b.Version || a.Serial != b.Serial || a.Pending != b.Pending || len(a.Slots) != len(b.Slots) || len(a.Records) != len(b.Records) {
+	if a == nil || b == nil || a.Version != b.Version || a.Serial != b.Serial || a.Pending != b.Pending ||
+		len(a.Slots) != len(b.Slots) || len(a.Records) != len(b.Records) {
 		return false
 	}
 	for i := range a.Slots {
@@ -237,7 +235,7 @@ func cardManifestSamePins(a, b *enrollmentPins) bool {
 		}
 	}
 	for i := range a.Records {
-		if a.Records[i].Slot != b.Records[i].Slot || a.Records[i].Certificate != b.Records[i].Certificate || !bytes.Equal(a.Records[i].Public, b.Records[i].Public) {
+		if a.Records[i].Slot != b.Records[i].Slot || !bytes.Equal(a.Records[i].Public, b.Records[i].Public) {
 			return false
 		}
 	}
@@ -256,58 +254,43 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 		return nil, nil, err
 	}
 	type blobKey struct {
-		public      string
-		slot        byte
-		certificate bool
+		public string
+		slot   byte
 	}
 	type encodedBlob struct {
-		public      []byte
-		slot        byte
-		certificate bool
+		public []byte
+		slot   byte
 	}
 	var blobs []encodedBlob
 	refs := make(map[blobKey]byte)
-	ref := func(public []byte, slot byte, certificate bool) byte {
+	ref := func(public []byte, slot byte) byte {
 		if len(public) == 0 {
 			return 0
 		}
-		key := blobKey{public: string(public), slot: slot, certificate: certificate}
+		key := blobKey{public: string(public), slot: slot}
 		if index := refs[key]; index != 0 {
 			return index
 		}
-		blobs = append(blobs, encodedBlob{public: public, slot: slot, certificate: certificate})
+		blobs = append(blobs, encodedBlob{public: public, slot: slot})
 		index := byte(len(blobs))
 		refs[key] = index
 		return index
 	}
 	slotRefs := make([]byte, len(q.Slots))
 	for i, s := range q.Slots {
-		var certificate bool
-		if s.Provider == "split" {
-			for _, r := range q.Records {
-				if r.Certificate && uint32(r.Slot) == s.Slot && bytes.Equal(r.Public, s.Public) {
-					certificate = true
-					break
-				}
-			}
-		}
 		var slot byte
-		if certificate {
+		if s.Provider == "split" {
 			slot = byte(s.Slot)
 		}
-		slotRefs[i] = ref(s.Public, slot, certificate)
+		slotRefs[i] = ref(s.Public, slot)
 	}
 	recordRefs := make([]byte, len(q.Records))
 	for i, r := range q.Records {
-		var slot byte
-		if r.Certificate {
-			slot = r.Slot
-		}
-		recordRefs[i] = ref(r.Public, slot, r.Certificate)
+		recordRefs[i] = ref(r.Public, r.Slot)
 	}
 	var public []byte
 	for _, blob := range blobs {
-		if !blob.certificate {
+		if blob.slot == 0 {
 			public = append(public, blob.public...)
 		}
 	}
@@ -329,7 +312,7 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	b.AddUint8(byte(len(q.Records)))
 	for _, blob := range blobs {
 		var descriptor uint16
-		if blob.certificate {
+		if blob.slot != 0 {
 			descriptor = cardManifestCertificate | uint16(blob.slot)
 		} else {
 			descriptor = uint16(len(blob.public))
@@ -393,7 +376,7 @@ func readCardManifestUint8s(s *cryptobyte.String, out ...*uint8) bool {
 
 func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 	min := len(cardManifestMagic) + 9 + sha256.Size
-	if serial == 0 || len(data) < min || len(data) > cardManifestReadMax || !bytes.HasPrefix(data, []byte(cardManifestMagic)) {
+	if serial == 0 || len(data) < min || len(data) > cardManifestObjectMax || !bytes.HasPrefix(data, []byte(cardManifestMagic)) {
 		return nil, errors.New("foreign or malformed card enrollment manifest")
 	}
 	body := data[:len(data)-sha256.Size]
@@ -438,8 +421,7 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 		}
 		m.blobs = append(m.blobs, blob)
 	}
-	if (total+cardManifestShardPayload-1)/cardManifestShardPayload != m.shards &&
-		(total+cardManifestLegacyShardPayload-1)/cardManifestLegacyShardPayload != m.shards {
+	if (total+cardManifestShardPayload-1)/cardManifestShardPayload != m.shards {
 		return nil, errors.New("invalid card enrollment shard count")
 	}
 	for range slots {
@@ -459,9 +441,13 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 		if err != nil {
 			return nil, err
 		}
-		curve, err := cardManifestEnumValue(curveID, "", "p256", "p384")
-		if err != nil {
-			return nil, err
+		var curve string
+		switch curveID {
+		case 0:
+		case 2:
+			curve = "p384"
+		default:
+			return nil, errors.New("invalid enrollment enum")
 		}
 		algorithm, err := cardManifestEnumValue(algorithmID, "", KeyAlgoMLDSA87P384)
 		if err != nil {
@@ -489,21 +475,25 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 			return nil, errors.New("invalid card enrollment record reference")
 		}
 		blob := m.blobs[ref-1]
-		if blob.certificate && slot != blob.slot {
-			return nil, errors.New("card enrollment certificate record refers to a different slot")
+		if !blob.certificate || slot != blob.slot {
+			return nil, errors.New("card enrollment record requires a certificate reference for its slot")
 		}
-		m.pins.Records = append(m.pins.Records, enrollmentRecord{Slot: slot, Certificate: blob.certificate})
+		m.pins.Records = append(m.pins.Records, enrollmentRecord{Slot: slot})
 		m.recordRefs = append(m.recordRefs, ref)
 	}
 	if !s.Empty() {
 		return nil, errors.New("trailing card enrollment manifest data")
 	}
 	for i, ref := range m.slotRefs {
+		slot := m.pins.Slots[i]
+		if slot.Provider == "split" && (ref == 0 || !m.blobs[ref-1].certificate) {
+			return nil, errors.New("split enrollment slot requires a certificate reference")
+		}
 		if ref == 0 || !m.blobs[ref-1].certificate {
 			continue
 		}
 		blob := m.blobs[ref-1]
-		slot := m.pins.Slots[i]
+		// The record and slot share one canonical certificate reference.
 		if slot.Provider != "split" || slot.Slot != uint32(blob.slot) {
 			return nil, errors.New("card enrollment certificate slot reference does not match its slot")
 		}
@@ -519,9 +509,6 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 		}
 	}
 	for i, record := range m.pins.Records {
-		if !record.Certificate {
-			continue
-		}
 		for j, slot := range m.pins.Slots {
 			if slot.Provider == "split" && slot.Slot == uint32(record.Slot) && m.slotRefs[j] != m.recordRefs[i] {
 				return nil, errors.New("card enrollment split slot and certificate record differ")
@@ -532,7 +519,7 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 }
 
 func parseCardManifestShard(data []byte, serial uint32, bank byte, index int) ([]byte, error) {
-	if len(data) < cardManifestShardHeader || len(data) > cardManifestReadMax || !bytes.HasPrefix(data, []byte(cardManifestShardMagic)) {
+	if len(data) < cardManifestShardHeader || len(data) > cardManifestObjectMax || !bytes.HasPrefix(data, []byte(cardManifestShardMagic)) {
 		return nil, errors.New("foreign or malformed card enrollment public object")
 	}
 	s := cryptobyte.String(data[len(cardManifestShardMagic):])
@@ -594,7 +581,6 @@ func readCardManifest(card pqObjectReader, serial uint32, allowPending bool) (*c
 		return nil, fmt.Errorf("YubiKey %d: %w", serial, errPendingEnrollment)
 	}
 	var payload []byte
-	var shardPayload int
 	for i := range m.shards {
 		data, err := card.ReadObject(cardManifestShardTag(m.bank, i))
 		if errors.Is(err, piv.ErrNotFound) {
@@ -607,17 +593,8 @@ func readCardManifest(card pqObjectReader, serial uint32, allowPending bool) (*c
 		if err != nil {
 			return nil, fmt.Errorf("public object %d: %w", i, err)
 		}
-		if m.shards > 1 {
-			if i == 0 {
-				// The first full shard identifies the layout actually written.
-				shardPayload = len(part)
-				if shardPayload != cardManifestShardPayload && shardPayload != cardManifestLegacyShardPayload {
-					return nil, errors.New("invalid card enrollment public shard size")
-				}
-			}
-			if (i+1 < m.shards && len(part) != shardPayload) || len(part) > shardPayload {
-				return nil, errors.New("invalid card enrollment public shard size")
-			}
+		if i+1 < m.shards && len(part) != cardManifestShardPayload {
+			return nil, errors.New("invalid card enrollment public shard size")
 		}
 		payload = append(payload, part...)
 	}
@@ -729,38 +706,18 @@ func preflightEnrollmentPins(yk runtimeToken, serial uint32, slots []slotConfig,
 		nameBytes += len(candidate.Slots[i].Name)
 		if !sc.componentOnly() {
 			blobCount++
-			if !sc.isSplit() || sc.isPureSoftwareKEM() {
+			if !sc.isSplit() {
 				shardBlobs++
-			} else if old != nil && old.Pending {
-				// An interrupted legacy setup may recover an unpinned raw
-				// record; a known record is counted below instead.
-				known := false
-				for _, record := range old.Records {
-					if record.Slot == byte(sc.Slot.Key) {
-						known = true
-						break
-					}
-				}
-				if !known {
-					shardBlobs++
-				}
 			}
 		}
 		if sc.isSplit() {
 			recordCount++
 		}
 	}
-	// Existing records can remain dormant. Physical split records generated
-	// by current setup use certificate references; legacy records still need
-	// shard capacity. Count possible dormant blobs before changing a PIV key.
+	// Existing certificate references can remain dormant.
 	if old != nil {
 		blobCount += len(old.Records)
 		recordCount += len(old.Records)
-		for _, record := range old.Records {
-			if !record.Certificate {
-				shardBlobs++
-			}
-		}
 	}
 	if recordCount > cardManifestMaxSlots {
 		recordCount = cardManifestMaxSlots
@@ -795,7 +752,7 @@ func preflightEnrollmentPins(yk runtimeToken, serial uint32, slots []slotConfig,
 	}
 	bank := byte(1)
 	if current != nil {
-		bank = current.bank ^ 1
+		bank = cardManifestOtherBank(current.bank)
 	}
 	return checkCardManifestBank(card, serial, bank, count)
 }
@@ -832,46 +789,28 @@ func writeEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, repl
 	}
 	if p.Pending {
 		if current == nil {
-			marker := &enrollmentPins{Version: 1, Serial: p.Serial, Pending: true}
-			data, _, err := cardManifestEncode(marker, 0)
-			if err != nil {
-				return err
-			}
+			return publishEnrollmentPins(card, mgmt, p, 0)
+		}
+		// Keep the active bank when the pending marker retains all pins.
+		expected, err := normalizeCardManifestPins(p)
+		if err != nil {
+			return err
+		}
+		currentPins := current.pins
+		currentPins.Pending = true
+		if cardManifestSamePins(expected, &currentPins) {
+			data := bytes.Clone(current.raw)
+			data[len(cardManifestMagic)+4] |= cardManifestPending
+			sum := sha256.Sum256(data[:len(data)-sha256.Size])
+			copy(data[len(data)-sha256.Size:], sum[:])
 			return writeCardManifestObject(card, mgmt, cardManifestObject, data)
 		}
-		// A pending transition changes only the marker, never the active data.
-		data := bytes.Clone(current.raw)
-		data[len(cardManifestMagic)+4] |= cardManifestPending
-		sum := sha256.Sum256(data[:len(data)-sha256.Size])
-		copy(data[len(data)-sha256.Size:], sum[:])
-		return writeCardManifestObject(card, mgmt, cardManifestObject, data)
 	}
 	bank := byte(1)
 	if current != nil {
-		bank = current.bank ^ 1
+		bank = cardManifestOtherBank(current.bank)
 	}
 	return publishEnrollmentPins(card, mgmt, p, bank)
-}
-
-// An approved replacement can invalidate the old certificate references.
-// Require the exact pending marker written before mutation, not the old
-// certificates, and still validate every candidate reference at publication.
-func publishReplacementPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, pendingRoot []byte) error {
-	current, err := card.ReadObject(cardManifestObject)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(current, pendingRoot) {
-		return errors.New("pending enrollment changed during replacement")
-	}
-	m, err := parseCardManifest(current, p.Serial)
-	if err != nil {
-		return err
-	}
-	if !m.pins.Pending {
-		return errors.New("replacement has no pending enrollment")
-	}
-	return publishEnrollmentPins(card, mgmt, p, m.bank^1)
 }
 
 func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, bank byte) error {
@@ -882,10 +821,8 @@ func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, ba
 	// Verify the candidate references before changing either bank or the root.
 	// Otherwise a missing or changed certificate could publish broken pins.
 	for _, record := range p.Records {
-		if record.Certificate {
-			if _, err := cardManifestCertificatePublic(card, record.Slot, sha256.Sum256(record.Public)); err != nil {
-				return err
-			}
+		if _, err := cardManifestCertificatePublic(card, record.Slot, sha256.Sum256(record.Public)); err != nil {
+			return err
 		}
 	}
 	if err := checkCardManifestBank(card, p.Serial, bank, len(shards)); err != nil {
@@ -899,7 +836,7 @@ func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, ba
 	if err := writeCardManifestObject(card, mgmt, cardManifestObject, data); err != nil {
 		return err
 	}
-	published, err := readCardManifest(card, p.Serial, false)
+	published, err := readCardManifest(card, p.Serial, p.Pending)
 	if err != nil {
 		return fmt.Errorf("reading published card enrollment: %w", err)
 	}

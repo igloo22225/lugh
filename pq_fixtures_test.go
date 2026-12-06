@@ -40,7 +40,6 @@ type pqH1Fixture struct {
 	Seeds   pqH1Seeds   `json:"seeds"`
 	Signing pqH1Signing `json:"signing"`
 	Hybrid  pqH1KEM     `json:"hybrid_kem"`
-	Pure    pqH1KEM     `json:"pure_kem"`
 	Age     pqH1Age     `json:"age"`
 }
 
@@ -169,7 +168,7 @@ func fixtureAgeBody(t *testing.T, sharedSecret, fileKey []byte) []byte {
 }
 
 // testdata/pq-h1/vectors.json freezes full agent request/reply packets for
-// signing and both KEMs, plus derived login and age vectors. Byte strings are
+// signing and hybrid KEM, plus derived login and age vectors. Byte strings are
 // padded standard Base64. Every key and secret in it is public synthetic test
 // data; never use them for real.
 func loadPQH1Fixture(t *testing.T) pqH1Fixture {
@@ -212,37 +211,26 @@ func TestPQH1Fixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pub, err := newKEMPublicKey(kemKey.EncapsulationKey(), x.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := f.Hybrid
+	if !bytes.Equal(pub.Marshal(), v.PublicBlob) || !bytes.Equal(fixtureRequest(v.PublicBlob, v.Ciphertext, v.Flags), v.Request) {
+		t.Fatalf("%s public key or request mismatch", v.Type)
+	}
+	req, err := parseKEMRequest(pub, v.Ciphertext, agent.SignatureFlags(v.Flags))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := decapsulateKEM(pub, kemKey, x, req)
+	if err != nil || !bytes.Equal(fixtureReply(sig.Format, sig.Blob), v.Reply) {
+		t.Fatalf("%s reply mismatch: %v", v.Type, err)
+	}
+	fixtureAgentExchange(t, pub, v.Ciphertext, v.Flags, v.Request, v.Reply, v.Type, sig.Blob)
 	var hybridSecrets struct{ MLKEM, X25519 []byte }
-	for _, tc := range []struct {
-		v      pqH1KEM
-		hybrid bool
-	}{{f.Hybrid, true}, {f.Pure, false}} {
-		var classical *ecdh.PublicKey
-		var agreement ecdhKeyAgreement
-		if tc.hybrid {
-			classical, agreement = x.PublicKey(), x
-		}
-		pub, err := newKEMPublicKey(kemKey.EncapsulationKey(), classical)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(pub.Marshal(), tc.v.PublicBlob) || !bytes.Equal(fixtureRequest(tc.v.PublicBlob, tc.v.Ciphertext, tc.v.Flags), tc.v.Request) {
-			t.Fatalf("%s public key or request mismatch", tc.v.Type)
-		}
-		req, err := parseKEMRequest(pub, tc.v.Ciphertext, agent.SignatureFlags(tc.v.Flags))
-		if err != nil {
-			t.Fatal(err)
-		}
-		sig, err := decapsulateKEM(pub, kemKey, agreement, req)
-		if err != nil || !bytes.Equal(fixtureReply(sig.Format, sig.Blob), tc.v.Reply) {
-			t.Fatalf("%s reply mismatch: %v", tc.v.Type, err)
-		}
-		fixtureAgentExchange(t, pub, tc.v.Ciphertext, tc.v.Flags, tc.v.Request, tc.v.Reply, tc.v.Type, sig.Blob)
-		if tc.hybrid {
-			if err := ssh.Unmarshal(sig.Blob, &hybridSecrets); err != nil {
-				t.Fatal(err)
-			}
-		}
+	if err := ssh.Unmarshal(sig.Blob, &hybridSecrets); err != nil {
+		t.Fatal(err)
 	}
 
 	// An age plugin combines the hybrid reply into X-Wing; the native age

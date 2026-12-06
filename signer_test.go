@@ -5,8 +5,10 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
@@ -90,8 +92,8 @@ func TestStandaloneSigningDoesNotRetryErrors(t *testing.T) {
 				key:     key,
 				signErr: tc.err,
 			}
-			session := &ykSession{yk: card, serial: card.serial, slots: []slotConfig{slot}}
-			a := &Agent{yks: session, slotConfig: slot}
+			session := &ykSession{token: card, serial: card.serial, slots: []slotConfig{slot}}
+			a := &Agent{session: session, slotConfig: slot}
 			sig, err := a.SignWithFlags(public, []byte("message"), 0)
 			if sig != nil || !errors.Is(err, tc.err) || card.operations != 1 {
 				t.Fatalf("signing error was lost or retried: signature=%v, operations=%d, error=%v", sig, card.operations, err)
@@ -146,7 +148,6 @@ func TestStandaloneECDHAgent(t *testing.T) {
 		secretLen int
 	}{
 		{"P-256 existing identity", elliptic.P256(), ecdh.P256(), piv.AlgorithmEC256, 0x40000000, "ecdh-sha2-nistp256", 32},
-		{"P-384 identity", elliptic.P384(), ecdh.P384(), piv.AlgorithmEC384, 0x01000000, "ecdh-sha2-nistp384", 48},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
@@ -175,8 +176,8 @@ func TestStandaloneECDHAgent(t *testing.T) {
 			if err := validateSlotPurposes(card, []slotConfig{slot}); err != nil {
 				t.Fatal(err)
 			}
-			session := &ykSession{yk: card, serial: card.serial, slots: []slotConfig{slot}}
-			a := &Agent{yks: session, slotConfig: slot}
+			session := &ykSession{token: card, serial: card.serial, slots: []slotConfig{slot}}
+			a := &Agent{session: session, slotConfig: slot}
 			public, err := configuredPublicKey(card, slot)
 			if err != nil {
 				t.Fatal(err)
@@ -198,10 +199,6 @@ func TestStandaloneECDHAgent(t *testing.T) {
 			}
 			check(client.SignWithFlags(keys[0], peer.PublicKey().Bytes(), tc.flag))
 
-			otherFlag := SignatureFlagECDH
-			if tc.flag == SignatureFlagECDH {
-				otherFlag = SignatureFlagECDHP384
-			}
 			valid := peer.PublicKey().Bytes()
 			offCurve := make([]byte, len(valid))
 			offCurve[0] = 4
@@ -210,7 +207,12 @@ func TestStandaloneECDHAgent(t *testing.T) {
 				data  []byte
 				flags agent.SignatureFlags
 			}{
-				{"wrong ECDH flag", valid, otherFlag},
+				{"retired X25519 ECDH flag", valid, 0x20000000},
+				{"retired P-384 ECDH flag", valid, 0x01000000},
+				{"retired pure ML-KEM flag", valid, 0x10000000},
+				{"retired X25519 hybrid flag", valid, 0x08000000},
+				{"retired P-384 hybrid flag", valid, 0x02000000},
+				{"retired P-256 hybrid flag", valid, 0x04000000},
 				{"extra flag", valid, tc.flag | agent.SignatureFlagRsaSha256},
 				{"truncated peer", valid[:len(valid)-1], tc.flag},
 				{"off-curve peer", offCurve, tc.flag},
@@ -257,40 +259,84 @@ func (a *fixedStandaloneAgreement) ECDH(*ecdh.PublicKey) ([]byte, error) {
 }
 
 func TestStandaloneECDHSecretValidation(t *testing.T) {
-	peer, err := ecdh.P384().GenerateKey(rand.Reader)
+	peer, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret := make([]byte, 48)
-	secret[1], secret[47] = 42, 19
+	secret := make([]byte, 32)
+	secret[1], secret[31] = 42, 19
 	agreement := &fixedStandaloneAgreement{secret: secret}
 	sig, err := standaloneECDH(agreement, peer.PublicKey())
-	if err != nil || sig.Format != KeyAlgoECDH384 || len(sig.Blob) != 52 || binary.BigEndian.Uint32(sig.Blob[:4]) != 48 || !bytes.Equal(sig.Blob[4:], secret) {
-		t.Fatalf("lost fixed-width P-384 secret: %v, %v", sig, err)
+	if err != nil || sig.Format != KeyAlgoECDH256 || len(sig.Blob) != 36 || binary.BigEndian.Uint32(sig.Blob[:4]) != 32 || !bytes.Equal(sig.Blob[4:], secret) {
+		t.Fatalf("lost fixed-width P-256 secret: %v, %v", sig, err)
 	}
-	agreement.secret = make([]byte, 47)
+	agreement.secret = make([]byte, 31)
 	if _, err := standaloneECDH(agreement, peer.PublicKey()); err == nil {
-		t.Fatal("accepted a short P-384 shared secret")
+		t.Fatal("accepted a short P-256 shared secret")
 	}
+}
 
-	xPeer, err := ecdh.X25519().GenerateKey(rand.Reader)
+func TestLegacyP256CertificateSigningAndECDH(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	xKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	sc := slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeSignature, Provider: "legacy"}
+	card := &standaloneTestToken{
+		enrollmentTestToken: &enrollmentTestToken{serial: 963, version: piv.Version{Major: 4, Minor: 2},
+			certs: map[piv.Slot]*x509.Certificate{sc.Slot: {PublicKey: key.Public()}}},
+		key: key,
+	}
+	public, err := configuredPublicKey(card, sc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	xWant, err := xPeer.ECDH(xKey.PublicKey())
+	a := &Agent{session: &ykSession{token: card, serial: card.serial, slots: []slotConfig{sc}}, slotConfig: sc}
+	message := []byte("legacy P-256 signing")
+	sig, err := a.SignWithFlags(public, message, 0)
+	if err != nil || public.Verify(message, sig) != nil {
+		t.Fatalf("legacy P-256 signature failed: %v", err)
+	}
+	peer, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	xSig, err := standaloneECDH(xKey, xPeer.PublicKey())
-	if err != nil || xSig.Format != KeyAlgoECDHX25519 || len(xSig.Blob) != 36 || binary.BigEndian.Uint32(xSig.Blob[:4]) != 32 || !bytes.Equal(xSig.Blob[4:], xWant) {
-		t.Fatalf("incorrect X25519 response: %v, %v", xSig, err)
+	private, err := key.ECDH()
+	if err != nil {
+		t.Fatal(err)
 	}
-	agreement.secret = make([]byte, 32)
-	if _, err := standaloneECDH(agreement, xPeer.PublicKey()); err == nil {
-		t.Fatal("accepted all-zero X25519 shared secret")
+	want, err := peer.ECDH(private.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.slotConfig.Purpose = PurposeEncryption
+	a.session.slots[0] = a.slotConfig
+	sig, err = a.SignWithFlags(public, peer.PublicKey().Bytes(), SignatureFlagECDH)
+	if err != nil || sig.Format != KeyAlgoECDH256 || len(sig.Blob) != 36 || !bytes.Equal(sig.Blob[4:], want) {
+		t.Fatalf("legacy P-256 ECDH failed: %v", err)
+	}
+}
+
+func TestUnsupportedClassicalPublicKeys(t *testing.T) {
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x25519, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "legacy"}
+	for _, pub := range []crypto.PublicKey{
+		p384.Public(), ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public(),
+		&rsa.PublicKey{}, x25519.PublicKey(), p256.PublicKey(),
+	} {
+		if _, err := unpairedPublicKey(sc, pub); err == nil {
+			t.Errorf("accepted standalone %T", pub)
+		}
 	}
 }

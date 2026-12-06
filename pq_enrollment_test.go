@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -13,6 +14,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"maps"
+	"math/big"
 	"reflect"
 	"testing"
 
@@ -91,14 +93,11 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 	token := &enrollmentTestToken{serial: 41, version: piv.Version{Major: 5, Minor: 7}, infos: make(map[piv.Slot]piv.KeyInfo)}
 	occupied := map[piv.Slot]bool{}
 	isOccupied := func(slot piv.Slot) (bool, error) { return occupied[slot], nil }
-	selectSlots := func() ([]slotConfig, error) { return selectSetupForToken(token, cfg, false, isOccupied) }
+	selectSlots := func() ([]slotConfig, error) { return selectSetupForToken(token, cfg, isOccupied) }
 	for _, v := range []piv.Version{{Major: 5, Minor: 7}, {Major: 6}} {
 		token.version = v
 		slots, err := selectSlots()
 		want := defaultSplitSigningSlots()
-		if v.Major == 6 && hardwarePQEnabled {
-			want = freshHardwareSigningSlots()
-		}
 		if err != nil || !reflect.DeepEqual(slots, want) {
 			t.Fatalf("fresh selection %v: %+v, %v", v, slots, err)
 		}
@@ -108,7 +107,7 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldPlan, err := preflightSetup(token.version, slots, 0, piv.TouchPolicyAlways)
+	oldPlan, err := preflightSetup(token.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
 	if err != nil || len(oldPlan) != 1 || oldPlan[0].Slot != piv.SlotAuthentication ||
 		oldPlan[0].Algorithm != piv.AlgorithmEC384 || !oldPlan[0].isSplit() ||
 		oldPlan[0].SignatureAlgorithm != KeyAlgoMLDSA87P384 || oldPlan[0].Name != "" {
@@ -117,15 +116,6 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 	occupied[piv.SlotAuthentication] = true
 	if _, err := selectSlots(); err == nil {
 		t.Fatal("default hybrid setup did not protect the occupied Authentication slot")
-	}
-	classical := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "legacy"}
-	classicalPlan := reconcileSlot(classical, piv.AlgorithmEC384)
-	if err := validateClassicalSigningGeneration(token.version, cfg, classicalPlan); err == nil {
-		t.Fatal("allowed implicit classical signing key generation")
-	}
-	explicit := parsedConfig{ExplicitSlots: true, Slots: []slotConfig{classical}}
-	if err := validateClassicalSigningGeneration(token.version, explicit, classicalPlan); err != nil {
-		t.Fatalf("explicit ssh-classical was rejected: %v", err)
 	}
 	token.version = piv.Version{Patch: 1}
 	if _, err := selectSlots(); err == nil {
@@ -142,12 +132,13 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 	if _, err := selectSlots(); err == nil {
 		t.Fatal("accepted partially occupied split slots")
 	}
-	plan, err := preflightSetup(token.version, defaultSplitSlots(), 0, piv.TouchPolicyAlways)
+	plan, err := preflightSetup(token.version, defaultSplitSlots(), piv.TouchPolicyAlways, piv.PINPolicyOnce)
 	if err != nil || len(plan) != 2 || plan[0].Algorithm != piv.AlgorithmEd25519 || plan[1].Algorithm != piv.AlgorithmX25519 || plan[0].TouchPolicy != piv.TouchPolicyAlways || plan[1].TouchPolicy != piv.TouchPolicyAlways {
 		t.Fatalf("split plan: %+v, %v", plan, err)
 	}
-	if _, err := preflightSetup(token.version, defaultSplitSlots(), 0, piv.TouchPolicyNever); err == nil {
-		t.Fatal("split allowed without touch")
+	plan, err = preflightSetup(token.version, defaultSplitSlots(), piv.TouchPolicyNever, piv.PINPolicyNever)
+	if err != nil || len(plan) != 2 || plan[0].TouchPolicy != piv.TouchPolicyNever || plan[0].PINPolicy != piv.PINPolicyNever {
+		t.Fatalf("split no-PIN/no-touch plan: %+v, %v", plan, err)
 	}
 	defaults := defaultSplitSlots()
 	twoRoles := parsedConfig{ExplicitSlots: true, Slots: defaults}
@@ -198,11 +189,10 @@ func enrollmentFixture(t *testing.T, serial uint32) (*enrollmentTestToken, *pqIn
 func fixturePQRecord(t *testing.T, input pqInput) pqRecord {
 	t.Helper()
 	r := pqRecord{Slot: input.Slot, Pub: bytes.Clone(input.Pub)}
-	pub, err := r.publicKey()
+	_, err := r.publicKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, r.Certificate = pub.(*compositePublicKey)
 	return r
 }
 
@@ -220,13 +210,11 @@ func publishTestEnrollment(t *testing.T, token interface {
 	defer clear(key)
 	for _, input := range inputs {
 		r := fixturePQRecord(t, input)
-		if err := writeCardPQRecord(token, nil, key, serial, &r, input.Seed, nil); err != nil {
+		if err := writeCardPQRecord(token, nil, key, &r, input.Seed, nil, true, false, nil); err != nil {
 			t.Fatal(err)
 		}
-		if r.Certificate {
-			if err := writeHybridCertificate(token, nil, &r, nil); err != nil {
-				t.Fatal(err)
-			}
+		if err := writeHybridCertificate(token, nil, &r); err != nil {
+			t.Fatal(err)
 		}
 		f.Keys = append(f.Keys, r)
 	}
@@ -267,14 +255,14 @@ func TestCardEnrollmentResolutionAndBinding(t *testing.T) {
 	if err := validateSplitEnrollment(f, token.serial+1, slots, token.KeyInfo); err == nil {
 		t.Fatal("accepted a different token serial")
 	}
-	info := token.infos[piv.SlotKeyManagement]
-	bad := info
-	bad.TouchPolicy = piv.TouchPolicyNever
-	token.infos[piv.SlotKeyManagement] = bad
-	if _, err := resolveRuntimeSlots(token, parsedConfig{}); err == nil {
-		t.Fatal("ignored an unrequested record's mismatched touch policy")
+	info := token.infos[piv.SlotAuthentication]
+	noPIN := info
+	noPIN.PINPolicy, noPIN.TouchPolicy = piv.PINPolicyNever, piv.TouchPolicyNever
+	token.infos[piv.SlotAuthentication] = noPIN
+	if err := validateSplitEnrollment(f, token.serial, slots, token.KeyInfo); err != nil {
+		t.Fatalf("certificate-backed split policy was rejected: %v", err)
 	}
-	token.infos[piv.SlotKeyManagement] = info
+	token.infos[piv.SlotAuthentication] = info
 	cfg := parsedConfig{ExplicitSlots: true, Slots: append([]slotConfig(nil), slots...)}
 	cfg.Slots[0].Name = "renamed"
 	if _, err := resolveRuntimeSlots(token, cfg); err == nil {
@@ -293,10 +281,14 @@ func TestUnpinnedSplitLayoutDoesNotDowngrade(t *testing.T) {
 	if _, err := resolveRuntimeSlots(token, cfg); err == nil {
 		t.Fatal("reclassified an incomplete split layout as legacy")
 	}
-	token.infos = map[piv.Slot]piv.KeyInfo{piv.SlotAuthentication: {PublicKey: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize)).Public(), PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}}
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token.infos = map[piv.Slot]piv.KeyInfo{piv.SlotAuthentication: {PublicKey: p256.Public(), PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}}
 	slots, err := resolveRuntimeSlots(token, cfg)
 	if err != nil || !reflect.DeepEqual(slots, defaultSlotConfig()) {
-		t.Fatalf("legacy Ed25519 was not preserved: %+v, %v", slots, err)
+		t.Fatalf("legacy P-256 was not preserved: %+v, %v", slots, err)
 	}
 	token.serialErr = errors.New("serial unavailable")
 	if _, err := resolveRuntimeSlots(token, cfg); err == nil {
@@ -305,28 +297,41 @@ func TestUnpinnedSplitLayoutDoesNotDowngrade(t *testing.T) {
 }
 
 func TestUntrackedCardSeedsNeverFallBackToLegacy(t *testing.T) {
-	_, _, inputs := enrollmentFixture(t, 2346)
-	card := &enrollmentTestToken{serial: 2346, version: piv.Version{Major: 5, Minor: 7}}
+	fixture, _, inputs := enrollmentFixture(t, 2346)
+	retired, _ := piv.RetiredKeyManagementSlot(0x83)
+	card := &enrollmentTestToken{serial: 2346, version: piv.Version{Major: 5, Minor: 7}, infos: map[piv.Slot]piv.KeyInfo{retired: fixture.infos[piv.SlotAuthentication]}}
 	key, err := ensureCardPQKey(card, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer clear(key)
 	r := fixturePQRecord(t, pqInput{Slot: 0x83, Pub: inputs[0].Pub, Seed: inputs[0].Seed})
-	if err := writeCardPQRecord(card, nil, key, card.serial, &r, inputs[0].Seed, nil); err != nil {
+	if err := writeCardPQRecord(card, nil, key, &r, inputs[0].Seed, nil, true, false, nil); err != nil {
 		t.Fatal(err)
+	}
+	live := card.infos[retired]
+	stale := live
+	stale.PublicKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize)).Public()
+	card.infos[retired] = stale
+	if found, err := hasUntrackedCardPQSeed(card); err != nil || found {
+		t.Fatalf("stale-binding seed was not ignored: %v, %v", found, err)
+	}
+	card.infos[retired] = live
+	if found, err := hasUntrackedCardPQSeed(card); err != nil || !found {
+		t.Fatalf("live-binding seed was not detected: %v, %v", found, err)
 	}
 	writes := card.writes
 	if _, err := resolveRuntimeSlots(card, parsedConfig{}); err == nil || card.writes != writes {
 		t.Fatal("untracked card seed fell back to a legacy identity or wrote the card")
 	}
-	if err := discardCardPQRecord(card, nil, key, card.serial, &r); err != nil {
+	if err := discardCardPQRecord(card, nil, key, &r, true); err != nil {
 		t.Fatal(err)
 	}
+	delete(card.infos, retired)
 	writes = card.writes
 	slots, err := resolveRuntimeSlots(card, parsedConfig{})
 	if err != nil || !reflect.DeepEqual(slots, defaultSlotConfig()) || card.writes != writes {
-		t.Fatalf("tombstone prevented legacy resolution: %+v, %v", slots, err)
+		t.Fatalf("discarded seed prevented legacy resolution: %+v, %v", slots, err)
 	}
 }
 
@@ -373,13 +378,87 @@ func TestUnpinnedNativeSigningIsNotAdopted(t *testing.T) {
 	hybrid := pub.(*compositePublicKey)
 	token.infos[piv.SlotSignature] = piv.KeyInfo{PublicKey: hybrid.pq, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}
 	token.infos[piv.SlotAuthentication] = piv.KeyInfo{PublicKey: hybrid.classical, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyNever}
-	for _, cfg := range []parsedConfig{{}, {Slots: freshHardwareSigningSlots(), ExplicitSlots: true}} {
+	pair, err := (identityConfig{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9c"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []parsedConfig{{}, {Slots: pair, ExplicitSlots: true}} {
 		if _, err := resolveRuntimeSlots(token, cfg); err == nil {
 			t.Fatal("unpinned native signing or its classical component was served")
 		}
 	}
 	if token.writes != 0 {
 		t.Fatal("probing older signing keys changed the card")
+	}
+}
+
+func TestUnpinnedNativeSigningGuardParity(t *testing.T) {
+	if !hardwarePQEnabled {
+		t.Skip("hardware provider is not enabled")
+	}
+	_, index, _ := enrollmentFixture(t, 3041)
+	pub, err := index.Keys[0].publicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign44 := pub.(*compositePublicKey)
+	sign87 := newCompositeP384TestFixture(t).pub
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		pq        *mldsa.PublicKey
+		classical crypto.PublicKey
+		block     bool
+	}{
+		{"ML-DSA-44 and Ed25519", sign44.pq, sign44.classical, true},
+		{"ML-DSA-87 and P-384", sign87.pq, sign87.classical, true},
+		{"incomplete pair", sign44.pq, nil, true},
+		{"unrelated ML-DSA and P-256", sign44.pq, p256.Public(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := &enrollmentTestToken{serial: 3041, version: piv.Version{Major: 6}, infos: map[piv.Slot]piv.KeyInfo{
+				piv.SlotSignature: {PublicKey: tc.pq},
+			}}
+			if tc.classical != nil {
+				token.infos[piv.SlotAuthentication] = piv.KeyInfo{PublicKey: tc.classical}
+			}
+			occupied := func(slot piv.Slot) (bool, error) {
+				_, ok := token.infos[slot]
+				return ok, nil
+			}
+			runtime, runtimeErr := resolveRuntimeSlots(token, parsedConfig{})
+			setup, setupErr := selectSetupForToken(token, parsedConfig{Slots: defaultSlotConfig()}, occupied)
+			if tc.block {
+				if runtimeErr == nil || setupErr == nil {
+					t.Fatalf("unpinned pair was accepted: runtime %v, setup %v", runtimeErr, setupErr)
+				}
+			} else if runtimeErr != nil || setupErr != nil || !reflect.DeepEqual(runtime, defaultSlotConfig()) || !reflect.DeepEqual(setup, defaultSlotConfig()) {
+				t.Fatalf("legacy key was not preserved: runtime %+v, %v; setup %+v, %v", runtime, runtimeErr, setup, setupErr)
+			}
+			if token.writes != 0 {
+				t.Fatal("probing changed the card")
+			}
+		})
+	}
+	token := &enrollmentTestToken{version: piv.Version{Major: 6}, infos: map[piv.Slot]piv.KeyInfo{
+		piv.SlotSignature:      {PublicKey: sign87.pq},
+		piv.SlotAuthentication: {PublicKey: &ecdsa.PublicKey{Curve: elliptic.P384()}},
+	}}
+	if suspect, err := possibleNativeSigningLayout(token); err != nil || suspect {
+		t.Fatalf("invalid P-384 point suspected as a pair: %v, %v", suspect, err)
+	}
+	token.infos[piv.SlotAuthentication] = piv.KeyInfo{PublicKey: &ecdsa.PublicKey{
+		Curve: elliptic.P384(), X: big.NewInt(1), Y: big.NewInt(1),
+	}}
+	if suspect, err := possibleNativeSigningLayout(token); err != nil || suspect {
+		t.Fatalf("off-curve P-384 point suspected as a pair: %v, %v", suspect, err)
+	}
+	token.infos[piv.SlotSignature] = piv.KeyInfo{PublicKey: &mldsa.PublicKey{}}
+	if suspect, err := possibleNativeSigningLayout(token); err != nil || suspect {
+		t.Fatalf("zero ML-DSA key suspected as a pair: %v, %v", suspect, err)
 	}
 }
 
@@ -416,5 +495,22 @@ func TestFIPSModelUsesReadableCertificates(t *testing.T) {
 	token.certificates[piv.SlotSignature] = formfactor(0x03)
 	if isKnownFIPSModel(token) || isKnownFIPSModel(restrictedCertificateToken{}) {
 		t.Fatal("treated a non-FIPS or unknown form factor as a known FIPS model")
+	}
+}
+
+func TestDefaultSetupPreservesPre43P256(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := &enrollmentTestToken{
+		serial: 3050, version: piv.Version{Major: 4, Minor: 2},
+		certs: map[piv.Slot]*x509.Certificate{piv.SlotAuthentication: {PublicKey: key.Public()}},
+	}
+	slots, err := selectSetupForToken(token, parsedConfig{Slots: defaultSlotConfig()}, func(piv.Slot) (bool, error) {
+		return true, nil
+	})
+	if err != nil || !reflect.DeepEqual(slots, defaultSlotConfig()) || token.writes != 0 {
+		t.Fatalf("default setup did not preserve legacy P-256: %+v, %v", slots, err)
 	}
 }

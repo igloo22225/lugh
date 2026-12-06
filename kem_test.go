@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mlkem"
 	"testing"
@@ -49,10 +50,6 @@ func TestKEMSidecarContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p256Peer, err := ecdh.P256().NewPrivateKey(bytes.Repeat([]byte{0x27}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
 	p384, err := ecdh.P384().NewPrivateKey(bytes.Repeat([]byte{0x51}, 48))
 	if err != nil {
 		t.Fatal(err)
@@ -62,15 +59,23 @@ func TestKEMSidecarContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	pqPublic := pq.EncapsulationKey()
-	pure, err := newKEMPublicKey(pqPublic, nil)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := newKEMPublicKey(pqPublic, nil); err == nil {
+		t.Fatal("accepted a missing classical public key")
+	}
+	if _, err := newKEMPublicKey(pqPublic, p256.PublicKey()); err == nil {
+		t.Fatal("accepted a P-256 hybrid")
+	}
+	if _, err := pivKEMPublicKey(p256.PublicKey()); err == nil {
+		t.Fatal("accepted a P-256 PIV KEM public key")
+	}
+	px, py := elliptic.Unmarshal(elliptic.P256(), p256.PublicKey().Bytes())
+	if _, err := pivKEMPublicKey(&ecdsa.PublicKey{Curve: elliptic.P256(), X: px, Y: py}); err == nil {
+		t.Fatal("accepted a P-256 PIV ECDSA key for KEM")
+	}
+	if _, err := parseKEMRequest(&kemPublicKey{pq: pqPublic}, nil, 0); err == nil {
+		t.Fatal("accepted a request without a classical public key")
 	}
 	hybrid, err := newKEMPublicKey(pqPublic, x.PublicKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	p256Hybrid, err := newKEMPublicKey(pqPublic, p256.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,11 +90,6 @@ func TestKEMSidecarContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	hybridData := append(bytes.Clone(ciphertext), peer.PublicKey().Bytes()...)
-	wantP256, err := p256Peer.ECDH(p256.PublicKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	p256Data := append(bytes.Clone(ciphertext), p256Peer.PublicKey().Bytes()...)
 	wantP384, err := p384Peer.ECDH(p384.PublicKey())
 	if err != nil {
 		t.Fatal(err)
@@ -105,13 +105,9 @@ func TestKEMSidecarContract(t *testing.T) {
 		agreement ecdhKeyAgreement
 		response  []byte
 	}{
-		{"mlkem768", pure, pqPublic.Bytes(), ciphertext, 0x10000000, nil,
-			ssh.Marshal(struct{ PQ []byte }{wantPQ})},
-		{"mlkem768x25519", hybrid, append(pqPublic.Bytes(), x.PublicKey().Bytes()...), hybridData, 0x08000000, x,
+		{"mlkem768x25519", hybrid, append(pqPublic.Bytes(), x.PublicKey().Bytes()...), hybridData, 0x20000000, x,
 			ssh.Marshal(struct{ PQ, X []byte }{wantPQ, wantX})},
-		{"mlkem768p256", p256Hybrid, append(pqPublic.Bytes(), p256.PublicKey().Bytes()...), p256Data, 0x04000000, p256,
-			ssh.Marshal(struct{ PQ, P256 []byte }{wantPQ, wantP256})},
-		{"mlkem768p384", p384Hybrid, append(pqPublic.Bytes(), p384.PublicKey().Bytes()...), p384Data, 0x02000000, p384,
+		{"mlkem768p384", p384Hybrid, append(pqPublic.Bytes(), p384.PublicKey().Bytes()...), p384Data, 0x10000000, p384,
 			ssh.Marshal(struct{ PQ, P384 []byte }{wantPQ, wantP384})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,8 +134,6 @@ func TestKEMSidecarContract(t *testing.T) {
 	}
 
 	zeroPeer := append(bytes.Clone(ciphertext), make([]byte, 32)...)
-	offCurveP256Peer := append(bytes.Clone(ciphertext), make([]byte, p256PublicKeySize)...)
-	offCurveP256Peer[mlkem.CiphertextSize768] = 4
 	outOfRangeP384Peer := bytes.Clone(p384Data)
 	elliptic.P384().Params().P.FillBytes(outOfRangeP384Peer[mlkem.CiphertextSize768+1 : mlkem.CiphertextSize768+49])
 	for _, tc := range []struct {
@@ -148,12 +142,15 @@ func TestKEMSidecarContract(t *testing.T) {
 		data  []byte
 		flags agent.SignatureFlags
 	}{
-		{"pure on hybrid", hybrid, hybridData, SignatureFlagMLKEM768},
-		{"P-256 flag on P-384", p384Hybrid, p384Data, SignatureFlagMLKEM768P256},
-		{"mixed hybrid flags", p256Hybrid, p256Data, SignatureFlagMLKEM768P256 | SignatureFlagMLKEM768X25519},
-		{"extra flag", pure, ciphertext, SignatureFlagMLKEM768 | agent.SignatureFlagRsaSha256},
-		{"P-384 with P-256 peer", p384Hybrid, p256Data, SignatureFlagMLKEM768P384},
-		{"P-256 off curve", p256Hybrid, offCurveP256Peer, SignatureFlagMLKEM768P256},
+		{"retired X25519 hybrid flag", hybrid, hybridData, 0x08000000},
+		{"retired P-384 hybrid flag", p384Hybrid, p384Data, 0x02000000},
+		{"retired P-256 hybrid flag", p384Hybrid, p384Data, 0x04000000},
+		{"retired pure ML-KEM flag", p384Hybrid, hybridData[:mlkem.CiphertextSize768], 0x10000000},
+		{"retired X25519 ECDH flag", hybrid, peer.PublicKey().Bytes(), 0x20000000},
+		{"cross-curve P-384 flag", hybrid, hybridData, SignatureFlagMLKEM768P384},
+		{"cross-curve X25519 flag", p384Hybrid, p384Data, SignatureFlagMLKEM768X25519},
+		{"mixed hybrid flags", hybrid, hybridData, SignatureFlagMLKEM768P384 | SignatureFlagMLKEM768X25519},
+		{"extra flag", hybrid, hybridData, SignatureFlagMLKEM768X25519 | agent.SignatureFlagRsaSha256},
 		{"P-384 out-of-range coordinate", p384Hybrid, outOfRangeP384Peer, SignatureFlagMLKEM768P384},
 		{"zero peer", hybrid, zeroPeer, SignatureFlagMLKEM768X25519},
 	} {
@@ -173,6 +170,12 @@ func TestKEMSidecarContract(t *testing.T) {
 	keys.calls = 0
 	if sig, err := decapsulateKEM(hybrid, keys, x, xReq); err == nil || sig != nil || keys.calls != 0 {
 		t.Fatal("failed X25519 agreement reached PQ or returned partial output")
+	}
+	if sig, err := decapsulateKEM(hybrid, keys, nil, xReq); err == nil || sig != nil || keys.calls != 0 {
+		t.Fatal("missing classical agreement reached PQ or returned output")
+	}
+	if sig, err := decapsulateKEM(&kemPublicKey{pq: pqPublic}, keys, x, xReq); err == nil || sig != nil || keys.calls != 0 {
+		t.Fatal("missing classical public key reached PQ or returned output")
 	}
 	p384Req, err := parseKEMRequest(p384Hybrid, p384Data, SignatureFlagMLKEM768P384)
 	if err != nil {

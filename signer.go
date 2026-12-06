@@ -9,7 +9,6 @@ import (
 	"io"
 	"slices"
 
-	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
@@ -17,16 +16,10 @@ import (
 const (
 	// SignatureFlagECDH requests ECDH using a P-256 key.
 	SignatureFlagECDH agent.SignatureFlags = 0x40000000
-	// SignatureFlagX25519ECDH requests ECDH using an X25519 key.
-	SignatureFlagX25519ECDH agent.SignatureFlags = 0x20000000
-	// SignatureFlagECDHP384 requests ECDH using a P-384 key.
-	SignatureFlagECDHP384 agent.SignatureFlags = 0x01000000
 )
 
 const (
-	KeyAlgoECDH256    = "ecdh-sha2-nistp256"
-	KeyAlgoECDH384    = "ecdh-sha2-nistp384"
-	KeyAlgoECDHX25519 = "ecdh-x25519"
+	KeyAlgoECDH256 = "ecdh-sha2-nistp256"
 )
 
 // sshPublicKeyWire is a key type followed by a single SSH string of key data.
@@ -57,16 +50,8 @@ func (s *agentSigner) SignWithAlgorithm(_ io.Reader, data []byte, algorithm stri
 	var flags agent.SignatureFlags
 	switch {
 	case algorithm == "" || algorithm == s.public.Type():
-	case s.public.Type() == ssh.KeyAlgoRSA && algorithm == ssh.SigAlgoRSASHA2256:
-		flags = agent.SignatureFlagRsaSha256
-	case s.public.Type() == ssh.KeyAlgoRSA && algorithm == ssh.SigAlgoRSASHA2512:
-		flags = agent.SignatureFlagRsaSha512
 	case s.public.Type() == ssh.KeyAlgoECDSA256 && algorithm == KeyAlgoECDH256:
 		flags = SignatureFlagECDH
-	case s.public.Type() == ssh.KeyAlgoECDSA384 && algorithm == KeyAlgoECDH384:
-		flags = SignatureFlagECDHP384
-	case s.public.Type() == "x25519" && algorithm == KeyAlgoECDHX25519:
-		flags = SignatureFlagX25519ECDH
 	default:
 		return nil, fmt.Errorf("unsupported algorithm %q for %s", algorithm, s.public.Type())
 	}
@@ -102,35 +87,16 @@ func parseECDHPeer(curve ecdh.Curve, data []byte) (*ecdh.PublicKey, error) {
 }
 
 func standaloneECDH(agreement ecdhKeyAgreement, peer *ecdh.PublicKey) (*ssh.Signature, error) {
-	curve := peer.Curve()
-	var format string
-	var secretSize int
-	switch curve {
-	case ecdh.P256():
-		format, secretSize = KeyAlgoECDH256, 32
-	case ecdh.P384():
-		format, secretSize = KeyAlgoECDH384, 48
-	case ecdh.X25519():
-		format, secretSize = KeyAlgoECDHX25519, 32
-	default:
-		return nil, errors.New("unsupported ECDH curve")
-	}
 	secret, err := agreement.ECDH(peer)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(secret)
-	if len(secret) != secretSize {
-		return nil, fmt.Errorf("invalid %s shared secret length %d", format, len(secret))
-	}
-	if curve == ecdh.X25519() {
-		var zero [32]byte
-		if subtle.ConstantTimeCompare(secret, zero[:]) == 1 {
-			return nil, errors.New("invalid all-zero X25519 shared secret")
-		}
+	if len(secret) != 32 {
+		return nil, fmt.Errorf("invalid %s shared secret length %d", KeyAlgoECDH256, len(secret))
 	}
 	blob := ssh.Marshal(struct{ Secret []byte }{secret})
-	return &ssh.Signature{Format: format, Blob: blob}, nil
+	return &ssh.Signature{Format: KeyAlgoECDH256, Blob: blob}, nil
 }
 
 func (s *yubiKeySigner) ecdh(data []byte, curve ecdh.Curve, keyType string) (*ssh.Signature, error) {
@@ -156,23 +122,11 @@ func (s *yubiKeySigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm
 	switch algorithm {
 	case KeyAlgoECDH256:
 		return s.ecdh(data, ecdh.P256(), ssh.KeyAlgoECDSA256)
-	case KeyAlgoECDH384:
-		return s.ecdh(data, ecdh.P384(), ssh.KeyAlgoECDSA384)
-	case KeyAlgoECDHX25519:
-		return s.ecdh(data, ecdh.X25519(), "x25519")
 	}
 	return s.AlgorithmSigner.SignWithAlgorithm(rand, data, algorithm)
 }
 
 func NewSignerFromKey(k crypto.PrivateKey) (*yubiKeySigner, error) {
-	if x25519Key, ok := k.(*piv.X25519PrivateKey); ok {
-		ecdhPub, ok := x25519Key.Public().(*ecdh.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("unexpected public key type %T from X25519 private key", x25519Key.Public())
-		}
-		stub := &x25519StubSigner{pub: newX25519SSHPublicKey(ecdhPub)}
-		return &yubiKeySigner{stub, k}, nil
-	}
 	s, err := ssh.NewSignerFromKey(k)
 	if err != nil {
 		return nil, err
@@ -184,34 +138,3 @@ func NewSignerFromKey(k crypto.PrivateKey) (*yubiKeySigner, error) {
 	return &yubiKeySigner{as, k}, nil
 }
 
-type x25519StubSigner struct {
-	pub ssh.PublicKey
-}
-
-func (s *x25519StubSigner) PublicKey() ssh.PublicKey { return s.pub }
-
-func (s *x25519StubSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
-	return nil, errors.New("x25519 keys do not support signing")
-}
-
-func (s *x25519StubSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
-	return nil, fmt.Errorf("x25519 keys do not support signing (algorithm %q)", algorithm)
-}
-
-type x25519SSHPublicKey struct {
-	pub *ecdh.PublicKey
-}
-
-func newX25519SSHPublicKey(pub *ecdh.PublicKey) *x25519SSHPublicKey {
-	return &x25519SSHPublicKey{pub: pub}
-}
-
-func (k *x25519SSHPublicKey) Type() string { return "x25519" }
-
-func (k *x25519SSHPublicKey) Marshal() []byte {
-	return ssh.Marshal(sshPublicKeyWire{k.Type(), k.pub.Bytes()})
-}
-
-func (k *x25519SSHPublicKey) Verify(data []byte, sig *ssh.Signature) error {
-	return errors.New("x25519 keys do not support signature verification")
-}

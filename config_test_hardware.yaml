@@ -1,8 +1,7 @@
-# Dedicated non-FIPS development YubiKey with firmware 6+ and make hardware.
+# Dedicated development YubiKey with firmware 6+ and make hardware.
 # Existing identities reuse their slots from config_test.yaml. The native
 # P-384 pairs use additional slots; review the diff before approving.
 attestation: false
-auto-pq: false
 identities:
   - name: native-sign
     algorithm: ssh-mldsa44-ed25519
@@ -22,17 +21,5 @@ identities:
   - name: native-kem-p384
     algorithm: mlkem768p384
     piv-slot: "8c"
-    pq-slot: "92"
-    requires: native-pq
-  - name: native-mlkem
-    algorithm: mlkem768
     pq-slot: "91"
-    requires: native-pq
-  - name: ssh-ed25519
-    algorithm: ssh-classical
-    piv-slot: "9c"
-    requires: native-pq
-  - name: x25519
-    algorithm: ecdh-classical
-    piv-slot: "94"
     requires: native-pq

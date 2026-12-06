@@ -1,7 +1,6 @@
 # Dedicated test tokens only. Additional variants explicitly use retired slots
 # 8d–95; do not use those slots if they already hold credentials you need.
 attestation: false
-auto-pq: false # Keep split and native variants separate in the beta build.
 identities:
   # Preserve the primary signing slot used by each device family.
   - name: ""
@@ -13,18 +12,10 @@ identities:
     piv-slot: "9a"
     requires: fips
   - name: ""
-    algorithm: ssh-classical     # P-384 on pre-5.7
+    algorithm: ssh-mldsa87-p384
     piv-slot: "9a"
     requires: pre57
 
-  - name: ssh-ed25519
-    algorithm: ssh-classical
-    piv-slot: "9c"
-    requires: x25519
-  - name: ssh-ed25519
-    algorithm: ssh-classical
-    piv-slot: "9d"
-    requires: fips
   - name: ssh-mldsa44-ed25519
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "9c"
@@ -38,7 +29,7 @@ identities:
     piv-slot: "95"
     requires: x25519
 
-  - name: kem                    # X-Wing with a software ML-KEM component
+  - name: kem
     algorithm: mlkem768x25519
     piv-slot: "9d"
     requires: x25519
@@ -50,19 +41,6 @@ identities:
     algorithm: mlkem768p384
     piv-slot: "9d"
     requires: pre57
-  - name: ecdh-p384
-    algorithm: ecdh-classical
-    piv-slot: "9e"
-    requires: pre57
-  - name: x25519                 # classical agreement, separate from X-Wing
-    algorithm: ecdh-classical
-    piv-slot: "94"
-    requires: x25519
-  - name: age-p256               # stock age-plugin-yubikey interop
-    algorithm: mlkem768p256
-    piv-slot: "93"
-  - name: pure-mlkem             # software, no PIV key slot
-    algorithm: mlkem768
 
   # Additional native operations on a compatible PQ development YubiKey.
   - name: native-sign
@@ -74,8 +52,4 @@ identities:
     algorithm: mlkem768x25519
     piv-slot: "8f"
     pq-slot: "90"
-    requires: native-pq
-  - name: native-mlkem
-    algorithm: mlkem768
-    pq-slot: "91"
     requires: native-pq

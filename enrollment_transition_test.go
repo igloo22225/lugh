@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"crypto"
-	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"os"
@@ -33,19 +35,25 @@ func TestLegacySetupToConfiglessResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	card := &enrollmentTestToken{serial: 876, version: piv.Version{Major: 5, Minor: 7}, infos: map[piv.Slot]piv.KeyInfo{}}
-	ed := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, ed25519.SeedSize)).Public()
-	x, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x22}, 32))
+	signing, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	public := map[piv.Slot]crypto.PublicKey{piv.SlotAuthentication: ed, piv.SlotKeyManagement: x.PublicKey()}
+	encryption, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := map[piv.Slot]crypto.PublicKey{piv.SlotAuthentication: signing.Public(), piv.SlotKeyManagement: encryption.Public()}
+	for slot, pub := range public {
+		card.infos[slot] = reconcileInfo(pub, piv.AlgorithmEC256)
+	}
 	apply := func(selected []slotConfig) {
 		t.Helper()
 		state, err := loadSetupState(card)
 		if err != nil {
 			t.Fatal(err)
 		}
-		slots, err := preflightSetup(card.Version(), selected, 0, piv.TouchPolicyAlways)
+		slots, err := preflightSetup(card.Version(), selected, piv.TouchPolicyAlways, piv.PINPolicyOnce)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,9 +62,8 @@ func TestLegacySetupToConfiglessResolution(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := applySetupReconciliation(card, state, plan, func() []byte { return make([]byte, 24) }, func(slot setupSlot) crypto.PublicKey {
-			pub := public[slot.Slot]
-			card.infos[slot.Slot] = piv.KeyInfo{Algorithm: slot.Algorithm, PINPolicy: slot.PINPolicy, TouchPolicy: slot.TouchPolicy, PublicKey: pub}
-			return pub
+			t.Fatalf("existing P-256 slot was regenerated: %s", slot.Slot)
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +98,12 @@ func TestLegacySetupToConfiglessResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	public[additional.Slot] = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x33}, ed25519.SeedSize)).Public()
+	extra, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public[additional.Slot] = extra.Public()
+	card.infos[additional.Slot] = reconcileInfo(extra.Public(), piv.AlgorithmEC256)
 	apply([]slotConfig{additional})
 	resolved, err = resolveRuntimeSlots(card, parsedConfig{})
 	if err != nil || !slices.Equal(resolved, append(slices.Clone(cfg.Slots), additional)) {

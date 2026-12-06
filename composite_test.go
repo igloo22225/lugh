@@ -87,11 +87,11 @@ func TestCompositeSSHContract(t *testing.T) {
 	}
 	// Neither component is optional, even if the other one is valid.
 	for _, offset := range []int{0, 2420} {
-		sig.Blob[offset] ^= 1
+		sig.Blob[offset]++
 		if err := pub.Verify(message, sig); err == nil {
 			t.Errorf("accepted a corrupted signature at offset %d", offset)
 		}
-		sig.Blob[offset] ^= 1
+		sig.Blob[offset]--
 	}
 }
 

@@ -25,64 +25,76 @@ import (
 
 type testPQToken struct {
 	serial       uint32
-	ed           ed25519.PrivateKey
-	x            *ecdh.PrivateKey
+	signEd25519  ed25519.PrivateKey
+	agreeX25519  *ecdh.PrivateKey
 	signEC       *ecdsa.PrivateKey
 	version      piv.Version
+	pinPolicy    piv.PINPolicy
+	touchPolicy  piv.TouchPolicy
 	signDigest   []byte
 	signHash     crypto.Hash
-	ec           *ecdsa.PrivateKey
+	agreeEC      *ecdsa.PrivateKey
 	deny         bool
 	ops          int
 	preparations int
 	certs        map[piv.Slot]*x509.Certificate
 }
 
-func (f *testPQToken) Serial() (uint32, error) { return f.serial, nil }
-func (f *testPQToken) Version() piv.Version {
-	if f.version != (piv.Version{}) {
-		return f.version
+func (token *testPQToken) Serial() (uint32, error) { return token.serial, nil }
+func (token *testPQToken) Version() piv.Version {
+	if token.version != (piv.Version{}) {
+		return token.version
 	}
 	return piv.Version{Major: 5, Minor: 7}
 }
-func (f *testPQToken) Certificate(slot piv.Slot) (*x509.Certificate, error) {
-	if cert := f.certs[slot]; cert != nil {
+func (token *testPQToken) Certificate(slot piv.Slot) (*x509.Certificate, error) {
+	if cert := token.certs[slot]; cert != nil {
 		return cert, nil
 	}
 	return nil, piv.ErrNotFound
 }
-func (f *testPQToken) SetCertificate(_ []byte, slot piv.Slot, cert *x509.Certificate) error {
-	if f.certs == nil {
-		f.certs = make(map[piv.Slot]*x509.Certificate)
+func (token *testPQToken) SetCertificate(_ []byte, slot piv.Slot, cert *x509.Certificate) error {
+	if token.certs == nil {
+		token.certs = make(map[piv.Slot]*x509.Certificate)
 	}
-	f.certs[slot] = cert
+	token.certs[slot] = cert
 	return nil
 }
-func (f *testPQToken) AttestationCertificate() (*x509.Certificate, error) {
+func (token *testPQToken) AttestationCertificate() (*x509.Certificate, error) {
 	return &x509.Certificate{}, nil
 }
 func (*testPQToken) Retries() (int, error) { return 3, nil }
 func (*testPQToken) Close() error          { return nil }
-func (f *testPQToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
+func (token *testPQToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
 	info := piv.KeyInfo{PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}
+	if token.pinPolicy != 0 {
+		info.PINPolicy = token.pinPolicy
+	}
+	if token.touchPolicy != 0 {
+		info.TouchPolicy = token.touchPolicy
+	}
 	switch slot {
 	case piv.SlotAuthentication:
-		if f.signEC != nil {
-			info.Algorithm, info.PublicKey = piv.AlgorithmEC384, &f.signEC.PublicKey
+		if token.signEC != nil {
+			info.Algorithm, info.PublicKey = piv.AlgorithmEC384, &token.signEC.PublicKey
+		} else if token.signEd25519 != nil {
+			info.Algorithm, info.PublicKey = piv.AlgorithmEd25519, token.signEd25519.Public()
 		} else {
-			info.Algorithm, info.PublicKey = piv.AlgorithmEd25519, f.ed.Public()
+			return piv.KeyInfo{}, piv.ErrNotFound
 		}
 	case piv.SlotKeyManagement:
-		if f.ec != nil {
-			info.PublicKey = &f.ec.PublicKey
-			switch f.ec.Curve {
+		if token.agreeEC != nil {
+			info.PublicKey = &token.agreeEC.PublicKey
+			switch token.agreeEC.Curve {
 			case elliptic.P256():
 				info.Algorithm = piv.AlgorithmEC256
 			case elliptic.P384():
 				info.Algorithm = piv.AlgorithmEC384
 			}
+		} else if token.agreeX25519 != nil {
+			info.Algorithm, info.PublicKey = piv.AlgorithmX25519, token.agreeX25519.PublicKey()
 		} else {
-			info.Algorithm, info.PublicKey = piv.AlgorithmX25519, f.x.PublicKey()
+			return piv.KeyInfo{}, piv.ErrNotFound
 		}
 	default:
 		return piv.KeyInfo{}, piv.ErrNotFound
@@ -90,67 +102,71 @@ func (f *testPQToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
 	return info, nil
 }
 
-type testTokenSigner struct{ f *testPQToken }
+type testTokenSigner struct{ token *testPQToken }
 
 func (s testTokenSigner) Public() crypto.PublicKey {
-	if s.f.signEC != nil {
-		return &s.f.signEC.PublicKey
+	if s.token.signEC != nil {
+		return &s.token.signEC.PublicKey
 	}
-	return s.f.ed.Public()
+	return s.token.signEd25519.Public()
 }
 func (s testTokenSigner) Sign(r io.Reader, msg []byte, opts crypto.SignerOpts) ([]byte, error) {
-	s.f.ops++
-	if s.f.deny {
+	s.token.ops++
+	if s.token.deny {
 		return nil, errors.New("PIV operation denied")
 	}
-	if s.f.signEC != nil {
+	if s.token.signEC != nil {
 		if opts == nil {
 			return nil, errors.New("P-384 signing requires hash options")
 		}
-		s.f.signHash, s.f.signDigest = opts.HashFunc(), bytes.Clone(msg)
-		return s.f.signEC.Sign(r, msg, opts)
+		s.token.signHash, s.token.signDigest = opts.HashFunc(), bytes.Clone(msg)
+		return s.token.signEC.Sign(r, msg, opts)
 	}
-	return s.f.ed.Sign(r, msg, opts)
+	return s.token.signEd25519.Sign(r, msg, opts)
 }
 
-type testTokenAgreement struct{ f *testPQToken }
+type testTokenAgreement struct{ token *testPQToken }
 
 func (s testTokenAgreement) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
-	s.f.ops++
-	if s.f.deny {
+	s.token.ops++
+	if s.token.deny {
 		return nil, errors.New("PIV operation denied")
 	}
-	if s.f.ec != nil {
-		key, err := s.f.ec.ECDH()
+	if s.token.agreeEC != nil {
+		key, err := s.token.agreeEC.ECDH()
 		if err != nil {
 			return nil, err
 		}
 		return key.ECDH(peer)
 	}
-	return s.f.x.ECDH(peer)
+	return s.token.agreeX25519.ECDH(peer)
 }
-func (f *testPQToken) PrivateKey(slot piv.Slot, public crypto.PublicKey, auth piv.KeyAuth) (crypto.PrivateKey, error) {
-	f.preparations++
-	if auth.PINPrompt == nil || auth.PINPolicy != piv.PINPolicyOnce {
+func (token *testPQToken) PrivateKey(slot piv.Slot, public crypto.PublicKey, auth piv.KeyAuth) (crypto.PrivateKey, error) {
+	token.preparations++
+	info, err := token.KeyInfo(slot)
+	if err != nil {
+		return nil, err
+	}
+	if auth.PINPolicy != info.PINPolicy || (auth.PINPrompt == nil) != (info.PINPolicy == piv.PINPolicyNever) {
 		return nil, errors.New("split PIV authorization required")
 	}
 	switch slot {
 	case piv.SlotAuthentication:
-		if f.signEC != nil {
-			if _, ok := public.(*ecdsa.PublicKey); !ok || !f.signEC.PublicKey.Equal(public) {
+		if token.signEC != nil {
+			if _, ok := public.(*ecdsa.PublicKey); !ok || !token.signEC.PublicKey.Equal(public) {
 				return nil, errors.New("P-384 private key lookup requires its ECDSA public key")
 			}
 		}
-		return testTokenSigner{f}, nil
+		return testTokenSigner{token}, nil
 	case piv.SlotKeyManagement:
-		if f.ec != nil {
-			if _, ok := public.(*ecdsa.PublicKey); !ok || !f.ec.PublicKey.Equal(public) {
+		if token.agreeEC != nil {
+			if _, ok := public.(*ecdsa.PublicKey); !ok || !token.agreeEC.PublicKey.Equal(public) {
 				return nil, errors.New("EC private key lookup requires its ECDSA public key")
 			}
-		} else if p, ok := public.(*ecdh.PublicKey); !ok || !f.x.PublicKey().Equal(p) {
+		} else if p, ok := public.(*ecdh.PublicKey); !ok || !token.agreeX25519.PublicKey().Equal(p) {
 			return nil, errors.New("X25519 private key lookup requires its ECDH public key")
 		}
-		return testTokenAgreement{f}, nil
+		return testTokenAgreement{token}, nil
 	default:
 		return nil, piv.ErrNotFound
 	}
@@ -159,7 +175,7 @@ func (f *testPQToken) PrivateKey(slot piv.Slot, public crypto.PublicKey, auth pi
 func testPQClient(t *testing.T, session *ykSession, slot slotConfig) agent.ExtendedAgent {
 	t.Helper()
 	s, c := net.Pipe()
-	a := &Agent{yks: session, slotConfig: slot}
+	a := &Agent{session: session, slotConfig: slot}
 	go a.serveConn(s)
 	t.Cleanup(func() { c.Close() })
 	return agent.NewClient(c)
@@ -172,7 +188,7 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	card := &runtimeObjectTestToken{
-		testPQToken: testPQToken{serial: 321, ed: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, 32)), x: x},
+		testPQToken: testPQToken{serial: 321, signEd25519: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, 32)), agreeX25519: x},
 		objects:     make(map[uint32][]byte), verified: true,
 	}
 	dsaSeed, kemSeed := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 64)
@@ -184,11 +200,11 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signing, err := newCompositePublicKey(dsa.PublicKey(), card.ed.Public().(ed25519.PublicKey))
+	signing, err := newCompositePublicKey(dsa.PublicKey(), card.signEd25519.Public().(ed25519.PublicKey))
 	if err != nil {
 		t.Fatal(err)
 	}
-	hybrid, err := newKEMPublicKey(kem.EncapsulationKey(), card.x.PublicKey())
+	hybrid, err := newKEMPublicKey(kem.EncapsulationKey(), card.agreeX25519.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +242,7 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	xss, err := peer.ECDH(card.x.PublicKey())
+	xss, err := peer.ECDH(card.agreeX25519.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +283,7 @@ func TestOfflineStartAdoptsCardEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	card := &runtimeObjectTestToken{
-		testPQToken: testPQToken{serial: 321, ed: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, 32)), x: x},
+		testPQToken: testPQToken{serial: 321, signEd25519: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, 32)), agreeX25519: x},
 		objects:     make(map[uint32][]byte), verified: true,
 	}
 	dsaSeed, kemSeed := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 64)
@@ -279,11 +295,11 @@ func TestOfflineStartAdoptsCardEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signing, err := newCompositePublicKey(dsa.PublicKey(), card.ed.Public().(ed25519.PublicKey))
+	signing, err := newCompositePublicKey(dsa.PublicKey(), card.signEd25519.Public().(ed25519.PublicKey))
 	if err != nil {
 		t.Fatal(err)
 	}
-	hybrid, err := newKEMPublicKey(kem.EncapsulationKey(), card.x.PublicKey())
+	hybrid, err := newKEMPublicKey(kem.EncapsulationKey(), card.agreeX25519.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,10 +344,6 @@ func TestOfflineStartAdoptsCardEnrollment(t *testing.T) {
 	}
 }
 
-func TestP256SplitAgent(t *testing.T) {
-	testSplitCurveAgent(t, elliptic.P256(), ecdh.P256(), "mlkem768p256", KeyAlgoMLKEM768P256, SignatureFlagMLKEM768P256)
-}
-
 func TestP384SplitAgent(t *testing.T) {
 	testSplitCurveAgent(t, elliptic.P384(), ecdh.P384(), "mlkem768p384", KeyAlgoMLKEM768P384, SignatureFlagMLKEM768P384)
 }
@@ -344,7 +356,7 @@ func testSplitCurveAgent(t *testing.T, curve elliptic.Curve, ecdhCurve ecdh.Curv
 	if err != nil {
 		t.Fatal(err)
 	}
-	card := &runtimeObjectTestToken{testPQToken: testPQToken{serial: 322, ec: private}, objects: make(map[uint32][]byte), verified: true}
+	card := &runtimeObjectTestToken{testPQToken: testPQToken{serial: 322, agreeEC: private}, objects: make(map[uint32][]byte), verified: true}
 	seed := bytes.Repeat([]byte{0x65}, mlkem.SeedSize)
 	pq, err := mlkem.NewDecapsulationKey768(seed)
 	if err != nil {
@@ -398,17 +410,17 @@ func testSplitCurveAgent(t *testing.T, curve elliptic.Curve, ecdhCurve ecdh.Curv
 	if err != nil {
 		t.Fatal(err)
 	}
-	card.ec = other
+	card.agreeEC = other
 	if sig, err := client.SignWithFlags(listed[0], challenge, flag); err == nil || sig != nil {
 		t.Fatal("accepted a different card public key")
 	}
-	card.ec = private
+	card.agreeEC = private
 	if card.preparations != 0 || card.ops != 0 {
 		t.Fatal("invalid requests reached private work")
 	}
-	objectID := cardPQDataBase | uint32(piv.SlotKeyManagement.Key)
+	objectID := cardPQDataTag(byte(piv.SlotKeyManagement.Key))
 	original := bytes.Clone(card.objects[objectID])
-	card.objects[objectID][len(original)-1] ^= 1
+	card.objects[objectID][len(original)-1]++
 	if sig, err := client.SignWithFlags(listed[0], challenge, flag); err == nil || sig != nil {
 		t.Fatal("returned a secret with a corrupted card seed")
 	}

@@ -11,12 +11,9 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
-	"crypto/mlkem"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"errors"
 	"flag"
@@ -45,24 +42,25 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  Setup:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup\n")
 		fmt.Fprintf(os.Stderr, "\t\tProvision PQ signing on a fresh supported token; KEM requires explicit YAML configuration.\n")
+		if hardwarePQEnabled {
+			fmt.Fprintf(os.Stderr, "\t\t%s\n", experimentalHardwarePQ)
+		}
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -slot SLOT\n")
 		fmt.Fprintf(os.Stderr, "\t\tGenerate a key on a specific slot. Can be run on an already-\n")
 		fmt.Fprintf(os.Stderr, "\t\tprovisioned YubiKey to add a slot without wiping existing keys.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -slot SLOT -algorithm ALGORITHM\n")
-		fmt.Fprintf(os.Stderr, "\t\tChoose %s.\n", setupAlgorithmChoices())
-		if hardwarePQEnabled {
-			fmt.Fprintf(os.Stderr, "\t\t%s\n", experimentalHardwarePQ)
-		}
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -touch POLICY\n")
 		fmt.Fprintf(os.Stderr, "\t\tSet the touch policy for generated keys. POLICY is one of:\n")
 		fmt.Fprintf(os.Stderr, "\t\t  always  - require a physical touch for every operation (default)\n")
 		fmt.Fprintf(os.Stderr, "\t\t  never   - never require a touch\n")
 		fmt.Fprintf(os.Stderr, "\t\t  cached  - require a touch, then cache for 15 seconds\n")
-		fmt.Fprintf(os.Stderr, "\t\tnever and cached only apply to classical and standalone keys;\n")
-		fmt.Fprintf(os.Stderr, "\t\tpost-quantum pairs need always.\n")
+		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -pin-policy POLICY\n")
+		fmt.Fprintf(os.Stderr, "\t\tSet the PIN policy for generated keys. POLICY is one of:\n")
+		fmt.Fprintf(os.Stderr, "\t\t  once    - require a PIN once per session (default)\n")
+		fmt.Fprintf(os.Stderr, "\t\t  always  - require a PIN for every operation\n")
+		fmt.Fprintf(os.Stderr, "\t\t  never   - never require a PIN\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -config CONFIG\n")
 		fmt.Fprintf(os.Stderr, "\t\tProvision the identities defined in the config file.\n")
@@ -89,14 +87,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Agent:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH\n")
-		fmt.Fprintf(os.Stderr, "\t\tRun the saved enrollment (default legacy socket: PATH).\n")
+		fmt.Fprintf(os.Stderr, "\t\tRun the saved enrollment (default socket: PATH).\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH -config CONFIG\n")
 		fmt.Fprintf(os.Stderr, "\t\tRun one socket per identity; paired classical slots are components only.\n")
 		fmt.Fprintf(os.Stderr, "\t\tPATH is used as a base: each named identity\n")
 		fmt.Fprintf(os.Stderr, "\t\tproduces PATH-<name> (e.g. -l /tmp/agent.sock with an identity\n")
 		fmt.Fprintf(os.Stderr, "\t\tnamed \"main\" creates /tmp/agent.sock-main). Use name: \"\"\n")
-		fmt.Fprintf(os.Stderr, "\t\tfor PATH itself; omitting name uses the slot name or mlkem768 for software-only KEM.\n")
+		fmt.Fprintf(os.Stderr, "\t\tfor PATH itself; omitting name uses the slot name.\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "  Quiet:\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -q\n")
@@ -117,8 +115,8 @@ func main() {
 	resetFlag := flag.Bool("really-delete-all-piv-keys", false, "setup: reset the PIV applet")
 	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
 	setupSlot := flag.String("slot", "", "setup: PIV slot to configure (Authentication, Signature, KeyManagement, CardAuthentication, or retired slot 82-95)")
-	algorithmFlag := flag.String("algorithm", "auto", "setup: key algorithm ("+setupAlgorithmChoices()+")")
 	touchFlag := flag.String("touch", "always", `setup: touch policy for generated keys ("always", "never", or "cached")`)
+	pinPolicyFlag := flag.String("pin-policy", "once", `setup: PIN policy for generated keys ("once", "always", or "never")`)
 	dumpFlag := flag.Bool("dump", false, "dump: show all public keys on the connected YubiKey")
 	storageFlag := flag.Bool("storage", false, "storage: show stored PIV bytes per key (firmware below 6)")
 	verifyPath := flag.String("verify-attestation", "", "verify: path to attestation certificate pairs")
@@ -142,19 +140,19 @@ func main() {
 		if *verifyPath == "" || *publicKeysPath == "" {
 			log.Fatal("-verify-attestation and -public-keys must be used together")
 		}
-		if *setupFlag || *dumpFlag || visited["l"] || visited["algorithm"] ||
-			visited["slot"] || visited["touch"] || visited["really-delete-all-piv-keys"] {
+		if *setupFlag || *dumpFlag || visited["l"] || visited["slot"] ||
+			visited["touch"] || visited["pin-policy"] || visited["really-delete-all-piv-keys"] {
 			log.Fatal("attestation verification cannot be combined with agent, dump, or setup options")
 		}
 	}
 	if *setupFlag && *dumpFlag {
 		log.Fatalln("-setup and -dump are mutually exclusive")
 	}
-	if !*setupFlag && (visited["algorithm"] || visited["slot"] || visited["touch"] || visited["really-delete-all-piv-keys"]) {
-		log.Fatalln("-algorithm, -slot, -touch, and -really-delete-all-piv-keys require -setup")
+	if !*setupFlag && (visited["slot"] || visited["touch"] || visited["pin-policy"] || visited["really-delete-all-piv-keys"]) {
+		log.Fatalln("-slot, -touch, -pin-policy, and -really-delete-all-piv-keys require -setup")
 	}
-	if *resetFlag && (visited["config"] || visited["slot"] || visited["touch"] || visited["algorithm"]) {
-		log.Fatal("-really-delete-all-piv-keys cannot be combined with provisioning options; run it alone, then run -setup")
+	if *resetFlag && (visited["config"] || visited["slot"] || visited["touch"] || visited["pin-policy"]) {
+		log.Fatal("-really-delete-all-piv-keys cannot be combined with -config, -slot, -touch, or -pin-policy; run it alone, then run -setup")
 	}
 
 	if *quietFlag {
@@ -207,26 +205,23 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		var f *pqIndex
+		var index *pqIndex
 		if hasSplitSlots(slots) {
-			f, err = boundPQIndex(yk, slots)
+			index, err = boundPQIndex(yk, slots)
 			if err != nil {
 				log.Fatal(err)
 			}
 		}
-		if err := printKeys(os.Stdout, yk, slots, cfg.Attestation, f); err != nil {
+		if err := printKeys(os.Stdout, yk, slots, cfg.Attestation, index); err != nil {
 			log.Fatal(err)
 		}
 	} else if *setupFlag {
 		log.SetFlags(0)
-		algorithm, err := parseSetupAlgorithm(*algorithmFlag)
+		touchPolicy, err := parseTouchPolicy(*touchFlag)
 		if err != nil {
 			log.Fatalln(err)
 		}
-		if algorithm != 0 && !visited["slot"] {
-			log.Fatalln("a non-auto -algorithm requires an explicit -slot")
-		}
-		touchPolicy, err := parseTouchPolicy(*touchFlag)
+		pinPolicy, err := parsePINPolicy(*pinPolicyFlag)
 		if err != nil {
 			log.Fatalln(err)
 		}
@@ -234,13 +229,13 @@ func main() {
 		defer yk.Close()
 		conditional := cfg.conditional != nil
 		selected := cfg.Slots
-		if conditional || !visited["slot"] || len(cfg.AutoPQ) != 0 {
-			resolved, err := selectSetupSlots(yk, cfg, algorithm != 0)
+		if conditional || !visited["slot"] {
+			resolved, err := selectSetupSlots(yk, cfg)
 			if err != nil {
 				log.Fatal(err)
 			}
 			if cfg.ExplicitSlots {
-				cfg.Slots, cfg.AutoPQ = resolved, nil
+				cfg.Slots = resolved
 			}
 			selected = resolved
 		}
@@ -252,19 +247,26 @@ func main() {
 			if conditional && !slices.Contains(selected, sc) {
 				log.Fatalf("slot %s is not configured for the connected YubiKey", sc.Slot)
 			}
-			selected = []slotConfig{sc}
-		}
-		if algorithm == algorithmMLKEM768 && (!cfg.ExplicitSlots || configuredSlotAlgorithm(selected[0]) != algorithmMLKEM768) {
-			log.Fatalln("ML-KEM generation requires an explicit KEM identity in the YAML configuration")
+			if sc.isPaired() {
+				var pair []slotConfig
+				for _, item := range selected {
+					if item.Slot == sc.Slot || item.Slot == sc.PairedSlot {
+						pair = append(pair, item)
+					}
+				}
+				selected = pair
+			} else {
+				selected = []slotConfig{sc}
+			}
 		}
 		if err := validateSetupSelection(cfg, selected); err != nil {
 			log.Fatal(err)
 		}
-		plan, err := preflightSetup(yk.Version(), selected, algorithm, touchPolicy)
+		plan, err := preflightSetup(yk.Version(), selected, touchPolicy, pinPolicy)
 		if err != nil {
 			log.Fatalln(err)
 		}
-		if !cfg.ExplicitSlots && !visited["slot"] && !visited["touch"] {
+		if !cfg.ExplicitSlots && !visited["slot"] && !visited["touch"] && !visited["pin-policy"] {
 			for i := range plan {
 				plan[i].keepPolicy = true
 			}
@@ -301,34 +303,9 @@ func validateSlotPurposes(yk runtimeToken, slots []slotConfig) error {
 			// Keep other configured sockets usable; this slot is gated per request.
 			continue
 		}
-		switch sc.Purpose {
-		case PurposeEncryption:
-			switch p := pub.(type) {
-			case *ecdsa.PublicKey:
-				if p == nil || (p.Curve != elliptic.P256() && p.Curve != elliptic.P384()) {
-					return fmt.Errorf("slot %s is configured for encryption but contains an unsupported ECDSA key (only NIST P-256, P-384, and X25519 are supported)",
-						slotDisplayName(sc))
-				}
-			case *ecdh.PublicKey:
-				if p == nil || p.Curve() != ecdh.X25519() {
-					return fmt.Errorf("slot %s is configured for encryption but contains an unsupported ECDH key (only NIST P-256, P-384, and X25519 are supported)",
-						slotDisplayName(sc))
-				}
-			case *mlkem.EncapsulationKey768:
-				if sc.PostQuantum == PostQuantumClassical {
-					return fmt.Errorf("slot %s is configured as classical but contains ML-KEM", slotDisplayName(sc))
-				}
-			default:
-				return fmt.Errorf("slot %s is configured for encryption but contains a %T key (expected ECDSA P-256, P-384, or X25519)",
-					slotDisplayName(sc), pub)
-			}
-		default:
-			switch pub.(type) {
-			case *ecdsa.PublicKey, ed25519.PublicKey, *rsa.PublicKey:
-			default:
-				return fmt.Errorf("slot %s is configured for signature but contains a %T key (expected ECDSA, Ed25519, or RSA)",
-					slotDisplayName(sc), pub)
-			}
+		if _, err := unpairedPublicKey(sc, pub); err != nil {
+			return fmt.Errorf("slot %s is configured for %s but does not contain a P-256 key: %w",
+				slotDisplayName(sc), sc.Purpose, err)
 		}
 	}
 	return nil
@@ -399,9 +376,9 @@ func runAgent(socketPath string, cfg parsedConfig) {
 // listen serves sc on its UNIX socket. The caller must hold s.mu.
 func (s *ykSession) listen(sc slotConfig) error {
 	agentSocketPath := socketPathForSlot(s.socketPath, sc)
-	a := &Agent{yks: s, slotConfig: sc}
+	a := &Agent{session: s, slotConfig: sc}
 
-	if info, err := os.Lstat(agentSocketPath); err == nil && info.Mode()&os.ModeSocket != 0 {
+	if info, err := os.Lstat(agentSocketPath); err == nil && info.Mode().Type() == os.ModeSocket {
 		if err := os.Remove(agentSocketPath); err != nil {
 			return fmt.Errorf("failed to remove old agent socket: %w", err)
 		}
@@ -474,7 +451,7 @@ func (s *ykSession) adopt(yk agentToken) error {
 // share a single ykSession so that reconnections are visible across goroutines
 // and the physical smartcard is never accessed concurrently.
 type ykSession struct {
-	yk         agentToken
+	token      agentToken
 	mu         sync.Mutex
 	closing    bool
 	offline    bool // started without a token; adopt the first one's layout
@@ -509,24 +486,24 @@ func (s *ykSession) setToken(token agentToken) error {
 	if err := validateSlotPurposes(token, s.slots); err != nil {
 		return err
 	}
-	s.yk = token
+	s.token = token
 	return nil
 }
 
 func (s *ykSession) closeToken() error {
 	defer wslDetachLastConnectedBusID()
-	if s.yk == nil {
+	if s.token == nil {
 		return nil
 	}
-	token := s.yk
-	s.yk = nil
+	token := s.token
+	s.token = nil
 	return token.Close()
 }
 
 // Agent services one logical identity over its UNIX socket. A paired identity
 // owns two PIV slots on the same shared YubiKey connection.
 type Agent struct {
-	yks        *ykSession
+	session    *ykSession
 	slotConfig slotConfig
 }
 
@@ -547,15 +524,15 @@ func healthy(yk agentToken) bool {
 }
 
 func (a *Agent) ensureYK() error {
-	if a.yks.closing {
+	if a.session.closing {
 		return errors.New("agent is stopping")
 	}
-	if a.yks.yk == nil || !healthy(a.yks.yk) {
-		if err := a.yks.reconnect(); err != nil {
+	if a.session.token == nil || !healthy(a.session.token) {
+		if err := a.session.reconnect(); err != nil {
 			return err
 		}
 	}
-	if !slices.Contains(a.yks.slots, a.slotConfig) {
+	if !slices.Contains(a.session.slots, a.slotConfig) {
 		// A socket opened at an offline start that the token doesn't have.
 		return errors.New("YubiKey enrollment has no identity for this socket")
 	}
@@ -563,7 +540,7 @@ func (a *Agent) ensureYK() error {
 }
 
 func (s *ykSession) reconnect() error {
-	if s.yk != nil {
+	if s.token != nil {
 		s.closeToken()
 	}
 	yk, err := s.connect()
@@ -615,14 +592,14 @@ func openYK() (yk *piv.YubiKey, err error) {
 }
 
 func (a *Agent) Close() error {
-	a.yks.mu.Lock()
-	defer a.yks.mu.Unlock()
-	return a.yks.closeToken()
+	a.session.mu.Lock()
+	defer a.session.mu.Unlock()
+	return a.session.closeToken()
 }
 
 // promptPIN uses the same PIN UI for card operations without implying touch.
 func (s *ykSession) promptPIN() (string, error) {
-	retries, _ := s.yk.Retries()
+	retries, _ := s.token.Retries()
 	if s.pinPrompt != nil {
 		return s.pinPrompt(s.serial, retries)
 	}
@@ -632,7 +609,7 @@ func (s *ykSession) promptPIN() (string, error) {
 func (a *Agent) getPIN() (string, error) {
 	// attempt to remove the notification if there's a PIN prompt and notify again later
 	removeNotification()
-	pin, err := a.yks.promptPIN()
+	pin, err := a.session.promptPIN()
 
 	// re-notify if a PIN was successfully entered (not cancelled, or errored)
 	if err == nil {
@@ -647,8 +624,8 @@ func (a *Agent) getPIN() (string, error) {
 }
 
 func (a *Agent) List() ([]*agent.Key, error) {
-	a.yks.mu.Lock()
-	defer a.yks.mu.Unlock()
+	a.session.mu.Lock()
+	defer a.session.mu.Unlock()
 
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
@@ -661,7 +638,7 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	return []*agent.Key{{
 		Format:  pk.Type(),
 		Blob:    pk.Marshal(),
-		Comment: fmt.Sprintf("YubiKey #%d PIV Slot %s", a.yks.serial, slotDisplayName(a.slotConfig)),
+		Comment: fmt.Sprintf("YubiKey #%d PIV Slot %s", a.session.serial, slotDisplayName(a.slotConfig)),
 	}}, nil
 }
 
@@ -689,25 +666,15 @@ func configuredPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) 
 }
 
 func unpairedPublicKey(sc slotConfig, pubKey crypto.PublicKey) (ssh.PublicKey, error) {
-	if kem, ok := pubKey.(*mlkem.EncapsulationKey768); ok && sc.Purpose == PurposeEncryption && sc.PostQuantum != PostQuantumClassical {
-		return newKEMPublicKey(kem, nil)
-	}
 	if sc.PostQuantum == PostQuantumPQ {
 		return nil, fmt.Errorf("slot %s does not contain the configured PQ identity", sc.Slot)
 	}
 	if _, ok := pubKey.(*mldsa.PublicKey); ok {
 		return nil, errors.New("an ML-DSA SSH identity requires a configured ML-DSA-44/Ed25519 pair")
 	}
-	// X25519 uses a private sidecar format; it is not an SSH signing key.
-	if ecdhPub, ok := pubKey.(*ecdh.PublicKey); ok {
-		return newX25519SSHPublicKey(ecdhPub), nil
-	}
-	switch pubKey.(type) {
-	case *ecdsa.PublicKey:
-	case *rsa.PublicKey:
-	case ed25519.PublicKey:
-	default:
-		return nil, fmt.Errorf("unexpected public key type: %T", pubKey)
+	p, ok := pubKey.(*ecdsa.PublicKey)
+	if !ok || p == nil || p.Curve != elliptic.P256() || p.X == nil || p.Y == nil || !p.Curve.IsOnCurve(p.X, p.Y) {
+		return nil, fmt.Errorf("unsupported classical public key %T (only P-256 is supported)", pubKey)
 	}
 	pk, err := ssh.NewPublicKey(pubKey)
 	if err != nil {
@@ -768,8 +735,8 @@ func metadataCommandUnsupported(err error) bool {
 }
 
 func (a *Agent) Signers() ([]ssh.Signer, error) {
-	a.yks.mu.Lock()
-	defer a.yks.mu.Unlock()
+	a.session.mu.Lock()
+	defer a.session.mu.Unlock()
 
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
@@ -786,38 +753,46 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 }
 
 func (a *Agent) privateKey(slot piv.Slot, public crypto.PublicKey) (crypto.PrivateKey, error) {
-	auth := piv.KeyAuth{PINPrompt: a.getPIN}
-	if a.slotConfig.isPaired() || a.slotConfig.isSplit() {
-		// Public key binding has checked the on-card PIN policies.
-		auth.PINPolicy = piv.PINPolicyOnce
-	}
-	return a.yks.yk.PrivateKey(slot, public, auth)
+	return a.privateKeyWithPolicy(slot, public, 0, nil)
 }
 
-func (a *Agent) signer(pk ssh.PublicKey, f *pqIndex) (ssh.AlgorithmSigner, error) {
+func (a *Agent) privateKeyWithPolicy(slot piv.Slot, public crypto.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (crypto.PrivateKey, error) {
+	var auth piv.KeyAuth
+	if pinPolicy == piv.PINPolicyNever {
+		auth = piv.KeyAuth{PINPolicy: piv.PINPolicyNever}
+	} else {
+		if prompt == nil {
+			prompt = a.getPIN
+		}
+		auth = piv.KeyAuth{PINPrompt: prompt, PINPolicy: pinPolicy}
+	}
+	return a.session.token.PrivateKey(slot, public, auth)
+}
+
+func (a *Agent) signer(pk ssh.PublicKey, index *pqIndex) (ssh.AlgorithmSigner, error) {
 	if public, ok := pk.(*compositePublicKey); ok {
-		if f != nil {
-			r, err := a.slotConfig.pqRecord(f)
+		if index != nil {
+			record, err := a.slotConfig.pqRecord(index)
 			if err != nil {
 				return nil, err
 			}
-			classical, err := a.privateKey(a.slotConfig.Slot, public.classical)
+			info, err := a.splitSlotInfo(a.slotConfig.Slot)
 			if err != nil {
 				return nil, err
 			}
-			return newCompositeSigner(public, &lazyPQSigner{a: a, f: f, r: r, pub: public.pq}, classical)
+			classical, err := a.privateKeyWithPolicy(a.slotConfig.Slot, public.classical, info.PINPolicy, nil)
+			if err != nil {
+				return nil, err
+			}
+			return newCompositeSigner(public, &lazyPQSigner{agent: a, index: index, record: record, publicKey: public.pq, sealed: info.PINPolicy != piv.PINPolicyNever}, classical)
 		}
 		return a.hardwareSigner(public)
 	}
-	var public crypto.PublicKey
-	switch pk := pk.(type) {
-	case *x25519SSHPublicKey:
-		public = pk.pub
-	case ssh.CryptoPublicKey:
-		public = pk.CryptoPublicKey()
-	default:
+	cryptoKey, ok := pk.(ssh.CryptoPublicKey)
+	if !ok {
 		return nil, fmt.Errorf("key type %s cannot sign", pk.Type())
 	}
+	public := cryptoKey.CryptoPublicKey()
 	priv, err := a.privateKey(a.slotConfig.Slot, public)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare private key: %w", err)
@@ -830,21 +805,21 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 }
 
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
-	a.yks.mu.Lock()
-	defer a.yks.mu.Unlock()
+	a.session.mu.Lock()
+	defer a.session.mu.Unlock()
 
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
-	if !a.slotConfig.isSplit() && !a.slotConfig.isPaired() && !hasSplitSlots(a.yks.slots) {
+	if !a.slotConfig.isSplit() && !a.slotConfig.isPaired() && !hasSplitSlots(a.session.slots) {
 		defer func() {
 			if wslLastAttachedBusID != "" {
-				a.yks.closeToken()
+				a.session.closeToken()
 			}
 		}()
 	}
 
-	pk, f, err := a.publicKey()
+	pk, index, err := a.publicKey()
 	if err != nil {
 		return nil, err
 	}
@@ -856,15 +831,13 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		if err != nil {
 			return nil, err
 		}
-		if !a.slotConfig.isPureSoftwareKEM() {
-			if err := a.showNotification(); err != nil {
-				log.Println("Notify failed:", err)
-			}
-			defer removeNotification()
+		if err := a.showNotification(); err != nil {
+			log.Println("Notify failed:", err)
 		}
-		return a.decapsulate(public, req, f)
+		defer removeNotification()
+		return a.decapsulate(public, req, index)
 	}
-	if flags&(SignatureFlagMLKEM768|SignatureFlagMLKEM768X25519|SignatureFlagMLKEM768P256|SignatureFlagMLKEM768P384) != 0 {
+	if flags&(SignatureFlagMLKEM768X25519|SignatureFlagMLKEM768P384) != 0 {
 		return nil, errors.New("KEM request does not match this identity")
 	}
 	if _, ok := pk.(*compositePublicKey); ok && flags != 0 {
@@ -884,7 +857,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		return nil, fmt.Errorf("signature requested on slot %s which is configured for encryption only",
 			slotDisplayName(a.slotConfig))
 	}
-	s, err := a.signer(pk, f)
+	s, err := a.signer(pk, index)
 	if err != nil {
 		return nil, err
 	}
@@ -911,35 +884,24 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 // ECDH peers before preparing or invoking the card's private key.
 func standaloneSignAlgorithm(pk ssh.PublicKey, data []byte, flags agent.SignatureFlags) (string, *ecdh.PublicKey, error) {
 	alg := pk.Type()
-	var curve ecdh.Curve
-	var expected string
-	switch flags {
-	case 0:
+	if flags == 0 {
 		return alg, nil, nil
-	case agent.SignatureFlagRsaSha256:
-		expected, alg = ssh.KeyAlgoRSA, ssh.SigAlgoRSASHA2256
-	case agent.SignatureFlagRsaSha512:
-		expected, alg = ssh.KeyAlgoRSA, ssh.SigAlgoRSASHA2512
-	case SignatureFlagECDH:
-		expected, alg, curve = ssh.KeyAlgoECDSA256, KeyAlgoECDH256, ecdh.P256()
-	case SignatureFlagECDHP384:
-		expected, alg, curve = ssh.KeyAlgoECDSA384, KeyAlgoECDH384, ecdh.P384()
-	case SignatureFlagX25519ECDH:
-		expected, alg, curve = "x25519", KeyAlgoECDHX25519, ecdh.X25519()
-	default:
+	}
+	if flags != SignatureFlagECDH {
 		return "", nil, fmt.Errorf("unsupported or combined signature flags %#x", flags)
 	}
-	if pk.Type() != expected {
-		return "", nil, fmt.Errorf("operation flags %#x require a %s key, not %s", flags, expected, pk.Type())
+	if pk.Type() != ssh.KeyAlgoECDSA256 {
+		return "", nil, fmt.Errorf("operation flags %#x require a %s key, not %s", flags, ssh.KeyAlgoECDSA256, pk.Type())
 	}
-	if curve != nil {
-		peer, err := parseECDHPeer(curve, data)
-		return alg, peer, err
-	}
-	return alg, nil, nil
+	peer, err := parseECDHPeer(ecdh.P256(), data)
+	return KeyAlgoECDH256, peer, err
 }
 
 func (a *Agent) pivECDH(slot piv.Slot, public *ecdh.PublicKey) (ecdhKeyAgreement, error) {
+	return a.pivECDHWithPolicy(slot, public, 0, nil)
+}
+
+func (a *Agent) pivECDHWithPolicy(slot piv.Slot, public *ecdh.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (ecdhKeyAgreement, error) {
 	var pivPublic crypto.PublicKey = public
 	var curve elliptic.Curve
 	switch public.Curve() {
@@ -953,7 +915,7 @@ func (a *Agent) pivECDH(slot piv.Slot, public *ecdh.PublicKey) (ecdhKeyAgreement
 		// piv-go selects its NIST EC private key from an ECDSA public key.
 		pivPublic = &ecdsa.PublicKey{Curve: curve, X: x, Y: y}
 	}
-	key, err := a.privateKey(slot, pivPublic)
+	key, err := a.privateKeyWithPolicy(slot, pivPublic, pinPolicy, prompt)
 	if err != nil {
 		return nil, err
 	}
@@ -964,29 +926,43 @@ func (a *Agent) pivECDH(slot piv.Slot, public *ecdh.PublicKey) (ecdhKeyAgreement
 	return agreement, nil
 }
 
-func (a *Agent) decapsulate(public *kemPublicKey, req kemRequest, f *pqIndex) (*ssh.Signature, error) {
-	if f != nil {
-		r, err := a.slotConfig.pqRecord(f)
+func (a *Agent) decapsulate(public *kemPublicKey, req kemRequest, index *pqIndex) (*ssh.Signature, error) {
+	if index != nil {
+		record, err := a.slotConfig.pqRecord(index)
 		if err != nil {
 			return nil, err
 		}
-		var agreement ecdhKeyAgreement
-		if public.classical != nil {
-			agreement, err = a.pivECDH(a.slotConfig.Slot, public.classical)
-			if err != nil {
-				return nil, err
-			}
+		info, err := a.splitSlotInfo(a.slotConfig.Slot)
+		if err != nil {
+			return nil, err
 		}
-		return decapsulateKEM(public, &lazyPQDecapsulator{a: a, f: f, r: r}, agreement, req)
+		agreement, err := a.pivECDHWithPolicy(a.slotConfig.Slot, public.classical, info.PINPolicy, nil)
+		if err != nil {
+			return nil, err
+		}
+		pq := &lazyPQDecapsulator{agent: a, index: index, record: record, sealed: info.PINPolicy != piv.PINPolicyNever}
+		return decapsulateKEM(public, pq, agreement, req)
 	}
 	return a.hardwareDecapsulate(public, req)
 }
 
+func (a *Agent) splitSlotInfo(slot piv.Slot) (piv.KeyInfo, error) {
+	return splitKeyInfo(a.session.token, a.session.serial)(slot)
+}
+
+func (a *Agent) slotTouchNever() bool {
+	if a.slotConfig.SkipTouch {
+		return true
+	}
+	info, err := a.splitSlotInfo(a.slotConfig.Slot)
+	return err == nil && info.TouchPolicy == piv.TouchPolicyNever
+}
+
 func (a *Agent) showNotification() error {
-	if a.slotConfig.SkipTouch || a.yks.notify == nil {
+	if a.session.notify == nil || a.slotTouchNever() {
 		return nil
 	}
-	return a.yks.notify()
+	return a.session.notify()
 }
 
 func (a *Agent) Extension(extensionType string, contents []byte) ([]byte, error) {

@@ -15,29 +15,21 @@ import (
 )
 
 const (
-	// SignatureFlagMLKEM768 requests pure ML-KEM-768 decapsulation.
-	SignatureFlagMLKEM768 agent.SignatureFlags = 0x10000000
 	// SignatureFlagMLKEM768X25519 requests paired ML-KEM-768 and X25519 decapsulation.
-	SignatureFlagMLKEM768X25519 agent.SignatureFlags = 0x08000000
-	// SignatureFlagMLKEM768P256 requests paired ML-KEM-768 and P-256 decapsulation.
-	SignatureFlagMLKEM768P256 agent.SignatureFlags = 0x04000000
+	SignatureFlagMLKEM768X25519 agent.SignatureFlags = 0x20000000
 	// SignatureFlagMLKEM768P384 requests paired ML-KEM-768 and P-384 decapsulation.
-	SignatureFlagMLKEM768P384 agent.SignatureFlags = 0x02000000
+	SignatureFlagMLKEM768P384 agent.SignatureFlags = 0x10000000
 )
 
 const (
-	KeyAlgoMLKEM768       = "mlkem768"
 	KeyAlgoMLKEM768X25519 = "mlkem768x25519"
-	KeyAlgoMLKEM768P256   = "mlkem768p256"
 	KeyAlgoMLKEM768P384   = "mlkem768p384"
 	x25519Size            = 32
-	p256PublicKeySize     = 65
 	p384PublicKeySize     = 97
 	p384SharedSecretSize  = 48
 )
 
 // kemPublicKey is a private agent identity for encryption, not SSH signing.
-// A nil classical key denotes an unpaired ML-KEM identity.
 type kemPublicKey struct {
 	pq        *mlkem.EncapsulationKey768
 	classical *ecdh.PublicKey
@@ -47,17 +39,18 @@ func newKEMPublicKey(pq *mlkem.EncapsulationKey768, classical *ecdh.PublicKey) (
 	if pq == nil || *pq == (mlkem.EncapsulationKey768{}) {
 		return nil, errors.New("missing ML-KEM-768 public key")
 	}
-	if classical != nil {
-		switch classical.Curve() {
-		case ecdh.X25519():
-			var zero [x25519Size]byte
-			if subtle.ConstantTimeCompare(classical.Bytes(), zero[:]) == 1 {
-				return nil, errors.New("invalid all-zero X25519 public key")
-			}
-		case ecdh.P256(), ecdh.P384():
-		default:
-			return nil, errors.New("hybrid KEM requires an X25519, P-256, or P-384 public key")
+	if classical == nil {
+		return nil, errors.New("missing hybrid KEM classical public key")
+	}
+	switch classical.Curve() {
+	case ecdh.X25519():
+		var zero [x25519Size]byte
+		if subtle.ConstantTimeCompare(classical.Bytes(), zero[:]) == 1 {
+			return nil, errors.New("invalid all-zero X25519 public key")
 		}
+	case ecdh.P384():
+	default:
+		return nil, errors.New("hybrid KEM requires an X25519 or P-384 public key")
 	}
 	return &kemPublicKey{pq: pq, classical: classical}, nil
 }
@@ -65,8 +58,8 @@ func newKEMPublicKey(pq *mlkem.EncapsulationKey768, classical *ecdh.PublicKey) (
 func pivKEMPublicKey(pub crypto.PublicKey) (*ecdh.PublicKey, error) {
 	switch pub := pub.(type) {
 	case *ecdsa.PublicKey:
-		if pub == nil || (pub.Curve != elliptic.P256() && pub.Curve != elliptic.P384()) || pub.X == nil || pub.Y == nil {
-			return nil, errors.New("PIV KEM requires a P-256 or P-384 public key")
+		if pub == nil || pub.Curve != elliptic.P384() || pub.X == nil || pub.Y == nil {
+			return nil, errors.New("PIV KEM requires a P-384 public key")
 		}
 		key, err := pub.ECDH()
 		if err != nil {
@@ -74,8 +67,8 @@ func pivKEMPublicKey(pub crypto.PublicKey) (*ecdh.PublicKey, error) {
 		}
 		return key, nil
 	case *ecdh.PublicKey:
-		if pub == nil || (pub.Curve() != ecdh.X25519() && pub.Curve() != ecdh.P256() && pub.Curve() != ecdh.P384()) {
-			return nil, errors.New("PIV KEM requires an X25519, P-256, or P-384 public key")
+		if pub == nil || (pub.Curve() != ecdh.X25519() && pub.Curve() != ecdh.P384()) {
+			return nil, errors.New("PIV KEM requires an X25519 or P-384 public key")
 		}
 		return pub, nil
 	default:
@@ -87,33 +80,20 @@ func (sc slotConfig) kemClassicalCurve() ecdh.Curve {
 	switch sc.KEMCurve {
 	case "p384":
 		return ecdh.P384()
-	case "p256":
-		return ecdh.P256()
 	default:
 		return ecdh.X25519()
 	}
 }
 
 func (k *kemPublicKey) Type() string {
-	if k.classical != nil {
-		if k.classical.Curve() == ecdh.P256() {
-			return KeyAlgoMLKEM768P256
-		}
-		if k.classical.Curve() == ecdh.P384() {
-			return KeyAlgoMLKEM768P384
-		}
-		return KeyAlgoMLKEM768X25519
+	if k.classical.Curve() == ecdh.P384() {
+		return KeyAlgoMLKEM768P384
 	}
-	return KeyAlgoMLKEM768
+	return KeyAlgoMLKEM768X25519
 }
 
 func (k *kemPublicKey) Marshal() []byte {
-	var classical []byte
-	if k.classical != nil {
-		classical = k.classical.Bytes()
-	}
-
-	return marshalPQPublicKey(k.Type(), k.pq.Bytes(), classical)
+	return marshalPQPublicKey(k.Type(), k.pq.Bytes(), k.classical.Bytes())
 }
 
 func (k *kemPublicKey) Verify(data []byte, sig *ssh.Signature) error {
@@ -132,20 +112,19 @@ type kemRequest struct {
 // parseKEMRequest binds an exact flag and point format to the listed identity
 // and validates the request before any private operation.
 func parseKEMRequest(pub *kemPublicKey, data []byte, flags agent.SignatureFlags) (kemRequest, error) {
-	want, peerSize := SignatureFlagMLKEM768, 0
-	var curve ecdh.Curve
-	if pub.classical != nil {
-		curve = pub.classical.Curve()
-		switch curve {
-		case ecdh.P256():
-			want, peerSize = SignatureFlagMLKEM768P256, p256PublicKeySize
-		case ecdh.P384():
-			want, peerSize = SignatureFlagMLKEM768P384, p384PublicKeySize
-		case ecdh.X25519():
-			want, peerSize = SignatureFlagMLKEM768X25519, x25519Size
-		default:
-			return kemRequest{}, errors.New("unsupported hybrid KEM curve")
-		}
+	if pub == nil || pub.classical == nil {
+		return kemRequest{}, errors.New("missing hybrid KEM classical public key")
+	}
+	curve := pub.classical.Curve()
+	var want agent.SignatureFlags
+	var peerSize int
+	switch curve {
+	case ecdh.P384():
+		want, peerSize = SignatureFlagMLKEM768P384, p384PublicKeySize
+	case ecdh.X25519():
+		want, peerSize = SignatureFlagMLKEM768X25519, x25519Size
+	default:
+		return kemRequest{}, errors.New("unsupported hybrid KEM curve")
 	}
 	if flags != want {
 		return kemRequest{}, fmt.Errorf("decapsulation flag does not match %s", pub.Type())
@@ -154,13 +133,11 @@ func parseKEMRequest(pub *kemPublicKey, data []byte, flags agent.SignatureFlags)
 		return kemRequest{}, fmt.Errorf("invalid %s ciphertext length %d", pub.Type(), len(data))
 	}
 	req := kemRequest{ciphertext: data[:mlkem.CiphertextSize768]}
-	if curve != nil {
-		peer, err := parseECDHPeer(curve, data[mlkem.CiphertextSize768:])
-		if err != nil {
-			return kemRequest{}, err
-		}
-		req.peer = peer
+	peer, err := parseECDHPeer(curve, data[mlkem.CiphertextSize768:])
+	if err != nil {
+		return kemRequest{}, err
 	}
+	req.peer = peer
 	return req, nil
 }
 
@@ -171,33 +148,33 @@ func decapsulateKEM(pub *kemPublicKey, pq interface{ Decapsulate([]byte) ([]byte
 		return nil, errors.New("missing ML-KEM-768 private key")
 	}
 
-	var classicalSecret []byte
-	if pub.classical != nil {
-		curve := pub.classical.Curve()
-		name, secretSize := "X25519", x25519Size
-		switch curve {
-		case ecdh.P256():
-			name = "P-256"
-		case ecdh.P384():
-			name, secretSize = "P-384", p384SharedSecretSize
-		}
-		if classical == nil {
-			return nil, fmt.Errorf("missing %s private key", name)
-		}
-		var err error
-		classicalSecret, err = classical.ECDH(req.peer)
-		if err != nil {
-			return nil, fmt.Errorf("%s agreement failed: %w", name, err)
-		}
-		defer clear(classicalSecret)
-		if len(classicalSecret) != secretSize {
-			return nil, fmt.Errorf("invalid %s shared secret length %d", name, len(classicalSecret))
-		}
-		if curve == ecdh.X25519() {
-			var zero [x25519Size]byte
-			if subtle.ConstantTimeCompare(classicalSecret, zero[:]) == 1 {
-				return nil, errors.New("invalid all-zero X25519 shared secret")
-			}
+	if pub == nil || pub.classical == nil {
+		return nil, errors.New("missing hybrid KEM classical public key")
+	}
+	curve := pub.classical.Curve()
+	name, secretSize := "X25519", x25519Size
+	switch curve {
+	case ecdh.P384():
+		name, secretSize = "P-384", p384SharedSecretSize
+	case ecdh.X25519():
+	default:
+		return nil, errors.New("unsupported hybrid KEM curve")
+	}
+	if classical == nil {
+		return nil, fmt.Errorf("missing %s private key", name)
+	}
+	classicalSecret, err := classical.ECDH(req.peer)
+	if err != nil {
+		return nil, fmt.Errorf("%s agreement failed: %w", name, err)
+	}
+	defer clear(classicalSecret)
+	if len(classicalSecret) != secretSize {
+		return nil, fmt.Errorf("invalid %s shared secret length %d", name, len(classicalSecret))
+	}
+	if curve == ecdh.X25519() {
+		var zero [x25519Size]byte
+		if subtle.ConstantTimeCompare(classicalSecret, zero[:]) == 1 {
+			return nil, errors.New("invalid all-zero X25519 shared secret")
 		}
 	}
 
@@ -210,11 +187,6 @@ func decapsulateKEM(pub *kemPublicKey, pq interface{ Decapsulate([]byte) ([]byte
 		return nil, fmt.Errorf("invalid ML-KEM-768 shared secret length %d", len(pqSecret))
 	}
 
-	var blob []byte
-	if classicalSecret != nil {
-		blob = ssh.Marshal(struct{ PQ, Classical []byte }{pqSecret, classicalSecret})
-	} else {
-		blob = ssh.Marshal(struct{ PQ []byte }{pqSecret})
-	}
+	blob := ssh.Marshal(struct{ PQ, Classical []byte }{pqSecret, classicalSecret})
 	return &ssh.Signature{Format: pub.Type(), Blob: blob}, nil
 }

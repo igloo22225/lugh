@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -45,7 +46,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	}
 	plan := func(cfg parsedConfig, state setupState) setupReconciliation {
 		t.Helper()
-		slots, err := preflightSetup(token.version, cfg.Slots, 0, piv.TouchPolicyAlways)
+		slots, err := preflightSetup(token.version, cfg.Slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,7 +79,6 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	}
 	config.Slots = append(config.Slots,
 		slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"},
-		slotConfig{Name: "pure", Purpose: PurposeEncryption, Provider: "split", PostQuantum: PostQuantumPQ},
 	)
 	state, err = loadSetupState(token)
 	if err != nil {
@@ -86,7 +86,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	}
 	updated, err := applySetupReconciliation(token, state, plan(config, state), authorize, func(sc setupSlot) crypto.PublicKey {
 		if sc.Slot != piv.SlotKeyManagement {
-			t.Fatalf("setup replaced an existing key or used a PIV key slot for standalone ML-KEM: %s", sc.Slot)
+			t.Fatalf("setup replaced an existing key: %s", sc.Slot)
 		}
 		return newKey(sc)
 	})
@@ -101,12 +101,12 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer clear(sealingKey)
-	for _, slot := range []byte{0x9a, 0x9d, 0} {
+	for _, slot := range []byte{0x9a, 0x9d} {
 		r := setupPQRecord(updated, slot)
 		if r == nil {
 			t.Fatalf("missing record for slot %02x", slot)
 		}
-		seed, err := openCardPQRecord(token, sealingKey, token.serial, r)
+		seed, err := openCardPQRecord(token, sealingKey, r, true)
 		clear(seed)
 		if err != nil {
 			t.Fatal(err)
@@ -128,32 +128,6 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 		if change.generate || change.newPQ || change.replace {
 			t.Fatalf("repeated setup would replace a key: %+v", change)
 		}
-	}
-}
-
-func TestStandaloneMLDSAReplacementAuthorizesCertificateRemoval(t *testing.T) {
-	enrollmentTestEnv(t)
-	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	token := &setupObjectTestToken{reconcileTestToken: reconcileTestToken{
-		serial: 3019, version: piv.Version{Major: 6},
-		infos: map[piv.Slot]piv.KeyInfo{piv.SlotSignature: reconcileInfo(ec.Public(), piv.AlgorithmEC256)},
-		certs: map[piv.Slot]*x509.Certificate{piv.SlotSignature: {PublicKey: ec.Public()}},
-	}, objects: map[uint32][]byte{}}
-	state, err := loadSetupState(token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc := slotConfig{Slot: piv.SlotSignature, Name: "Signature", Purpose: PurposeSignature}
-	plan, err := planSetupReconciliation(token, state.serial, []setupSlot{reconcileSlot(sc, algorithmMLDSA44)}, state.pins, state.store)
-	if err != nil || len(plan.slots) != 0 || plan.changes[0].certificate == nil {
-		t.Fatalf("unexpected plan: %+v, %v", plan, err)
-	}
-	authorize := func() []byte { return make([]byte, 24) }
-	if _, err := applySetupReconciliation(token, state, plan, authorize, func(setupSlot) crypto.PublicKey { return ec.Public() }); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -188,4 +162,102 @@ func (t *setupObjectTestToken) DeleteCertificate(managementKey []byte, slot piv.
 	}
 	delete(t.certs, slot)
 	return nil
+}
+
+func TestSetupSkipsClassicalWhileProvisioningHybrid(t *testing.T) {
+	token := newRecoveryTestToken()
+	hybrid := defaultSplitSigningSlots()[0]
+	classical := slotConfig{Slot: piv.SlotSignature, Name: "classical", Purpose: PurposeSignature, Provider: "legacy"}
+	state, plan, err := recoveryTestPlan(t, token, []slotConfig{hybrid, classical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.slots) != 1 || plan.slots[0] != hybrid || len(plan.changes) != 2 ||
+		!plan.changes[0].generate || !plan.changes[0].newPQ || !plan.changes[1].skip {
+		t.Fatalf("mixed plan: %+v", plan)
+	}
+	var out bytes.Buffer
+	printSetupSkipped(&out, plan.changes)
+	if !strings.Contains(out.String(), "Signature / classical") ||
+		!strings.Contains(out.String(), "Non-PQ") {
+		t.Fatalf("missing skip warning: %s", out.String())
+	}
+	if setupOnlySkipped(plan, state.pins, true) {
+		t.Fatal("mixed plan was treated as a no-op")
+	}
+	if _, err := recoveryTestApply(t, token, state, plan, true); err != nil {
+		t.Fatal(err)
+	}
+	pins, err := readEnrollmentPins(token, token.serial)
+	if err != nil || len(pins.Slots) != 1 || pins.Slots[0].Slot != hybrid.Slot.Key ||
+		token.generations != 1 {
+		t.Fatalf("skipped slot was pinned or hybrid was not provisioned: %+v, %v", pins, err)
+	}
+}
+
+func TestSetupAllClassicalSkippedWithoutMutation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version piv.Version
+		pub     crypto.PublicKey
+	}{
+		{"empty old card", piv.Version{Major: 4, Minor: 2}, nil},
+		{"Ed25519", piv.Version{Major: 5, Minor: 7}, ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &setupObjectTestToken{reconcileTestToken: reconcileTestToken{
+				serial: 3020, version: tc.version, infos: make(map[piv.Slot]piv.KeyInfo),
+			}, objects: make(map[uint32][]byte)}
+			sc := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "legacy"}
+			if tc.pub != nil {
+				card.infos[sc.Slot] = reconcileInfo(tc.pub, piv.AlgorithmEd25519)
+			}
+			selected, err := preflightSetup(tc.version, []slotConfig{sc}, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := planSetupReconciliation(card, card.serial, selected, nil, nil)
+			if err != nil || len(plan.slots) != 0 || len(plan.changes) != 1 ||
+				!plan.changes[0].skip || plan.changes[0].generate || plan.changes[0].replace {
+				t.Fatalf("classical slot was not skipped: %+v, %v", plan, err)
+			}
+			if !setupOnlySkipped(plan, nil, false) || len(card.objects) != 0 {
+				t.Fatal("skipped-only plan would authorize or mutate the card")
+			}
+		})
+	}
+}
+
+func TestApplyRejectsPQWrappingBeforeAuthorization(t *testing.T) {
+	split := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split"}
+	classical := slotConfig{Slot: piv.SlotAuthentication, PairedSlot: piv.SlotSignature, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumClassical}
+	pq := slotConfig{Slot: piv.SlotSignature, PairedSlot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumPQ}
+	for _, tc := range []struct {
+		name    string
+		changes []setupChange
+		recover map[byte]int
+		want    string
+	}{
+		{"new seed on existing key", []setupChange{{slot: reconcileSlot(split, piv.AlgorithmEd25519), newPQ: true}}, nil, "new PQ seed"},
+		{"unverified recovery", []setupChange{{slot: reconcileSlot(split, piv.AlgorithmEd25519), newPQ: true}}, map[byte]int{0x9a: 0}, "new PQ seed"},
+		{"new PQ half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519)}, {slot: reconcileSlot(pq, algorithmMLDSA44), generate: true}}, nil, "pair a new PQ key"},
+		{"new classical half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519), generate: true}, {slot: reconcileSlot(pq, algorithmMLDSA44)}}, nil, "pair a new PQ key"},
+		{"missing pair half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519), generate: true}}, nil, "incomplete PQ pair"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := newRecoveryTestToken()
+			plan := setupReconciliation{slots: []slotConfig{split}, changes: tc.changes, recoverPQ: tc.recover, pendingChecked: true}
+			authorized, generated := false, false
+			_, err := applySetupReconciliation(token, setupState{serial: token.serial}, plan, func() []byte {
+				authorized = true
+				return nil
+			}, func(setupSlot) crypto.PublicKey {
+				generated = true
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || authorized || generated || len(token.writes) != 0 {
+				t.Fatalf("unsafe plan reached authorization or writes: %v, authorized=%v generated=%v writes=%v", err, authorized, generated, token.writes)
+			}
+		})
+	}
 }

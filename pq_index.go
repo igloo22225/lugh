@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	pqNonceSize  = 12
-	pqTagSize    = 16
-	pqKeySize    = 32
+	pqNonceSize = 12
+	pqTagSize   = 16
+	pqKeySize   = 32
 	// A Slot has 256 possible byte values, matching validatePQIndex's [256]bool.
 	// This bounds parsing and allocation for malformed metadata while covering
 	// all 24 physical PIV slots (4 standard and 20 retired).
@@ -32,9 +32,8 @@ type pqIndex struct {
 }
 
 type pqRecord struct {
-	Slot        byte
-	Pub         []byte
-	Certificate bool
+	Slot byte
+	Pub  []byte
 }
 
 type pqInput struct {
@@ -49,6 +48,9 @@ func (r *pqRecord) publicKey() (ssh.PublicKey, error) {
 	if r == nil {
 		return nil, errors.New("missing PQ record")
 	}
+	if _, ok := lookupSlot(fmt.Sprintf("%x", r.Slot)); !ok {
+		return nil, errors.New("PQ record requires a physical slot")
+	}
 	var wire struct {
 		Type string
 		Key  []byte
@@ -58,29 +60,17 @@ func (r *pqRecord) publicKey() (ssh.PublicKey, error) {
 	}
 	switch wire.Type {
 	case KeyAlgoMLDSA44ED25519, KeyAlgoMLDSA87P384:
-		if r.Slot == 0 {
-			return nil, errors.New("composite signing requires a physical slot")
-		}
 		return parseCompositePublicKey(wire.Type, wire.Key)
-	case KeyAlgoMLKEM768, KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P256, KeyAlgoMLKEM768P384:
+	case KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P384:
 		want := mlkem.EncapsulationKeySize768
 		var curve ecdh.Curve
 		switch wire.Type {
 		case KeyAlgoMLKEM768X25519:
 			want += x25519Size
 			curve = ecdh.X25519()
-		case KeyAlgoMLKEM768P256:
-			want += p256PublicKeySize
-			curve = ecdh.P256()
 		case KeyAlgoMLKEM768P384:
 			want += p384PublicKeySize
 			curve = ecdh.P384()
-		}
-		if curve != nil && r.Slot == 0 {
-			return nil, errors.New("hybrid KEM requires a physical slot")
-		}
-		if curve == nil && r.Slot != 0 {
-			return nil, errors.New("pure software KEM requires slot zero")
 		}
 		if len(wire.Key) != want {
 			return nil, errors.New("invalid ML-KEM public key length")
@@ -89,12 +79,9 @@ func (r *pqRecord) publicKey() (ssh.PublicKey, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid ML-KEM public key: %w", err)
 		}
-		var classical *ecdh.PublicKey
-		if curve != nil {
-			classical, err = curve.NewPublicKey(wire.Key[mlkem.EncapsulationKeySize768:])
-			if err != nil {
-				return nil, fmt.Errorf("invalid %s public key: %w", wire.Type, err)
-			}
+		classical, err := curve.NewPublicKey(wire.Key[mlkem.EncapsulationKeySize768:])
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s public key: %w", wire.Type, err)
 		}
 		return newKEMPublicKey(pq, classical)
 	default:
@@ -102,57 +89,42 @@ func (r *pqRecord) publicKey() (ssh.PublicKey, error) {
 	}
 }
 
-func (f *pqIndex) record(slot byte, typ string) (*pqRecord, error) {
-	if f == nil {
+func (index *pqIndex) record(slot byte, typ string) (*pqRecord, error) {
+	if index == nil {
 		return nil, errors.New("missing PQ enrollment")
 	}
-	for i := range f.Keys {
-		if f.Keys[i].Slot != slot {
+	for i := range index.Keys {
+		if index.Keys[i].Slot != slot {
 			continue
 		}
-		pub, err := f.Keys[i].publicKey()
+		pub, err := index.Keys[i].publicKey()
 		if err != nil {
 			return nil, err
 		}
 		if pub.Type() == typ {
-			return &f.Keys[i], nil
+			return &index.Keys[i], nil
 		}
 	}
 	return nil, fmt.Errorf("PQ enrollment has no %s record for slot %02x", typ, slot)
 }
 
-func validatePQIndex(f *pqIndex) error {
-	if f == nil || f.Serial == 0 || len(f.Keys) == 0 || len(f.Keys) > maxPQRecords {
+func validatePQIndex(index *pqIndex) error {
+	if index == nil || index.Serial == 0 || len(index.Keys) == 0 || len(index.Keys) > maxPQRecords {
 		return errors.New("invalid PQ enrollment metadata or record count")
 	}
 	var slots [256]bool
-	ids := make(map[[sha256.Size]byte]bool, len(f.Keys))
-	for i := range f.Keys {
-		r := &f.Keys[i]
-		pub, err := r.publicKey()
-		if err != nil {
+	ids := make(map[[sha256.Size]byte]bool, len(index.Keys))
+	for i := range index.Keys {
+		record := &index.Keys[i]
+		if _, err := record.publicKey(); err != nil {
 			return fmt.Errorf("invalid PQ record %d: %w", i, err)
 		}
-		if _, signing := pub.(*compositePublicKey); signing && !r.Certificate {
-			return errors.New("ML-DSA enrollment requires a C2SP slot certificate")
-		}
-		id := sha256.Sum256(r.Pub)
-		if slots[r.Slot] || ids[id] {
+		id := sha256.Sum256(record.Pub)
+		if slots[record.Slot] || ids[id] {
 			return errors.New("duplicate PQ slot or public identity")
 		}
-		slots[r.Slot] = true
+		slots[record.Slot] = true
 		ids[id] = true
-	}
-	return nil
-}
-
-func (r *pqRecord) validateLegacyKEM() error {
-	pub, err := r.publicKey()
-	if err != nil {
-		return err
-	}
-	if _, ok := pub.(*kemPublicKey); !ok {
-		return errors.New("ML-DSA enrollment requires a C2SP slot certificate")
 	}
 	return nil
 }
@@ -166,8 +138,8 @@ func pqGCM(key []byte) (cipher.AEAD, error) {
 }
 
 // checkPQSeed derives the public PQ half instead of trusting a successful tag.
-func checkPQSeed(r *pqRecord, seed []byte) error {
-	pub, err := r.publicKey()
+func checkPQSeed(record *pqRecord, seed []byte) error {
+	pub, err := record.publicKey()
 	if err != nil {
 		return err
 	}
