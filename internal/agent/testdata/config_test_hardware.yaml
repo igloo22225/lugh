@@ -1,4 +1,4 @@
-# Dedicated development YubiKey with firmware 6+ and make hardware.
+# Dedicated development YubiKey with firmware 6+ and the hardware build (see README).
 # Existing identities reuse their slots from config_test.yaml. The native
 # P-384 pairs use additional slots; review the diff before approving.
 attestation: false

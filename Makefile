@@ -4,9 +4,9 @@
 SIGN = if [ "$$(go env GOOS)" = darwin ]; then codesign --force --sign - --options runtime yubikey-agent; fi
 
 build:
-	go run ./contrib/piv-object-overlay build .
+	go build .
 	@$(SIGN)
 
 hardware:
-	go run ./contrib/piv-object-overlay -hardware build .
+	go build -modfile=hardware.mod -tags=pivpqc .
 	@$(SIGN)

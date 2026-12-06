@@ -254,7 +254,7 @@ func rejectSplitOnNative(v piv.Version, slots []slotConfig) error {
 		}
 	}
 	if !hardwarePQEnabled {
-		return fmt.Errorf("software PQ identities %s cannot be used: this YubiKey supports native hardware post-quantum keys; rebuild with make hardware and re-run yubikey-agent -setup", strings.Join(names, ", "))
+		return fmt.Errorf("software PQ identities %s cannot be used: this YubiKey supports native hardware post-quantum keys; see the README for hardware build instructions, then re-run -setup", strings.Join(names, ", "))
 	}
 	return fmt.Errorf("software PQ identities %s cannot be used on firmware 6 or later; re-run yubikey-agent -setup with free slots or explicit pq-slot values", strings.Join(names, ", "))
 }

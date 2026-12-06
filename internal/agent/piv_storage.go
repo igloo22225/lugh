@@ -66,7 +66,7 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 	}
 	card, ok := yk.(pqObjectReader)
 	if !ok {
-		return nil, errors.New("PIV storage reporting requires PIV object support; rebuild with make")
+		return nil, errors.New("PIV storage reporting requires PIV object support; see the README for build instructions")
 	}
 	r := &pivStorageReport{version: v}
 	var unlock func() error

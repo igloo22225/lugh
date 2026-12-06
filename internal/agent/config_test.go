@@ -278,7 +278,7 @@ func TestUnifiedProvisioningProfile(t *testing.T) {
 			token := &profileTestToken{enrollmentTestToken: enrollmentTestToken{serial: 3010, version: tc.version}, attestation: cert}
 			slots, err := selectSetupForToken(token, cfg, func(piv.Slot) (bool, error) { return false, nil })
 			if tc.version.Major >= 6 && !hardwarePQEnabled {
-				if err == nil || !strings.Contains(err.Error(), "make hardware") {
+				if err == nil || !strings.Contains(err.Error(), "native hardware post-quantum keys") {
 					t.Fatalf("stock build accepted firmware 6 software identities: %v", err)
 				}
 				return
@@ -390,7 +390,7 @@ func TestAutomaticPQPlacement(t *testing.T) {
 				token := &enrollmentTestToken{serial: 3030, version: version, infos: map[piv.Slot]piv.KeyInfo{}}
 				slots, err := selectSetupForToken(token, cfg, func(piv.Slot) (bool, error) { return false, nil })
 				if version.Major >= 6 && !hardwarePQEnabled {
-					if err == nil || !strings.Contains(err.Error(), "make hardware") {
+					if err == nil || !strings.Contains(err.Error(), "native hardware post-quantum keys") {
 						t.Fatalf("stock build accepted software PQ on firmware 6: %v", err)
 					}
 					return
@@ -541,7 +541,7 @@ func TestAutomaticPQMigratesSplitEnrollment(t *testing.T) {
 	for _, config := range []parsedConfig{cfg, {}} {
 		selected, err := selectSetupForToken(token, config, occupied)
 		if !hardwarePQEnabled {
-			if err == nil || !strings.Contains(err.Error(), "make hardware") {
+			if err == nil || !strings.Contains(err.Error(), "native hardware post-quantum keys") {
 				t.Fatalf("stock setup accepted software enrollment: %+v, %v", selected, err)
 			}
 		} else {

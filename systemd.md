@@ -5,11 +5,10 @@ provide a yubikey-agent as a package.
 
 Refer to [the README](README.md) for a list of distributions providing packages.
 
-First, install Go and the [`piv-go` dependencies](https://github.com/go-piv/piv-go#installation), build `yubikey-agent` and place it in `$PATH`.
+Follow the README's [build instructions](README.md#building-from-source), then place the binary in `$PATH`.
 
 ```text
-$ git clone https://filippo.io/yubikey-agent && cd yubikey-agent
-$ make && sudo cp yubikey-agent /usr/local/bin/
+$ sudo cp yubikey-agent /usr/local/bin/
 ```
 
 Make sure you have a `pinentry` program that works for you (terminal-based or graphical) in `$PATH`.

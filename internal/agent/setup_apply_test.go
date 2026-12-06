@@ -63,7 +63,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	}
 	firstPlan := plan(config, state)
 	if err := preflightSetupPQRecords(&token.reconcileTestToken, nil, firstPlan, true); err == nil {
-		t.Fatal("provisioning without the overlay did not fail closed")
+		t.Fatal("provisioning without PIV object support did not fail closed")
 	}
 	authorize := func() []byte { return make([]byte, 24) }
 	first, err := applySetupReconciliation(token, state, firstPlan, authorize, newKey)

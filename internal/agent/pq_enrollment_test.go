@@ -100,7 +100,7 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 		token.version = v
 		slots, err := selectSlots()
 		if v.Major >= 6 && !hardwarePQEnabled {
-			if err == nil || !strings.Contains(err.Error(), "make hardware") {
+			if err == nil || !strings.Contains(err.Error(), "native hardware post-quantum keys") {
 				t.Fatalf("stock fresh setup accepted software PQ on firmware 6: %v", err)
 			}
 			continue
@@ -409,7 +409,7 @@ func TestNativeFirmwareRejectsSplitSetupAndRuntime(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "login") || !strings.Contains(err.Error(), "kem") || !strings.Contains(err.Error(), "-setup") {
 			t.Fatalf("missing identity names or setup instruction: %v", err)
 		}
-		if !hardwarePQEnabled && !strings.Contains(err.Error(), "make hardware") {
+		if !hardwarePQEnabled && !strings.Contains(err.Error(), "README") {
 			t.Fatalf("missing hardware build instruction: %v", err)
 		}
 	}

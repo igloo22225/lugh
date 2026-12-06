@@ -271,7 +271,7 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 	v := yk.Version()
 	if v == (piv.Version{Patch: 1}) {
 		if !hardwarePQEnabled {
-			return parsedConfig{}, fmt.Errorf("YubiKey reported the development firmware placeholder 0.0.1; rebuild with make hardware")
+			return parsedConfig{}, fmt.Errorf("YubiKey reported the development firmware placeholder 0.0.1; see the README for hardware build instructions")
 		}
 		return parsedConfig{}, fmt.Errorf("YubiKey reported unresolved development firmware version 0.0.1")
 	}

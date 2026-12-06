@@ -28,5 +28,5 @@ identities:
 
   # Omit an identity to leave its slot unconfigured.
   # Before firmware 6, software PQ seeds are PIN-sealed on the YubiKey.
-  # On firmware 6+, use make hardware: setup places the PQ component on the
-  # YubiKey automatically, or choose its slot explicitly with pq-slot.
+  # On firmware 6+, use the hardware build (see README). Setup places the PQ
+  # component on the YubiKey, or choose its slot explicitly with pq-slot.

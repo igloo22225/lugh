@@ -123,7 +123,7 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 	}
 	card, ok := yk.(pqObjectCard)
 	if !ok {
-		return errors.New("on-card software PQ needs the PIV object overlay; rebuild with make")
+		return errors.New("on-card software PQ requires PIV object support; see the README for build instructions")
 	}
 	if index != nil {
 		for i := range index.Keys {
@@ -226,7 +226,7 @@ func checkSetupNonWrapping(plan setupReconciliation, allowRecovery bool) error {
 func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconciliation, authorize func() []byte, generate func(setupSlot) crypto.PublicKey) (*pqIndex, error) {
 	card, ok := yk.(pqObjectCard)
 	if !ok {
-		return nil, errors.New("on-card enrollment needs the PIV object overlay; rebuild with make")
+		return nil, errors.New("on-card enrollment requires PIV object support; see the README for build instructions")
 	}
 	if s.pins != nil && s.pins.Pending && !plan.pendingChecked {
 		return nil, errors.New("pending enrollment has not been checked for unselected PQ seeds")
@@ -252,7 +252,7 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 				return nil, fmt.Errorf("certificate in slot %s changed after planning; rerun setup", slot)
 			}
 			if change.generate && !canDeleteCert {
-				return nil, errors.New("certificate removal requires PIV object support; rebuild with make")
+				return nil, errors.New("certificate removal requires PIV object support; see the README for build instructions")
 			}
 		}
 	}

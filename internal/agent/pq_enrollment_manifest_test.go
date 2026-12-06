@@ -325,16 +325,10 @@ func TestCardManifestCorruptionAndForeignObjects(t *testing.T) {
 	}
 }
 
-func TestPIVObjectOverlayWriteBounds(t *testing.T) {
-	// A nil receiver makes any attempted authentication or transmission fail;
-	// this also works when ordinary builds do not include the optional overlay.
-	writer, ok := any((*piv.YubiKey)(nil)).(interface {
-		WriteObject([]byte, uint32, []byte) error
-	})
-	if !ok {
-		t.Skip("PIV object overlay is not enabled")
-	}
-	err := writer.WriteObject(nil, cardManifestBank0, make([]byte, 3053))
+func TestPIVObjectWriteBounds(t *testing.T) {
+	// A nil receiver catches any attempt to authenticate or transmit first.
+	var card *piv.YubiKey
+	err := card.WriteObject(nil, cardManifestBank0, make([]byte, 3053))
 	if err == nil || !strings.Contains(err.Error(), "3053") || !strings.Contains(err.Error(), "3052") {
 		t.Fatalf("oversized object was not rejected before authentication: %v", err)
 	}

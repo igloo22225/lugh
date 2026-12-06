@@ -2,10 +2,10 @@ package agent
 
 import "errors"
 
-var errCardPQObjectReadRequired = errors.New("on-card PQ storage requires PIV object support; rebuild with make")
+var errCardPQObjectReadRequired = errors.New("on-card PQ storage requires PIV object support; see the README for build instructions")
 
-// These optional interfaces are provided by the PIV object overlay. In
-// particular, reads do not select an applet or change the PIN state.
+// The piv-go fork provides these interfaces. Reads do not select an applet or
+// change the PIN state.
 type pqObjectReader interface {
 	ReadObject(uint32) ([]byte, error)
 }

@@ -86,14 +86,28 @@ Yubikeys are attached via [usbipd-win](https://github.com/dorssel/usbipd-win), w
 
 You need Go 1.27.3 and, on Linux, the PC/SC headers (`libpcsclite-dev` on Debian/Ubuntu).
 
+From a checkout of this repository, run `make` for the software build or `make hardware` for [beta hardware](#hardware-mode-beta). Both produce `./yubikey-agent` and sign it with the hardened runtime on macOS.
+
+To build or test directly with Go, use the commands for your variant.
+
+Software:
+
 ```
-make
+go build .
+go test ./...
 ```
 
-This builds `./yubikey-agent`. Use `make` rather than `go build`: it adds a small file with PIV data-object support to a temporary copy of the pinned `piv-go` (see [contrib/piv-object-overlay](contrib/piv-object-overlay)), without touching `go.mod` or your module cache. This temporary workaround avoids maintaining a `piv-go` fork until upstream supports arbitrary PIV data objects and native PQ. A plain `go build` produces an agent that can't read or write post-quantum enrollments. On macOS, `make` also re-signs the binary with the hardened runtime (`codesign --force --sign - --options runtime yubikey-agent`) to stop other processes from attaching or reading its memory; sign the same way if you build it another way. Run the tests the same way.
+Beta hardware:
 
 ```
-go run ./contrib/piv-object-overlay test ./...
+go build -modfile=hardware.mod -tags=pivpqc .
+go test -modfile=hardware.mod -tags=pivpqc ./...
+```
+
+On macOS, if you built directly with `go build`, sign the binary before running it. The hardened runtime prevents other processes from attaching or reading its memory:
+
+```
+codesign --force --sign - --options runtime yubikey-agent
 ```
 
 ## Post-quantum keys
@@ -112,7 +126,7 @@ There are two ways to run the post-quantum half: in software on firmware before 
 
 ### Software mode
 
-This is what `make` builds. The classical key is generated on the YubiKey, as always. The post-quantum key is a seed that setup encrypts and stores on the YubiKey, next to the classical key. After you unlock the YubiKey with your PIN, the computer reads the seed and does the post-quantum math.
+This is the default build. The classical key is generated on the YubiKey, as always. The post-quantum key is a seed that setup encrypts and stores on the YubiKey, next to the classical key. After you unlock the YubiKey with your PIN, the computer reads the seed and does the post-quantum math.
 
 **Only enter your PIN on a computer you trust: it could copy the post-quantum half of the key.** Keep an independent backup key in case the YubiKey is lost or reset.
 
@@ -120,19 +134,15 @@ Everything the agent needs is stored on the YubiKey, so to use it on another mac
 
 ### Hardware mode (beta)
 
-```
-make hardware
-```
+Follow the [hardware build instructions](#building-from-source). This build keeps the post-quantum key on the YubiKey, so it can't be copied. It only does that on compatible development YubiKeys with firmware 6 or later, which are not generally available.
 
-This build also applies [beta-piv.patch](contrib/piv-object-overlay/beta-piv.patch) to the temporary `piv-go` copy (it needs Git) and keeps the post-quantum key on the YubiKey, so it can't be copied. It only does that on compatible development YubiKeys with firmware 6 or later, which are not generally available. Test it with `go run ./contrib/piv-object-overlay -hardware test ./...`.
-
-Moving from software to hardware mode should feel like a hardware upgrade. The commands, config files, and socket names are the same. On firmware 6 and later, neither the hardware nor stock build creates or serves software-backed post-quantum identities: stock builds direct you to rebuild with `make hardware`, and existing software enrollments on firmware 6+ must be replaced with `-setup` (yielding a new public key). On a fresh firmware 6 YubiKey, `-setup` puts ML-DSA-44 in the Signature slot (`9c`) and Ed25519 in Authentication (`9a`), still one identity on the base socket.
+Moving from software to hardware mode should feel like a hardware upgrade. The commands, config files, and socket names are the same. On firmware 6 and later, neither build creates or serves software-backed post-quantum identities: use the hardware build, and replace existing software enrollments with `-setup` (yielding a new public key). On a fresh firmware 6 YubiKey, `-setup` puts ML-DSA-44 in the Signature slot (`9c`) and Ed25519 in Authentication (`9a`), still one identity on the base socket.
 
 With a config, setup automatically places the post-quantum half of hybrid identities in a free standard slot, or an unused retired slot (`95` down to `82`) if all standard slots are occupied, and fails instead of falling back to software. Set `pq-slot` on an identity to choose a specific slot. See [config_example_hardware.yaml](config_example_hardware.yaml).
 
 If setup is interrupted, rerun it with the same configuration (or without a config if you started that way). An interrupted hardware pair is regenerated in the same slots before it is published.
 
-Some development YubiKeys report firmware version `0.0.1`. Only the `make hardware` build can resolve the real version, so use that binary with them.
+Some development YubiKeys report firmware version `0.0.1`. Only the hardware build can resolve the real version, so use that binary with them.
 
 ## Advanced topics
 

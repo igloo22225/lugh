@@ -1,5 +1,5 @@
-# Works with both make and make hardware on firmware below 6. On firmware 6+,
-# use make hardware: setup places the PQ halves on the YubiKey or reports an
+# Works with both builds on firmware below 6. On firmware 6+, use the hardware
+# build (see README): setup places the PQ halves on the YubiKey or reports an
 # error. Review the setup diff before approving changes.
 # Automatic placement prefers standard slots, then unused retired slots 95–82.
 # To choose a specific PQ slot, uncomment pq-slot after checking it is free.
