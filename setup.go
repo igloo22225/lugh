@@ -539,62 +539,6 @@ func printClassicalSetupWarning(out io.Writer, sc slotConfig, algorithm piv.Algo
 	fmt.Fprintf(out, "❌  NOT POST-QUANTUM: %s SSH signing in slot %s has no ML-DSA component.\n", kind, slotDisplayName(sc))
 }
 
-func runResetSetup(yk *piv.YubiKey, slots []setupSlot, attestation bool, touchPolicy piv.TouchPolicy) {
-	var standalone []slotConfig
-	var hasPQKeys bool
-	for _, sc := range slots {
-		hasPQKeys = hasPQKeys || isMLDSAAlgorithm(sc.Algorithm) || sc.Algorithm == algorithmMLKEM768
-		if !isMLDSAAlgorithm(sc.Algorithm) {
-			standalone = append(standalone, sc.slotConfig)
-		}
-	}
-	card, ok := any(yk).(pqObjectCard)
-	if !ok {
-		log.Fatal("on-card enrollment needs the PIV object overlay; rebuild with make")
-	}
-	serial, err := yk.Serial()
-	if err != nil {
-		log.Fatalf("Cannot read token serial: %v", err)
-	}
-	if serial == 0 {
-		log.Fatal("YubiKey has no usable serial")
-	}
-	printSetupProviderWarnings(os.Stdout, yk.Version(), nil, hasPQKeys)
-	for _, sc := range slots {
-		printClassicalSetupWarning(os.Stdout, sc.slotConfig, sc.Algorithm)
-	}
-	runReset(yk)
-	if len(standalone) != 0 {
-		if err := preflightEnrollmentPins(yk, serial, standalone, nil); err != nil {
-			log.Fatalf("Enrollment metadata preflight: %v", err)
-		}
-	}
-	key := setupPINAndManagementKey(yk, false)
-	defer clear(key)
-	if len(standalone) != 0 {
-		marker := &enrollmentPins{Version: 1, Serial: serial, Pending: true}
-		if err := writeEnrollmentPins(card, key, marker, false); err != nil {
-			log.Fatalf("Reserving pending enrollment: %v", err)
-		}
-	}
-	if touchPolicy != piv.TouchPolicyAlways {
-		log.Printf("ℹ️  Touch policy: %s", touchPolicyLabel(touchPolicy))
-	}
-	for _, sc := range slots {
-		generateAndStoreKey(yk, key, sc, attestation)
-	}
-	if len(standalone) != 0 {
-		pins, err := makeEnrollmentPins(yk, serial, standalone, nil)
-		if err != nil {
-			log.Fatalf("Verifying enrollment: %v", err)
-		}
-		if err := writeEnrollmentPins(card, key, pins, true); err != nil {
-			log.Fatalf("Writing enrollment metadata to the YubiKey: %v", err)
-		}
-	}
-	printSetupComplete(os.Stdout, slots, hasPQKeys)
-}
-
 func printSetupComplete(out io.Writer, slots []setupSlot, hasPQKeys bool) {
 	fmt.Fprintln(out)
 	if hasPQKeys {

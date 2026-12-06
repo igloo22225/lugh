@@ -153,6 +153,9 @@ func main() {
 	if !*setupFlag && (visited["algorithm"] || visited["slot"] || visited["touch"] || visited["really-delete-all-piv-keys"]) {
 		log.Fatalln("-algorithm, -slot, -touch, and -really-delete-all-piv-keys require -setup")
 	}
+	if *resetFlag && (visited["config"] || visited["slot"] || visited["touch"] || visited["algorithm"]) {
+		log.Fatal("-really-delete-all-piv-keys cannot be combined with provisioning options; run it alone, then run -setup")
+	}
 
 	if *quietFlag {
 		quietNotify = true
@@ -164,6 +167,14 @@ func main() {
 		if err := runPIVStorage(); err != nil {
 			log.Fatal(err)
 		}
+		return
+	}
+	if *resetFlag {
+		log.SetFlags(0)
+		yk := connectForSetup()
+		defer yk.Close()
+		runReset(yk)
+		fmt.Println("✅ PIV applet reset. Run yubikey-agent -setup to provision a new key.")
 		return
 	}
 
@@ -224,7 +235,7 @@ func main() {
 		conditional := cfg.conditional != nil
 		selected := cfg.Slots
 		if conditional || !visited["slot"] || len(cfg.AutoPQ) != 0 {
-			resolved, err := selectSetupSlots(yk, cfg, algorithm != 0 || *resetFlag)
+			resolved, err := selectSetupSlots(yk, cfg, algorithm != 0)
 			if err != nil {
 				log.Fatal(err)
 			}
@@ -249,29 +260,17 @@ func main() {
 		if err := validateSetupSelection(cfg, selected); err != nil {
 			log.Fatal(err)
 		}
-		if *resetFlag && slices.ContainsFunc(selected, func(sc slotConfig) bool { return sc.isSplit() || sc.isPaired() }) {
-			log.Fatal("cannot reset PIV to provision a hybrid enrollment")
-		}
 		plan, err := preflightSetup(yk.Version(), selected, algorithm, touchPolicy)
 		if err != nil {
 			log.Fatalln(err)
 		}
-		if *resetFlag {
-			for _, sc := range plan {
-				if err := validateClassicalSigningGeneration(yk.Version(), cfg, sc); err != nil {
-					log.Fatal(err)
-				}
+		if !cfg.ExplicitSlots && !visited["slot"] && !visited["touch"] {
+			for i := range plan {
+				plan[i].keepPolicy = true
 			}
-			runResetSetup(yk, plan, cfg.Attestation, touchPolicy)
-		} else {
-			if !cfg.ExplicitSlots && !visited["slot"] && !visited["touch"] {
-				for i := range plan {
-					plan[i].keepPolicy = true
-				}
-			}
-			if err := runSetupReconciliation(yk, plan, cfg, *configPath != ""); err != nil {
-				log.Fatal(err)
-			}
+		}
+		if err := runSetupReconciliation(yk, plan, cfg, *configPath != ""); err != nil {
+			log.Fatal(err)
 		}
 	} else {
 		if *socketPath == "" {

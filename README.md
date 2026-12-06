@@ -235,7 +235,7 @@ If the wrong PIN is entered incorrectly three times in a row, YubiKey Manager ca
 ykman piv access unblock-pin
 ```
 
-If the PUK is also entered incorrectly three times, the key is permanently irrecoverable. The YubiKey PIV applet can be reset with `yubikey-agent --setup --really-delete-all-piv-keys`.
+If the PUK is also entered incorrectly three times, the key is permanently irrecoverable. Reset the YubiKey PIV applet with `yubikey-agent -setup -really-delete-all-piv-keys`. Run it without provisioning options, then run `yubikey-agent -setup` separately to provision a new key.
 
 ### Key Attestations
 
