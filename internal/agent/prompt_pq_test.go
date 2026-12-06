@@ -29,6 +29,14 @@ func TestSetupReplacementRequiresExactConfirmation(t *testing.T) {
 	}
 }
 
+func TestUpstreamUpgradeDefaultsToNo(t *testing.T) {
+	for input, ok := range map[string]bool{"y\n": true, "yes\n": true, "\n": false, "n\n": false, "y": false, "": false} {
+		if err := readUpstreamUpgradeConfirmation(strings.NewReader(input), io.Discard); (err == nil) != ok {
+			t.Errorf("answer %q: error = %v, want acceptance=%t", input, err, ok)
+		}
+	}
+}
+
 func TestUnverifiedPre53RequiresExactConfirmation(t *testing.T) {
 	for _, tc := range []struct {
 		name, input string

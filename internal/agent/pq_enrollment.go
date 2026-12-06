@@ -418,33 +418,34 @@ func possibleNativeSigningLayout(yk runtimeToken) (bool, error) {
 // Without a manifest, a seed object must not be silently exposed as a legacy
 // classical identity. Inspect all supported PIV data slots.
 func hasUntrackedCardPQSeed(yk runtimeToken) (bool, error) {
+	for _, slot := range pivIdentitySlots() {
+		if owned, err := ownsCardPQSeed(yk, slot); err != nil || owned {
+			return owned, err
+		}
+	}
+	return false, nil
+}
+
+// ownsCardPQSeed reports whether slot holds this agent's PQ seed, bound to the
+// slot's current classical key.
+func ownsCardPQSeed(yk runtimeToken, slot piv.Slot) (bool, error) {
 	card, ok := yk.(pqObjectReader)
 	if !ok {
 		return false, errCardPQObjectReadRequired
 	}
-	for _, pivSlot := range pivIdentitySlots() {
-		slot := byte(pivSlot.Key)
-		binding, _, err := currentSlotBinding(yk, pivSlot)
-		if err != nil {
-			return false, err
-		}
-		obj, err := readCardPQObjectBound(card, slot, binding, true)
-		if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if obj == nil {
-			continue
-		}
-		live := obj.ownsHybrid()
-		clearCardPQObject(obj)
-		if live {
-			return true, nil
-		}
+	binding, _, err := currentSlotBinding(yk, slot)
+	if err != nil {
+		return false, err
 	}
-	return false, nil
+	obj, err := readCardPQObjectBound(card, byte(slot.Key), binding, true)
+	if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer clearCardPQObject(obj)
+	return obj.ownsHybrid(), nil
 }
 
 func checkUnpinnedPQState(yk runtimeToken) error {
@@ -619,6 +620,12 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 			return nil, errHardwareBuildRequired
 		}
 		var slots []slotConfig
+		if upstreamUpgradeEligible(yk) && !slices.ContainsFunc(pins.NativeReplacements, func(r nativeReplacement) bool {
+			return uint32(r.PQ) == piv.SlotAuthentication.Key || uint32(r.Classical) == piv.SlotAuthentication.Key
+		}) {
+			// The pending marker of an interrupted upgrade names only the new pair.
+			slots = append(slots, upstreamLegacySlot)
+		}
 		for _, replacement := range pins.NativeReplacements {
 			classical, pq := replacement.configs()
 			slots = append(slots, classical, pq)
@@ -651,12 +658,18 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 		return nil, errors.New("PQ key generation requires YubiKey firmware 4.3 or later")
 	}
 	if pins != nil && pins.Pending {
+		if upstreamUpgradeEligible(yk) {
+			return finish(upstreamUpgradeSlots(yk, slotOccupied, true))
+		}
 		// A pending marker without saved slots may only infer the normal
 		// signing profile. Recovery rejects other unselected seed objects.
 		return finish(freshSigningSlots(v), nil)
 	}
 	if err := checkUnpinnedPQState(yk); err != nil {
 		return nil, err
+	}
+	if upstreamUpgradeEligible(yk) {
+		return finish(upstreamUpgradeSlots(yk, slotOccupied, false))
 	}
 	if !supportsEd25519(v) {
 		occupied, err := slotOccupied(piv.SlotAuthentication)
@@ -700,4 +713,74 @@ func freshSigningSlots(v piv.Version) []slotConfig {
 		return freshHardwareSigningSlots()
 	}
 	return defaultSplitSigningSlots()
+}
+
+// upstreamLegacySlot is the P-256 key from upstream yubikey-agent setup, kept
+// on the base socket. It matches an ssh-classical identity in a config.
+var upstreamLegacySlot = slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "legacy"}
+
+// upstreamUpgradeEligible reports whether Authentication holds a P-256 key
+// from upstream setup (certificate issued by O=yubikey-agent) and this build
+// can add a hybrid next to it.
+func upstreamUpgradeEligible(yk runtimeToken) bool {
+	v := yk.Version()
+	if !supportsSlotAttestation(v) || tokenSupportsNativePQ(v) && !hardwarePQCapable(v) {
+		return false
+	}
+	cert, err := readClassicalCertificate(yk, piv.SlotAuthentication)
+	if err != nil || !slices.Contains(cert.Issuer.Organization, "yubikey-agent") {
+		return false
+	}
+	pub, err := getCryptoPublicKey(yk, piv.SlotAuthentication)
+	if err != nil {
+		return false
+	}
+	certKey, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	_, err = unpairedPublicKey(upstreamLegacySlot, pub)
+	return err == nil && ok && certKey.Equal(pub)
+}
+
+// upstreamUpgradeAvailable reports whether configless -setup would offer the
+// upgrade: the token has no enrollment yet.
+func upstreamUpgradeAvailable(yk runtimeToken) bool {
+	serial, err := yk.Serial()
+	if err != nil {
+		return false
+	}
+	_, err = readEnrollmentPins(yk, serial)
+	return errors.Is(err, piv.ErrNotFound) && upstreamUpgradeEligible(yk)
+}
+
+// upstreamUpgradeSlots keeps the upstream key and adds a hybrid named "pq" in
+// vacant slots, standard slots first. When resuming, a slot holding this
+// setup's unpublished seed counts as vacant so the same slot is completed.
+func upstreamUpgradeSlots(yk runtimeToken, occupied func(piv.Slot) (bool, error), resume bool) ([]slotConfig, error) {
+	if resume {
+		used := occupied
+		occupied = func(slot piv.Slot) (bool, error) {
+			if owned, err := ownsCardPQSeed(yk, slot); err != nil || owned {
+				return false, err
+			}
+			return used(slot)
+		}
+	}
+	var reserved [256]bool
+	reserved[piv.SlotAuthentication.Key] = true
+	slot, err := vacantAutoPQSlot(PurposeSignature, &reserved, occupied)
+	if err != nil {
+		return nil, err
+	}
+	if slot.Key == 0 {
+		return nil, errors.New("no free slot for a post-quantum key next to the existing Authentication key")
+	}
+	pq := slotConfig{Slot: slot, Name: "pq", Purpose: PurposeSignature, Provider: "split"}
+	if !supportsEd25519(yk.Version()) {
+		pq.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
+	}
+	cfg := parsedConfig{Slots: []slotConfig{upstreamLegacySlot, pq}}
+	if !hardwarePQCapable(yk.Version()) {
+		return cfg.Slots, nil
+	}
+	cfg.AutoPQ = []int{1}
+	return cfg.resolveAutoPQ(nil, occupied, nil)
 }

@@ -144,6 +144,10 @@ If setup is interrupted, rerun it with the same configuration (or without a conf
 
 Some development YubiKeys report firmware version `0.0.1`. Only the hardware build can resolve the real version, so use that binary with them.
 
+### Upgrading a key set up by upstream yubikey-agent
+
+If your YubiKey was set up by upstream yubikey-agent, the agent keeps serving that key on the same socket. Run `yubikey-agent -setup` to add a hybrid key next to it: setup asks before generating it in a free slot, preferring `9c`, `9d`, and `9e` over the retired slots used by age-plugin-yubikey. The agent then serves the new key on the same socket path with `-pq` appended, for example `yubikey-agent.sock-pq`, without a config. [config_example_upstream.yaml](config_example_upstream.yaml) gives the same result with a config.
+
 ## Advanced topics
 
 ### Coexisting with other `ssh-agent`s

@@ -99,6 +99,11 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		}
 	}
 	printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
+	if !cfg.ExplicitSlots && s.pins == nil && len(slots) > 1 && slots[0].slotConfig == upstreamLegacySlot {
+		if err := confirmUpstreamUpgrade(); err != nil {
+			return err
+		}
+	}
 	if replacements {
 		if err := confirmSetupReplacement(); err != nil {
 			return err

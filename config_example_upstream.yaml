@@ -1,0 +1,29 @@
+# Same result as running yubikey-agent -setup without a config on a YubiKey
+# set up by upstream yubikey-agent: the existing P-256 key stays on the base
+# socket, and a hybrid post-quantum key is added on the same path with -pq
+# appended (for example yubikey-agent.sock-pq).
+#
+# Without a config, setup picks the first free slot (9c, 9d, 9e, then 95 down
+# to 82), leaving retired slots used by age-plugin-yubikey alone. This file
+# fixes 9c: change piv-slot if 9c is in use. On firmware 6, the hardware build
+# also places the post-quantum half in a free slot, as it does without a config.
+#
+# Differences from setup without a config: this file fails on firmware before
+# 4.3, and on firmware 6 with the software build, where setup without a config
+# keeps only the existing key. Setup saves the layout on the YubiKey, so the
+# agent needs no config afterwards; passing this file to the agent requires the
+# YubiKey to be plugged in when it starts.
+attestation: false
+
+identities:
+  - name: "" # The existing upstream key, on the base socket.
+    algorithm: ssh-classical
+    piv-slot: "9a"
+  - name: pq
+    algorithm: ssh-mldsa44-ed25519
+    piv-slot: "9c"
+    requires: ed25519 # Firmware 5.7 and later.
+  - name: pq
+    algorithm: ssh-mldsa87-p384
+    piv-slot: "9c"
+    requires: pre57 # Firmware 4.3 to 5.6.

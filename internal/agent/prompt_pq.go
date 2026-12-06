@@ -35,6 +35,32 @@ func confirmUnverifiedPre53Slots(slots []slotConfig, hasConfigFile bool) error {
 	return readUnverifiedPre53Confirmation(tty, tty, slots, hasConfigFile)
 }
 
+func confirmUpstreamUpgrade() error {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return errUpstreamUpgradeDeclined
+	}
+	defer tty.Close()
+	return readUpstreamUpgradeConfirmation(tty, tty)
+}
+
+var errUpstreamUpgradeDeclined = errors.New("post-quantum key not added; no keys were changed")
+
+func readUpstreamUpgradeConfirmation(input io.Reader, output io.Writer) error {
+	if _, err := fmt.Fprint(output, "\nYour existing key keeps its socket. Add the post-quantum key above on the same socket path with -pq appended? [y/N]: "); err != nil {
+		return err
+	}
+	answer, err := bufio.NewReaderSize(input, 64).ReadString('\n')
+	if err != nil {
+		return errUpstreamUpgradeDeclined
+	}
+	switch strings.TrimSpace(answer) {
+	case "y", "Y", "yes":
+		return nil
+	}
+	return errUpstreamUpgradeDeclined
+}
+
 func printDestructiveWarning(out io.Writer, lines ...string) error {
 	const border = "⚠️  ⚠️  ⚠️  ⚠️  ⚠️  ⚠️  ⚠️  ⚠️  " +
 		"⚠️  ⚠️  ⚠️  ⚠️  ⚠️  ⚠️  ⚠️  ⚠️  " +

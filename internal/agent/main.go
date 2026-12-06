@@ -338,6 +338,9 @@ func runAgent(socketPath string, cfg parsedConfig) {
 			logPINLockout()
 		}
 		yks.slots, err = resolveRuntimeSlots(yk, cfg)
+		if err == nil && !cfg.ExplicitSlots && upstreamUpgradeAvailable(yk) {
+			log.Printf("A post-quantum key can be added next to your existing key: run yubikey-agent -setup. It will be served on %s-pq.", socketPath)
+		}
 		if err == nil {
 			err = yks.setToken(yk)
 		}
