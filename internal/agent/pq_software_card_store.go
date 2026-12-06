@@ -553,6 +553,8 @@ func writeCardPQRecord(card pqObjectCard, managementKey, key []byte, record *pqR
 	}
 	defer clear(value)
 	entryType := cardPQEntryPlain
+	// We only encrypt the entry if the user has specified a PIN
+	// per the C2SP spec: https://github.com/C2SP/C2SP/pull/402
 	if sealed {
 		aead, err := pqGCM(key)
 		if err != nil {

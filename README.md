@@ -126,9 +126,9 @@ There are two ways to run the post-quantum half: in software on firmware before 
 
 ### Software mode
 
-This is the default build. The classical key is generated on the YubiKey, as always. The post-quantum key is a seed that setup encrypts and stores on the YubiKey, next to the classical key. After you unlock the YubiKey with your PIN, the computer reads the seed and does the post-quantum math.
+This is the default build. The classical key is generated on the YubiKey, as always. Setup stores the post-quantum seed on the YubiKey, and the computer reads it to perform post-quantum operations. For identities that require a PIN, setup encrypts the seed and the computer reads it after PIN verification. If you set `pin-policy: never` for a software-backed identity at setup, its seed is stored unencrypted and can be read without a PIN.
 
-**Only enter your PIN on a computer you trust: it could copy the post-quantum half of the key.** Keep an independent backup key in case the YubiKey is lost or reset.
+**A computer can copy the seed once it has access to it.** Only enter your PIN on a computer you trust. If you disable PIN protection, only plug the YubiKey into a computer you trust. Keep an independent backup key in case the YubiKey is lost or reset.
 
 Everything the agent needs is stored on the YubiKey, so to use it on another machine, just plug it in.
 
@@ -272,7 +272,7 @@ yubikey-agent -config config.yaml -verify-attestation pairs.txt -public-keys key
 
 `yubikey-agent` only officially supports YubiKeys set up with `yubikey-agent -setup`.
 
-`yubikey-agent -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/piv?tab=doc#YubiKey.SetMetadata). The enrollment layout and encrypted post-quantum seeds are stored in PIV data objects; `yubikey-agent -storage` shows how much space they use (firmware below 6).
+`yubikey-agent -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/piv?tab=doc#YubiKey.SetMetadata). The enrollment layout and software post-quantum seeds are stored in PIV data objects; `yubikey-agent -storage` shows how much space they use (firmware below 6).
 
 ### Alternatives
 
@@ -280,7 +280,7 @@ yubikey-agent -config config.yaml -verify-attestation pairs.txt -public-keys key
 
 Recent versions of OpenSSH [support using FIDO2 tokens directly](https://buttondown.email/cryptography-dispatches/archive/cryptography-dispatches-openssh-82-just-works/). Since those are their own key type, they require server-side support, which has only recently reached Debian and [GitHub](https://www.yubico.com/blog/github-now-supports-ssh-security-keys/).
 
-FIDO2 SSH keys by default don't require a PIN, and require a private key file, acting more like a second factor. `yubikey-agent` keys always require PINs and can be ported to a different machine simply by plugging in the YubiKey. (With recent enough tokens such as a YubiKey 5, a similar setup can be achieved by using the `verify-required` and `resident` options, after setting a FIDO2 PIN with YubiKey Manager: the private key file will still be required, but it can be regenerated from the YubiKey.)
+FIDO2 SSH keys by default don't require a PIN, and require a private key file, acting more like a second factor. `yubikey-agent` keys require a PIN by default and can be ported to a different machine simply by plugging in the YubiKey. (With recent enough tokens such as a YubiKey 5, a similar setup can be achieved by using the `verify-required` and `resident` options, after setting a YubiKey PIN with YubiKey Manager: the private key file will still be required, but it can be regenerated from the YubiKey.)
 
 #### `gpg-agent`
 
