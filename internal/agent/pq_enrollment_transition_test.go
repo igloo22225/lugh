@@ -56,7 +56,7 @@ func TestLegacySetupToConfiglessResolution(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		slots, err := preflightSetup(card.Version(), selected, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+		slots, err := preflightSetup(card.Version(), selected)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,10 +97,7 @@ func TestLegacySetupToConfiglessResolution(t *testing.T) {
 			t.Errorf("public ID changed for %s", sc.Slot)
 		}
 	}
-	additional, err := slotForSetup("9C", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	additional := slotConfig{Slot: piv.SlotSignature, Name: slotName(piv.SlotSignature), Purpose: PurposeSignature}
 	extra, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)

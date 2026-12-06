@@ -136,15 +136,12 @@ type setupSlot struct {
 }
 
 // preflightSetup resolves all selected keys before any device mutation.
-func preflightSetup(version piv.Version, slots []slotConfig, touch piv.TouchPolicy, pin piv.PINPolicy) ([]setupSlot, error) {
+func preflightSetup(version piv.Version, slots []slotConfig) ([]setupSlot, error) {
 	if version == (piv.Version{Patch: 1}) {
 		return nil, errors.New(setupMsgUnresolvedFirmware)
 	}
 	if err := rejectSplitOnNative(version, slots); err != nil {
 		return nil, err
-	}
-	if pin == 0 {
-		pin = piv.PINPolicyOnce
 	}
 	planned := make([]setupSlot, 0, len(slots))
 	seen := make(map[uint32]bool, len(slots))
@@ -165,11 +162,11 @@ func preflightSetup(version piv.Version, slots []slotConfig, touch piv.TouchPoli
 		if err != nil {
 			return nil, fmt.Errorf(setupMsgSlotError, slotDisplayName(sc), err)
 		}
-		slotPIN := pin
+		slotPIN := piv.PINPolicyOnce
 		if sc.pinPolicy != 0 {
 			slotPIN = sc.pinPolicy
 		}
-		slotTouch := touch
+		slotTouch := piv.TouchPolicyAlways
 		if sc.componentOnly() {
 			slotTouch = piv.TouchPolicyNever
 		} else if sc.touchPolicy != 0 {
@@ -207,19 +204,6 @@ func parseTouchPolicy(s string) (piv.TouchPolicy, error) {
 		return piv.TouchPolicyCached, nil
 	default:
 		return 0, fmt.Errorf(setupMsgInvalidTouchPolicy, s)
-	}
-}
-
-func touchPolicyLabel(tp piv.TouchPolicy) string {
-	switch tp {
-	case piv.TouchPolicyAlways:
-		return setupMsgTouchAlways
-	case piv.TouchPolicyNever:
-		return setupMsgTouchNever
-	case piv.TouchPolicyCached:
-		return setupMsgTouchCached
-	default:
-		return setupMsgTouchUnknown
 	}
 }
 
@@ -366,18 +350,6 @@ func isKnownFIPSModel(yk interface {
 		}
 	}
 	return false
-}
-
-func validateSetupSelection(cfg parsedConfig, selected []slotConfig) error {
-	if !cfg.ExplicitSlots || !hasSplitSlots(selected) {
-		return nil
-	}
-	for _, sc := range cfg.Slots {
-		if sc.isSplit() && !slices.Contains(selected, sc) {
-			return errors.New(setupMsgIncompleteSplitSelection)
-		}
-	}
-	return nil
 }
 
 func printSetupProviderWarnings(out io.Writer, version piv.Version, slots []slotConfig, onTokenPQ bool) {

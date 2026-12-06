@@ -48,7 +48,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	}
 	plan := func(cfg parsedConfig, state setupState) setupReconciliation {
 		t.Helper()
-		slots, err := preflightSetup(token.version, cfg.Slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+		slots, err := preflightSetup(token.version, cfg.Slots)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -357,7 +357,7 @@ func TestSetupAllClassicalSkippedWithoutMutation(t *testing.T) {
 			if tc.pub != nil {
 				card.infos[sc.Slot] = reconcileInfo(tc.pub, piv.AlgorithmEd25519)
 			}
-			selected, err := preflightSetup(tc.version, []slotConfig{sc}, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			selected, err := preflightSetup(tc.version, []slotConfig{sc})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -32,7 +32,7 @@ func enrolledHardwareSigningPair(t *testing.T) (*fixtureHardwareToken, []slotCon
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(card.version, slots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestNativeSetupDoesNotPairStandaloneKeys(t *testing.T) {
 					cert = &x509.Certificate{PublicKey: tc.public}
 					card.certs = map[piv.Slot]*x509.Certificate{slots[0].Slot: cert}
 				}
-				selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+				selected, err := preflightSetup(card.version, slots)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -149,7 +149,7 @@ func TestNativeSetupRejectsUnpinnedPQKeys(t *testing.T) {
 			}
 			card := &reconcileTestToken{serial: 3052, version: piv.Version{Major: 6},
 				infos: map[piv.Slot]piv.KeyInfo{slots[1].Slot: reconcileInfo(tc.public, tc.key)}}
-			selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			selected, err := preflightSetup(card.version, slots)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -196,7 +196,7 @@ func TestNativeSetupKeepsOnlyIntactPinnedPairs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			selected, err := preflightSetup(card.version, slots)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -359,7 +359,7 @@ func TestNativeRetryAfterFailedPublication(t *testing.T) {
 	}
 	card.writes = nil
 	generations = card.generations
-	selected, err := preflightSetup(card.version, pair, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(card.version, pair)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestNativeRetryAfterFailedPublication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		attempt, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+		attempt, err := preflightSetup(card.version, slots)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -389,7 +389,7 @@ func TestNativeRetryAfterFailedPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	card.infos[unrelated[1].Slot] = reconcileInfo(interruptedPQ, algorithmMLDSA44)
-	unrelatedSelected, err := preflightSetup(card.version, unrelated, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	unrelatedSelected, err := preflightSetup(card.version, unrelated)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestNativeRetryAfterFailedPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err = preflightSetup(card.version, resolved, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err = preflightSetup(card.version, resolved)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +551,7 @@ func TestMovingNativePQSlotFailsClosedAndRollbackWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := preflightSetup(card.version, moved, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(card.version, moved)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,7 +561,7 @@ func TestMovingNativePQSlotFailsClosedAndRollbackWorks(t *testing.T) {
 	if card.writes != 0 || !bytes.Equal(manifest, card.objects[cardManifestObject]) {
 		t.Fatal("failed move changed the card")
 	}
-	selected, err = preflightSetup(card.version, original, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err = preflightSetup(card.version, original)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -772,7 +772,7 @@ func TestNativeP384Pairs(t *testing.T) {
 	if len(slots) != 4 {
 		t.Fatalf("expected both native P-384 pairs, got %v", slots)
 	}
-	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(card.version, slots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -868,7 +868,7 @@ func TestAutomaticNativeP384PairsSurviveEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	planned, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	planned, err := preflightSetup(card.version, slots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -933,7 +933,7 @@ func TestNativeSetupReplacesSoftwareEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(card.version, slots)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -91,7 +91,7 @@ func recoveryTestPlan(t *testing.T, token *recoveryTestToken, slots []slotConfig
 	if err != nil {
 		return state, setupReconciliation{}, err
 	}
-	selected, err := preflightSetup(token.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(token.version, slots)
 	if err != nil {
 		return state, setupReconciliation{}, err
 	}

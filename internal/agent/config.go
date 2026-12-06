@@ -399,16 +399,3 @@ func slotDisplayName(sc slotConfig) string {
 	}
 	return fmt.Sprintf(msgConfigRetiredSlotName, hex)
 }
-
-func slotForSetup(name string, slots []slotConfig) (slotConfig, error) {
-	slot, ok := lookupSlot(name)
-	if !ok {
-		return slotConfig{}, fmt.Errorf(msgConfigUnknownSlot, name)
-	}
-	for _, sc := range slots {
-		if sc.Slot == slot {
-			return sc, nil
-		}
-	}
-	return slotConfig{Slot: slot, Name: slotName(slot), Purpose: PurposeSignature}, nil
-}

@@ -50,9 +50,6 @@ func Run() {
 	configPath := flag.String("config", "", cliHelpConfig)
 	resetFlag := flag.Bool("really-delete-all-piv-keys", false, cliHelpReset)
 	setupFlag := flag.Bool("setup", false, cliHelpSetup)
-	setupSlot := flag.String("slot", "", cliHelpSlot)
-	touchFlag := flag.String("touch", "always", cliHelpTouch)
-	pinPolicyFlag := flag.String("pin-policy", "once", cliHelpPINPolicy)
 	dumpFlag := flag.Bool("dump", false, cliHelpDump)
 	storageFlag := flag.Bool("storage", false, cliHelpStorage)
 	verifyPath := flag.String("verify-attestation", "", cliHelpVerify)
@@ -76,18 +73,17 @@ func Run() {
 		if *verifyPath == "" || *publicKeysPath == "" {
 			log.Fatal(cliVerifyNeedsBothPaths)
 		}
-		if *setupFlag || *dumpFlag || visited["l"] || visited["slot"] ||
-			visited["touch"] || visited["pin-policy"] || visited["really-delete-all-piv-keys"] {
+		if *setupFlag || *dumpFlag || visited["l"] || visited["really-delete-all-piv-keys"] {
 			log.Fatal(cliVerifyConflict)
 		}
 	}
 	if *setupFlag && *dumpFlag {
 		log.Fatalln(cliSetupDumpConflict)
 	}
-	if !*setupFlag && (visited["slot"] || visited["touch"] || visited["pin-policy"] || visited["really-delete-all-piv-keys"]) {
-		log.Fatalln(cliOptionsRequireSetup)
+	if !*setupFlag && visited["really-delete-all-piv-keys"] {
+		log.Fatalln(cliResetRequiresSetup)
 	}
-	if *resetFlag && (visited["config"] || visited["slot"] || visited["touch"] || visited["pin-policy"]) {
+	if *resetFlag && visited["config"] {
 		log.Fatal(cliResetConflict)
 	}
 
@@ -153,14 +149,6 @@ func Run() {
 		}
 	} else if *setupFlag {
 		log.SetFlags(0)
-		touchPolicy, err := parseTouchPolicy(*touchFlag)
-		if err != nil {
-			log.Fatalln(err)
-		}
-		pinPolicy, err := parsePINPolicy(*pinPolicyFlag)
-		if err != nil {
-			log.Fatalln(err)
-		}
 		yk := connectForSetup()
 		if isYKPINBlocked(yk) {
 			printPINLockout(os.Stderr)
@@ -169,46 +157,15 @@ func Run() {
 			os.Exit(1)
 		}
 		defer yk.Close()
-		conditional := cfg.conditional != nil
-		selected := cfg.Slots
-		if conditional || !visited["slot"] || len(cfg.AutoPQ) != 0 {
-			resolved, err := selectSetupSlots(yk, cfg)
-			if err != nil {
-				log.Fatal(err)
-			}
-			if cfg.ExplicitSlots {
-				cfg.Slots, cfg.AutoPQ = resolved, nil
-			}
-			selected = resolved
-		}
-		if visited["slot"] {
-			sc, err := slotForSetup(*setupSlot, selected)
-			if err != nil {
-				log.Fatalln(err)
-			}
-			if conditional && !slices.Contains(selected, sc) {
-				log.Fatalf(cliSlotNotConfigured, sc.Slot)
-			}
-			if sc.isPaired() {
-				var pair []slotConfig
-				for _, item := range selected {
-					if item.Slot == sc.Slot || item.Slot == sc.PairedSlot {
-						pair = append(pair, item)
-					}
-				}
-				selected = pair
-			} else {
-				selected = []slotConfig{sc}
-			}
-		}
-		if err := validateSetupSelection(cfg, selected); err != nil {
+		selected, err := selectSetupSlots(yk, cfg)
+		if err != nil {
 			log.Fatal(err)
 		}
-		plan, err := preflightSetup(yk.Version(), selected, touchPolicy, pinPolicy)
+		plan, err := preflightSetup(yk.Version(), selected)
 		if err != nil {
 			log.Fatalln(err)
 		}
-		if !cfg.ExplicitSlots && !visited["slot"] && !visited["touch"] && !visited["pin-policy"] {
+		if !cfg.ExplicitSlots {
 			for i := range plan {
 				plan[i].keepPolicy = true
 			}

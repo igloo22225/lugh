@@ -163,7 +163,7 @@ func TestIdentityAlgorithms(t *testing.T) {
 	}
 	if hardwarePQEnabled {
 		cfg := loadPlacementConfig(t, "identities:\n  - algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n    pq-slot: \"83\"\n    pin-policy: always\n    touch-policy: cached\n")
-		plan, err := preflightSetup(piv.Version{Major: 6}, cfg.Slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+		plan, err := preflightSetup(piv.Version{Major: 6}, cfg.Slots)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +286,7 @@ func TestUnifiedProvisioningProfile(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plan, err := preflightSetup(tc.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			plan, err := preflightSetup(tc.version, slots)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -347,7 +347,7 @@ func TestUnifiedProvisioningProfile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan, err := preflightSetup(version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+		plan, err := preflightSetup(version, slots)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -403,7 +403,7 @@ func TestAutomaticPQPlacement(t *testing.T) {
 						t.Fatalf("placement lost PIN or touch policy: %+v", slots)
 					}
 				}
-				plan, err := preflightSetup(version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+				plan, err := preflightSetup(version, slots)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -548,7 +548,7 @@ func TestAutomaticPQMigratesSplitEnrollment(t *testing.T) {
 			if err != nil || len(selected) != 2 || hasSplitSlots(selected) {
 				t.Fatalf("setup did not select a hardware replacement: %+v, %v", selected, err)
 			}
-			planned, err := preflightSetup(token.version, selected, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			planned, err := preflightSetup(token.version, selected)
 			if err != nil {
 				t.Fatal(err)
 			}

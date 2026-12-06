@@ -14,7 +14,7 @@ identities:
     emoji: 🔑
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "9a"             # Authentication
-    # Skip touch during setup (overrides -touch) and suppress notifications.
+    # Skip touch during setup and suppress notifications.
     # Existing keys retain their hardware touch policy.
     skip-touch: false
   - name: repositories

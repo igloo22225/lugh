@@ -118,7 +118,7 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldPlan, err := preflightSetup(token.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	oldPlan, err := preflightSetup(token.version, slots)
 	if err != nil || len(oldPlan) != 1 || oldPlan[0].Slot != piv.SlotAuthentication ||
 		oldPlan[0].Algorithm != piv.AlgorithmEC384 || !oldPlan[0].isSplit() ||
 		oldPlan[0].SignatureAlgorithm != pqwire.KeyAlgoMLDSA87P384 || oldPlan[0].Name != "" {
@@ -143,21 +143,18 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 	if _, err := selectSlots(); err == nil {
 		t.Fatal("accepted partially occupied split slots")
 	}
-	plan, err := preflightSetup(token.version, defaultSplitSlots(), piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	plan, err := preflightSetup(token.version, defaultSplitSlots())
 	if err != nil || len(plan) != 2 || plan[0].Algorithm != piv.AlgorithmEd25519 || plan[1].Algorithm != piv.AlgorithmX25519 || plan[0].TouchPolicy != piv.TouchPolicyAlways || plan[1].TouchPolicy != piv.TouchPolicyAlways {
 		t.Fatalf("split plan: %+v, %v", plan, err)
 	}
-	plan, err = preflightSetup(token.version, defaultSplitSlots(), piv.TouchPolicyNever, piv.PINPolicyNever)
+	noPolicy := defaultSplitSlots()
+	for i := range noPolicy {
+		noPolicy[i].pinPolicy = piv.PINPolicyNever
+		noPolicy[i].touchPolicy = piv.TouchPolicyNever
+	}
+	plan, err = preflightSetup(token.version, noPolicy)
 	if err != nil || len(plan) != 2 || plan[0].TouchPolicy != piv.TouchPolicyNever || plan[0].PINPolicy != piv.PINPolicyNever {
 		t.Fatalf("split no-PIN/no-touch plan: %+v, %v", plan, err)
-	}
-	defaults := defaultSplitSlots()
-	twoRoles := parsedConfig{ExplicitSlots: true, Slots: defaults}
-	if err := validateSetupSelection(twoRoles, defaults[:1]); err == nil {
-		t.Fatal("single named slot silently selected half a split enrollment")
-	}
-	if err := validateSetupSelection(twoRoles, defaults); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -415,11 +412,11 @@ func TestNativeFirmwareRejectsSplitSetupAndRuntime(t *testing.T) {
 	}
 	_, err := selectSetupForToken(token, cfg, nil)
 	check(err)
-	_, err = preflightSetup(token.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	_, err = preflightSetup(token.version, slots)
 	check(err)
 	_, err = resolveRuntimeSlots(token, cfg)
 	check(err)
-	if _, err := preflightSetup(piv.Version{Major: 5, Minor: 7}, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce); err != nil {
+	if _, err := preflightSetup(piv.Version{Major: 5, Minor: 7}, slots); err != nil {
 		t.Fatalf("older firmware software setup changed: %v", err)
 	}
 }

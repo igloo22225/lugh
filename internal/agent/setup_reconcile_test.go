@@ -177,7 +177,7 @@ func TestReconcileNativeReplacementDropsCompatibleSplitRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(card.version, slots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestReconcileCannotLeaveUnselectedSplitOnNativeFirmware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	selected, err := preflightSetup(card.version, slots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +511,7 @@ func TestReconcileLegacyP256CertificatesAndHybridFirmware(t *testing.T) {
 			sc := slotConfig{Slot: piv.SlotAuthentication, Provider: "legacy", Purpose: purpose}
 			card := &reconcileTestToken{serial: 817, version: piv.Version{Major: 4, Minor: 2},
 				certs: map[piv.Slot]*x509.Certificate{sc.Slot: {PublicKey: key.Public()}}}
-			selected, err := preflightSetup(card.version, []slotConfig{sc}, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			selected, err := preflightSetup(card.version, []slotConfig{sc})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -532,7 +532,7 @@ func TestReconcileLegacyP256CertificatesAndHybridFirmware(t *testing.T) {
 		{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384},
 		{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"},
 	} {
-		if _, err := preflightSetup(piv.Version{Major: 4, Minor: 2}, []slotConfig{sc}, piv.TouchPolicyAlways, piv.PINPolicyOnce); err == nil ||
+		if _, err := preflightSetup(piv.Version{Major: 4, Minor: 2}, []slotConfig{sc}); err == nil ||
 			!strings.Contains(err.Error(), "PQ key generation requires YubiKey firmware 4.3 or later") {
 			t.Fatalf("old hybrid firmware was accepted: %v", err)
 		}

@@ -9,22 +9,6 @@ const cliUsageIntro = `Usage of yubikey-agent:
 `
 
 const cliUsageDetails = `
-	yubikey-agent -setup -slot SLOT
-		Generate a key on a specific slot. Can be run on an already-
-		provisioned YubiKey to add a slot without wiping existing keys.
-
-	yubikey-agent -setup -touch POLICY
-		Set the touch policy for generated keys. POLICY is one of:
-		  always  - require a physical touch for every operation (default)
-		  never   - never require a touch
-		  cached  - require a touch, then cache for 15 seconds
-
-	yubikey-agent -setup -pin-policy POLICY
-		Set the PIN policy for generated keys. POLICY is one of:
-		  once    - require a PIN once per session (default)
-		  always  - require a PIN for every operation
-		  never   - never require a PIN
-
 	yubikey-agent -setup -config CONFIG
 		Provision the identities defined in the config file.
 
@@ -69,7 +53,7 @@ const cliUsageDetails = `
 	Signature          9c
 	KeyManagement      9d
 	CardAuthentication 9e
-	Retired            82-95 (hex; use the ID in config or -slot)
+	Retired            82-95 (hex; use the ID in config)
 
 `
 
@@ -78,9 +62,6 @@ const (
 	cliHelpConfig     = "agent/setup: path to YAML config file"
 	cliHelpReset      = "setup: reset the PIV applet"
 	cliHelpSetup      = "setup: configure a new YubiKey"
-	cliHelpSlot       = "setup: PIV slot to configure (Authentication, Signature, KeyManagement, CardAuthentication, or retired slot 82-95)"
-	cliHelpTouch      = `setup: touch policy for generated keys ("always", "never", or "cached")`
-	cliHelpPINPolicy  = `setup: PIN policy for generated keys ("once", "always", or "never")`
 	cliHelpDump       = "dump: show all public keys on the connected YubiKey"
 	cliHelpStorage    = "storage: show stored PIV bytes per key (firmware below 6)"
 	cliHelpVerify     = "verify: path to attestation certificate pairs"
@@ -91,12 +72,11 @@ const (
 	cliVerifyNeedsBothPaths   = "-verify-attestation and -public-keys must be used together"
 	cliVerifyConflict         = "attestation verification cannot be combined with agent, dump, or setup options"
 	cliSetupDumpConflict      = "-setup and -dump are mutually exclusive"
-	cliOptionsRequireSetup    = "-slot, -touch, -pin-policy, and -really-delete-all-piv-keys require -setup"
-	cliResetConflict          = "-really-delete-all-piv-keys cannot be combined with -config, -slot, -touch, or -pin-policy; run it alone, then run -setup"
+	cliResetRequiresSetup     = "-really-delete-all-piv-keys requires -setup"
+	cliResetConflict          = "-really-delete-all-piv-keys cannot be combined with -config; run it alone, then run -setup"
 	cliResetComplete          = "✅ PIV applet reset. Run yubikey-agent -setup to provision a new key."
 	cliConfigLoadFailed       = "Failed to load config:"
 	cliVerifyNeedsAttestation = "attestation verification requires attestation: true in the config"
-	cliSlotNotConfigured      = "slot %s is not configured for the connected YubiKey"
 )
 
 // Token and build diagnostics shared by commands.
@@ -187,7 +167,6 @@ const (
 	msgConfigDeviceCertificateRequired     = "conditional identities require the device attestation certificate"
 	msgConfigRetiredSlotName               = "Retired(%s)"
 	msgConfigNamedRetiredSlot              = "Retired(%s) / %s"
-	msgConfigUnknownSlot                   = "unknown slot name %q (use a named slot, standard hex ID 9a/9c/9d/9e, or retired slot hex ID 82-95)"
 	msgAutoPQInvalidPinnedLayout           = "invalid pinned layout: %w"
 	msgAutoPQInterruptedReservedSlot       = "interrupted native pair reserves slot %s for its PQ component"
 	msgAutoPQInterruptedAlgorithm          = "interrupted native pair for %s requires its original purpose and algorithm"
@@ -287,10 +266,6 @@ const (
 	setupMsgSlotError                   = "slot %s: %w"
 	setupMsgInvalidPINPolicy            = "invalid PIN policy %q: must be \"once\", \"always\", or \"never\""
 	setupMsgInvalidTouchPolicy          = "invalid touch policy %q: must be \"always\", \"never\", or \"cached\""
-	setupMsgTouchAlways                 = "always"
-	setupMsgTouchNever                  = "never"
-	setupMsgTouchCached                 = "cached (15s)"
-	setupMsgTouchUnknown                = "unknown"
 
 	setupMsgPINPrompt                   = "PIN: "
 	setupMsgReadPINFailed               = "Failed to read PIN:"
@@ -311,7 +286,6 @@ const (
 	setupMsgGetKeyMetadata              = "get key metadata: %w"
 	setupMsgCannotConfirmEmptySlot      = "cannot confirm an empty slot without metadata: %w"
 	setupMsgGetCertificate              = "get certificate: %w"
-	setupMsgIncompleteSplitSelection    = "selecting one slot would leave the configured split enrollment incomplete; set up all configured split roles together"
 
 	setupMsgHardwarePQWarningPrefix = "\n🧪 "
 	setupMsgHardwarePQOperations    = "🔐 The PQ private operations run on the YubiKey."
