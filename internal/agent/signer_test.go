@@ -324,6 +324,10 @@ func TestStandaloneECDHSecretValidation(t *testing.T) {
 	if _, err := standaloneECDH(agreement, peer.PublicKey()); err == nil {
 		t.Fatal("accepted a short P-256 shared secret")
 	}
+	agreement.secret = make([]byte, 32)
+	if _, err := standaloneECDH(agreement, peer.PublicKey()); err == nil {
+		t.Fatal("accepted an all-zero P-256 shared secret")
+	}
 }
 
 func TestLegacyP256CertificateSigningAndECDH(t *testing.T) {

@@ -1055,3 +1055,52 @@ func TestNativeMLKEMDecapsulationPolicies(t *testing.T) {
 		})
 	}
 }
+
+func TestExplicitNativeKEMRequiresPin(t *testing.T) {
+	kem, err := mlkem.NewDecapsulationKey768(bytes.Repeat([]byte{0x42}, mlkem.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	classical, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x51}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slots, err := (identityConfig{Algorithm: pqwire.KeyAlgoMLKEM768X25519, PIVSlot: "9d", PQSlot: "9e"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := parsedConfig{Slots: slots, ExplicitSlots: true}
+	card := &fixtureHardwareToken{
+		enrollmentTestToken: enrollmentTestToken{
+			serial:  3060,
+			version: piv.Version{Major: 6},
+			infos: map[piv.Slot]piv.KeyInfo{
+				slots[0].Slot: {PublicKey: classical.PublicKey(), Algorithm: piv.AlgorithmX25519, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyNever},
+				slots[1].Slot: {PublicKey: kem.EncapsulationKey(), Algorithm: algorithmMLKEM768, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways},
+			},
+		},
+	}
+	if _, err := resolveRuntimeSlots(card, cfg); err == nil {
+		t.Fatal("accepted unpinned explicit native KEM pair")
+	}
+	pins, err := makeEnrollmentPins(card, card.serial, slots, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEnrollmentPins(card, nil, pins, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveRuntimeSlots(card, cfg); err != nil {
+		t.Fatalf("rejected pinned explicit native KEM pair: %v", err)
+	}
+	other, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x52}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := card.infos[slots[0].Slot]
+	info.PublicKey = other.PublicKey()
+	card.infos[slots[0].Slot] = info
+	if _, err := resolveRuntimeSlots(card, cfg); err == nil {
+		t.Fatal("accepted explicit native KEM pair after key change")
+	}
+}

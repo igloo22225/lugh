@@ -177,8 +177,8 @@ func TestKEMSidecarContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, secret := range [][]byte{
-		make([]byte, 48),
 		append([]byte{0}, bytes.Repeat([]byte{1}, 47)...),
+		append(make([]byte, 47), 1),
 	} {
 		agreement := &fixedAgreement{secret: secret}
 		keys.calls = 0
@@ -187,6 +187,10 @@ func TestKEMSidecarContract(t *testing.T) {
 		if err != nil || sig == nil || sig.Format != pqwire.KeyAlgoMLKEM768P384 || !bytes.Equal(sig.Blob, want) || agreement.calls != 1 || keys.calls != 1 {
 			t.Fatalf("P-384 zero-prefixed secret was not preserved: %v", err)
 		}
+	}
+	keys.calls = 0
+	if sig, err := pqwire.DecapsulateKEM(p384Hybrid, keys, &fixedAgreement{secret: make([]byte, 48)}, p384Req); err == nil || sig != nil || keys.calls != 0 {
+		t.Fatalf("all-zero P-384 secret reached PQ or returned output: %v", err)
 	}
 	for _, size := range []int{47, 49} {
 		agreement := &fixedAgreement{secret: make([]byte, size)}

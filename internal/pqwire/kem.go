@@ -144,11 +144,9 @@ func DecapsulateKEM(pub *KEMPublicKey, pq interface{ Decapsulate([]byte) ([]byte
 	if len(classicalSecret) != secretSize {
 		return nil, fmt.Errorf("invalid %s shared secret length %d", name, len(classicalSecret))
 	}
-	if curve == ecdh.X25519() {
-		var zero [x25519Size]byte
-		if subtle.ConstantTimeCompare(classicalSecret, zero[:]) == 1 {
-			return nil, errors.New("invalid all-zero X25519 shared secret")
-		}
+	var zero [p384SharedSecretSize]byte
+	if subtle.ConstantTimeCompare(classicalSecret, zero[:secretSize]) == 1 {
+		return nil, fmt.Errorf("invalid all-zero %s shared secret", name)
 	}
 
 	pqSecret, err := pq.Decapsulate(req.ciphertext)

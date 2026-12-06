@@ -263,3 +263,49 @@ func TestCompositeP384RejectsMalformedSignatures(t *testing.T) {
 		t.Fatal("accepted signature with the wrong algorithm")
 	}
 }
+
+type corruptingSigner struct{ crypto.Signer }
+
+func (s corruptingSigner) Sign(random io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
+	sig, err := s.Signer.Sign(random, message, opts)
+	if err == nil && len(sig) > 0 {
+		sig = bytes.Clone(sig)
+		sig[0] ^= 1
+	}
+	return sig, err
+}
+
+func TestCompositeSignerRejectsFaultedOutput(t *testing.T) {
+	pq44, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{0x42}, mldsa.PrivateKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x17}, ed25519.SeedSize))
+	pub44, err := pqwire.NewCompositePublicKey(pq44.PublicKey(), ed.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	badEd, err := pqwire.NewCompositeSigner(pub44, &trackingSigner{Signer: pq44, name: "pq", calls: &calls}, corruptingSigner{ed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badEd.Sign(rand.Reader, []byte("msg")); err == nil || len(calls) != 0 {
+		t.Fatalf("corrupted Ed25519 reached PQ or succeeded: calls=%v err=%v", calls, err)
+	}
+	badPQ44, err := pqwire.NewCompositeSigner(pub44, corruptingSigner{pq44}, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badPQ44.Sign(rand.Reader, []byte("msg")); err == nil {
+		t.Fatal("accepted corrupted ML-DSA-44 signature")
+	}
+	f := newCompositeP384TestFixture(t)
+	badPQ87, err := pqwire.NewCompositeSigner(f.pub, corruptingSigner{f.pq}, f.card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badPQ87.Sign(rand.Reader, []byte("msg")); err == nil {
+		t.Fatal("accepted corrupted ML-DSA-87 signature")
+	}
+}

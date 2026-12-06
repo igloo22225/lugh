@@ -3,6 +3,7 @@ package agent
 import (
 	"crypto"
 	"crypto/ecdh"
+	"crypto/subtle"
 	"fmt"
 	"io"
 
@@ -71,6 +72,10 @@ func standaloneECDH(agreement ecdhKeyAgreement, peer *ecdh.PublicKey) (*ssh.Sign
 	defer clear(secret)
 	if len(secret) != 32 {
 		return nil, fmt.Errorf(signerInvalidSecretLength, KeyAlgoECDH256, len(secret))
+	}
+	var zero [32]byte
+	if subtle.ConstantTimeCompare(secret, zero[:]) == 1 {
+		return nil, fmt.Errorf(signerAllZeroSecret, KeyAlgoECDH256)
 	}
 	blob := ssh.Marshal(struct{ Secret []byte }{secret})
 	return &ssh.Signature{Format: KeyAlgoECDH256, Blob: blob}, nil

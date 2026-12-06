@@ -266,12 +266,18 @@ func (s *compositeSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorit
 		if len(edSig) != ed25519.SignatureSize {
 			return nil, fmt.Errorf("invalid Ed25519 signature length %d", len(edSig))
 		}
+		if !ed25519.Verify(s.pub.classical.(ed25519.PublicKey), message[:length], edSig) {
+			return nil, errors.New("invalid Ed25519 signature from signer")
+		}
 		pqSig, err := s.pq.Sign(rand, message[:length], &mldsa.Options{Context: compositeContext})
 		if err != nil {
 			return nil, fmt.Errorf("ML-DSA signing: %w", err)
 		}
 		if len(pqSig) != mldsa.MLDSA44SignatureSize {
 			return nil, fmt.Errorf("invalid ML-DSA signature length %d", len(pqSig))
+		}
+		if err := mldsa.Verify(s.pub.pq, message[:length], pqSig, &mldsa.Options{Context: compositeContext}); err != nil {
+			return nil, errors.New("invalid ML-DSA signature from signer")
 		}
 		blob := make([]byte, compositeSigSize)
 		copy(blob, pqSig)
@@ -298,6 +304,9 @@ func (s *compositeSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorit
 		}
 		if len(pqSig) != mldsa.MLDSA87SignatureSize {
 			return nil, fmt.Errorf("invalid ML-DSA signature length %d", len(pqSig))
+		}
+		if err := mldsa.Verify(s.pub.pq, message[:length], pqSig, &mldsa.Options{Context: compositeP384Context}); err != nil {
+			return nil, errors.New("invalid ML-DSA signature from signer")
 		}
 		blob := slices.Concat(pqSig, ssh.Marshal(compositeP384Scalars{r, ecdsaS}))
 		return &ssh.Signature{Format: KeyAlgoMLDSA87P384, Blob: blob}, nil

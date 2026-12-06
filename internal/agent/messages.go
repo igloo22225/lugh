@@ -564,7 +564,7 @@ const (
 	enrollmentPossibleSplitWithoutMetadata = "token has a possible split enrollment without on-card public metadata"
 	enrollmentUnresolvedFirmware           = "unresolved development firmware version 0.0.1"
 	enrollmentReadSerialFailed             = "reading token serial: %w"
-	enrollmentNativeSigningNotProvisioned  = "native signing pair %s (%s, classical slot %s) is not in the on-card enrollment; run yubikey-agent -setup with the same -config to review the diff"
+	enrollmentNativePairNotProvisioned     = "native PQ pair %s (%s, classical slot %s) is not in the on-card enrollment; run yubikey-agent -setup with the same -config to review the diff"
 	enrollmentConditionalNeedsToken        = "connect the intended YubiKey before starting with conditional identities"
 	enrollmentCheckDefaultHybridSlotFailed = "checking Authentication before default hybrid setup: %w"
 	enrollmentDefaultHybridSlotOccupied    = "Authentication (9a) is occupied; use an explicit YAML config to add ssh-mldsa87-p384 in a free slot without changing the existing key"
@@ -587,6 +587,7 @@ const (
 
 	signerUnsupportedAlgorithm = "unsupported algorithm %q for %s"
 	signerInvalidSecretLength  = "invalid %s shared secret length %d"
+	signerAllZeroSecret        = "invalid all-zero %s shared secret"
 	signerECDHKeyTypeMismatch  = "ECDH requested for %s key but private key uses %s"
 	signerPrivateKeyNoECDH     = "private key %T does not support ECDH"
 	signerNotAlgorithmSigner   = "signer for %T does not implement AlgorithmSigner"

@@ -503,13 +503,14 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 			return nil, err
 		}
 		for _, sc := range cfg.Slots {
-			if sc.Purpose != PurposeSignature || !sc.isPaired() || sc.componentOnly() {
+			if !sc.isPaired() || sc.componentOnly() {
 				continue
 			}
 			if pins != nil {
 				i := slices.IndexFunc(pins.Slots, func(p enrollmentSlot) bool {
 					return p.Slot == sc.Slot.Key && p.Pair == sc.PairedSlot.Key && p.Provider == sc.Provider &&
 						p.Purpose == sc.Purpose && p.Role == sc.PostQuantum &&
+						normalizeKEMCurve(p.KEMCurve) == normalizeKEMCurve(sc.KEMCurve) &&
 						normalizeSignatureAlgorithm(p.SignatureAlgorithm) == sc.SignatureAlgorithm
 				})
 				if i >= 0 {
@@ -519,7 +520,14 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 					continue
 				}
 			}
-			return nil, fmt.Errorf(enrollmentNativeSigningNotProvisioned, slotDisplayName(sc), sc.signatureSuite(), sc.PairedSlot)
+			suite := sc.signatureSuite()
+			if sc.Purpose == PurposeEncryption {
+				suite = pqwire.KeyAlgoMLKEM768X25519
+				if sc.KEMCurve == "p384" {
+					suite = pqwire.KeyAlgoMLKEM768P384
+				}
+			}
+			return nil, fmt.Errorf(enrollmentNativePairNotProvisioned, slotDisplayName(sc), suite, sc.PairedSlot)
 		}
 		if hasSplitSlots(slots) {
 			if pins == nil {
