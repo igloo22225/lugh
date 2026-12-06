@@ -26,8 +26,8 @@ const (
 	cardManifestMaxSlots      = 25
 	cardManifestMaxBlobs      = 50
 	cardManifestMaxShards     = 50
-	cardManifestMagic         = "filippo.io/yubikey-agent/enrollment/v1/manifest\x00"
-	cardManifestShardMagic    = "filippo.io/yubikey-agent/enrollment/v1/public\x00"
+	cardManifestMagic         = "yka.local/yubikey-agent/enrollment/v1/manifest\x00"
+	cardManifestShardMagic    = "yka.local/yubikey-agent/enrollment/v1/public\x00"
 	cardManifestPending       = byte(1)
 	cardManifestBank          = byte(2)
 	cardManifestNativeSigning = byte(4)
