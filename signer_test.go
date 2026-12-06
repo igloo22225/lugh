@@ -11,6 +11,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -24,6 +27,7 @@ type standaloneTestToken struct {
 	preparations int
 	operations   int
 	secret       []byte
+	signErr      error
 }
 
 func (*standaloneTestToken) AttestationCertificate() (*x509.Certificate, error) {
@@ -43,6 +47,10 @@ type standaloneTestPrivateKey struct{ token *standaloneTestToken }
 
 func (k *standaloneTestPrivateKey) Public() crypto.PublicKey { return &k.token.key.PublicKey }
 func (k *standaloneTestPrivateKey) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	k.token.operations++
+	if k.token.signErr != nil && k.token.operations == 1 {
+		return nil, k.token.signErr
+	}
 	return k.token.key.Sign(r, digest, opts)
 }
 func (k *standaloneTestPrivateKey) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
@@ -55,6 +63,76 @@ func (k *standaloneTestPrivateKey) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
 		return nil, err
 	}
 	return key.ECDH(peer)
+}
+
+func TestStandaloneSigningDoesNotRetryErrors(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := ssh.NewPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"authentication", piv.AuthErr{Retries: 2}},
+		{"card", errors.New("card failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slot := slotConfig{Slot: piv.SlotKeyManagement, Name: "KeyManagement", Purpose: PurposeSignature, Provider: "legacy"}
+			card := &standaloneTestToken{
+				enrollmentTestToken: &enrollmentTestToken{serial: 962, version: piv.Version{Major: 5, Minor: 4}, infos: map[piv.Slot]piv.KeyInfo{
+					slot.Slot: {Algorithm: piv.AlgorithmEC256, PublicKey: &key.PublicKey},
+				}},
+				key:     key,
+				signErr: tc.err,
+			}
+			session := &ykSession{yk: card, serial: card.serial, slots: []slotConfig{slot}}
+			a := &Agent{yks: session, slotConfig: slot}
+			sig, err := a.SignWithFlags(public, []byte("message"), 0)
+			if sig != nil || !errors.Is(err, tc.err) || card.operations != 1 {
+				t.Fatalf("signing error was lost or retried: signature=%v, operations=%d, error=%v", sig, card.operations, err)
+			}
+		})
+	}
+}
+
+func TestListenSocketPermissions(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "private")
+	socket := filepath.Join(parent, "agent.sock")
+	s := &ykSession{socketPath: socket}
+	var err error
+	func() {
+		mask := syscall.Umask(0)
+		defer syscall.Umask(mask)
+		err = s.listen(slotConfig{})
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, l := range s.listeners {
+			l.Close()
+		}
+	})
+	for _, tc := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{parent, 0700},
+		{socket, 0600},
+	} {
+		info, err := os.Stat(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != tc.mode {
+			t.Errorf("%s permissions = %04o, want %04o", tc.path, info.Mode().Perm(), tc.mode)
+		}
+	}
 }
 
 func TestStandaloneECDHAgent(t *testing.T) {

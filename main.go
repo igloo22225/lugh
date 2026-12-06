@@ -28,7 +28,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -187,7 +186,7 @@ func main() {
 		return
 	}
 
-	protectPQMemory()
+	memoryErr := protectPQMemory()
 
 	if *dumpFlag {
 		log.SetFlags(0)
@@ -279,6 +278,9 @@ func main() {
 			flag.Usage()
 			os.Exit(1)
 		}
+		if memoryErr != nil {
+			log.Printf("Warning: post-quantum secrets may be written to swap (%v). Run the agent with the systemd unit; see systemd.md.", memoryErr)
+		}
 		runAgent(*socketPath, cfg)
 	}
 }
@@ -334,6 +336,9 @@ func validateSlotPurposes(yk runtimeToken, slots []slotConfig) error {
 }
 
 func runAgent(socketPath string, cfg parsedConfig) {
+	// Restrict socket permissions from the moment they are created.
+	syscall.Umask(0077)
+
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
 		log.Println("Running multiple instances is likely to lead to conflicts.")
@@ -402,7 +407,7 @@ func (s *ykSession) listen(sc slotConfig) error {
 			return fmt.Errorf("failed to remove old agent socket: %w", err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(agentSocketPath), 0777); err != nil {
+	if err := os.MkdirAll(filepath.Dir(agentSocketPath), 0700); err != nil {
 		return fmt.Errorf("failed to create UNIX socket folder: %w", err)
 	}
 	l, err := net.Listen("unix", agentSocketPath)
@@ -900,19 +905,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		}
 		return pivSigner.ecdhPeer(peer)
 	}
-	if _, ok := pk.(*compositePublicKey); ok {
-		// A failed half must not repeat a completed touch/signature operation.
-		return s.SignWithAlgorithm(rand.Reader, data, alg)
-	}
-
-	var signature *ssh.Signature
-	for {
-		signature, err = s.SignWithAlgorithm(rand.Reader, data, alg)
-		if err == nil || strings.Contains(err.Error(), "cancelled") || strings.Contains(err.Error(), "exit status 1") {
-			break
-		}
-	}
-	return signature, err
+	return s.SignWithAlgorithm(rand.Reader, data, alg)
 }
 
 // standaloneSignAlgorithm rejects ambiguous flags, wrong key types and malformed

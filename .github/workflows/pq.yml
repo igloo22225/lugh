@@ -24,3 +24,25 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev
       - run: make hardware
       - run: go run ./contrib/piv-object-overlay -hardware test -race ./... github.com/go-piv/piv-go/v2/piv
+
+  macos-software:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+      - run: make
+      - run: codesign -dv yubikey-agent 2>&1 | grep -F 'flags=0x10002(adhoc,runtime)'
+      - run: go run ./contrib/piv-object-overlay test ./...
+
+  macos-hardware:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+      - run: make hardware
+      - run: codesign -dv yubikey-agent 2>&1 | grep -F 'flags=0x10002(adhoc,runtime)'
+      - run: go run ./contrib/piv-object-overlay -hardware test ./...

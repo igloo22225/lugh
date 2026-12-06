@@ -16,6 +16,7 @@ SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 NoNewPrivileges=yes
+MemorySwapMax=0
 KeyringMode=private
 UMask=0177
 RuntimeDirectory=yubikey-agent

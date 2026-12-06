@@ -294,6 +294,7 @@ func touchPolicyLabel(tp piv.TouchPolicy) string {
 func retrieveManagementKey(yk *piv.YubiKey) []byte {
 	fmt.Print("PIN: ")
 	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
+	defer clear(pin)
 	fmt.Print("\n")
 	if err != nil {
 		log.Fatalln("Failed to read PIN:", err)

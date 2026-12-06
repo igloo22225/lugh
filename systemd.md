@@ -43,6 +43,20 @@ Finally, add the following line to your shell profile and restart it.
 export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/yubikey-agent/yubikey-agent.sock"
 ```
 
+### Keeping keys out of swap
+
+The unit sets `MemorySwapMax=0` to prevent the agent's memory from being
+swapped out. This requires cgroup v2 with the memory controller delegated to
+user services, as on current systemd installations. Without those prerequisites,
+the setting may have no effect.
+
+If swap is active and the agent is not protected by a zero cgroup swap limit,
+it logs a warning at startup in agent mode, including when run outside the
+unit. This check reflects the state at startup; it does not monitor later changes.
+
+This setting does not protect a hibernation image. Use encrypted swap or
+disable hibernation.
+
 ### WSL only: allow PowerShell interop
 
 If PIN or touch prompts work when the agent runs interactively but fail under the user service, the unit's socket restrictions are stopping it from launching Windows PowerShell. Run `systemctl --user edit yubikey-agent.service`, add the lines below, and restart the service. Leave the restriction in place on native Linux.

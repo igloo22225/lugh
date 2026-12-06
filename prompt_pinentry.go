@@ -108,6 +108,7 @@ else
 	psCmd = fmt.Sprintf(psCmd, serial, retries)
 	cmd := wslGeneratePowershellCmd(powershell, psCmd)
 	pin, err := cmd.Output()
+	defer clear(pin)
 	if err != nil {
 		return "", err
 	}

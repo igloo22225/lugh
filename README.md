@@ -90,7 +90,7 @@ You need Go 1.27.3 and, on Linux, the PC/SC headers (`libpcsclite-dev` on Debian
 make
 ```
 
-This builds `./yubikey-agent`. Use `make` rather than `go build`: it adds a small file with PIV data-object support to a temporary copy of the pinned `piv-go` (see [contrib/piv-object-overlay](contrib/piv-object-overlay)), without touching `go.mod` or your module cache. This temporary workaround avoids maintaining a `piv-go` fork until upstream supports arbitrary PIV data objects and native PQ. A plain `go build` produces an agent that can't read or write post-quantum enrollments. Run the tests the same way.
+This builds `./yubikey-agent`. Use `make` rather than `go build`: it adds a small file with PIV data-object support to a temporary copy of the pinned `piv-go` (see [contrib/piv-object-overlay](contrib/piv-object-overlay)), without touching `go.mod` or your module cache. This temporary workaround avoids maintaining a `piv-go` fork until upstream supports arbitrary PIV data objects and native PQ. A plain `go build` produces an agent that can't read or write post-quantum enrollments. On macOS, `make` also re-signs the binary with the hardened runtime (`codesign --force --sign - --options runtime yubikey-agent`) to stop other processes from attaching or reading its memory; sign the same way if you build it another way. Run the tests the same way.
 
 ```
 go run ./contrib/piv-object-overlay test ./...

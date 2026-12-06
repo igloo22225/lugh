@@ -40,6 +40,7 @@ func getPIN(serial uint32, retries int) (string, error) {
 	c := exec.Command("osascript", "-s", "se", "-l", "JavaScript")
 	c.Stdin = script
 	out, err := c.Output()
+	defer clear(out)
 	if err != nil {
 		return "", fmt.Errorf("failed to execute osascript: %v", err)
 	}

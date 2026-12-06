@@ -3,9 +3,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build !linux
+//go:build !unix
 
 package main
 
-// There is no portable equivalent of Linux's dump protection.
-func protectPQMemory() {}
+// There is no portable core dump protection on non-Unix systems.
+func protectPQMemory() error { return nil }
