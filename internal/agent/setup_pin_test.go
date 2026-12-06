@@ -50,3 +50,21 @@ func TestSetupRerunAfterPINChange(t *testing.T) {
 		t.Fatalf("rerun did not use the current PIN: %q, %v", token.pin, err)
 	}
 }
+
+type blockedPINChangeToken struct{ calls int }
+
+func (t *blockedPINChangeToken) SetPIN(_, _ string) error {
+	t.calls++
+	return piv.AuthErr{Retries: 0}
+}
+
+func TestSetDefaultPINDoesNotPromptAfterLockout(t *testing.T) {
+	card := &blockedPINChangeToken{}
+	err := setDefaultPIN(card, "234567", func() ([]byte, error) {
+		t.Fatal("prompted for current PIN after lockout")
+		return nil, nil
+	})
+	if !isPINBlocked(err) || card.calls != 1 {
+		t.Fatalf("expected one failed attempt and a lockout error: calls=%d, error=%v", card.calls, err)
+	}
+}

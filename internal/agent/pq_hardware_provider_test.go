@@ -758,17 +758,20 @@ func TestNativeP384Pairs(t *testing.T) {
 		enrollmentTestToken: enrollmentTestToken{serial: 3018, version: piv.Version{Major: 6}, infos: make(map[piv.Slot]piv.KeyInfo)},
 		private:             make(map[piv.Slot]crypto.PrivateKey),
 	}
-	cfg, err := loadConfig("testdata/config_test_hardware.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := loadPlacementConfig(t, `identities:
+  - name: native-sign-p384
+    algorithm: ssh-mldsa87-p384
+    piv-slot: "8a"
+    pq-slot: "8b"
+  - name: native-kem-p384
+    algorithm: mlkem768p384
+    piv-slot: "8c"
+    pq-slot: "91"
+`)
 	slots, err := selectSetupForToken(card, cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	slots = slices.DeleteFunc(slots, func(sc slotConfig) bool {
-		return sc.KEMCurve != "p384" && sc.SignatureAlgorithm != pqwire.KeyAlgoMLDSA87P384
-	})
 	if len(slots) != 4 {
 		t.Fatalf("expected both native P-384 pairs, got %v", slots)
 	}

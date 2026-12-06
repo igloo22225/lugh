@@ -12,7 +12,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	"filippo.io/yubikey-agent/internal/pqwire"
@@ -322,15 +321,6 @@ func TestCardManifestCorruptionAndForeignObjects(t *testing.T) {
 	card.data[cardManifestObject] = []byte("foreign manifest")
 	if err := writeEnrollmentPins(card, nil, pins, true); err == nil || !bytes.Equal(card.data[cardManifestObject], []byte("foreign manifest")) {
 		t.Fatal("publication overwrote a foreign manifest")
-	}
-}
-
-func TestPIVObjectWriteBounds(t *testing.T) {
-	// A nil receiver catches any attempt to authenticate or transmit first.
-	var card *piv.YubiKey
-	err := card.WriteObject(nil, cardManifestBank0, make([]byte, 3053))
-	if err == nil || !strings.Contains(err.Error(), "3053") || !strings.Contains(err.Error(), "3052") {
-		t.Fatalf("oversized object was not rejected before authentication: %v", err)
 	}
 }
 

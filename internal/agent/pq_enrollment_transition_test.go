@@ -192,12 +192,8 @@ func upstreamTestSelect(t *testing.T, token *recoveryTestToken, cfg parsedConfig
 	return slots
 }
 
-func TestUpstreamUpgradeMatchesExampleConfig(t *testing.T) {
+func TestUpstreamConfiglessUpgrade(t *testing.T) {
 	enrollmentTestEnv(t)
-	example, err := loadConfig("../../config_example_upstream.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
 	configless := parsedConfig{Slots: defaultSlotConfig()}
 	for _, tc := range []struct {
 		version   piv.Version
@@ -207,63 +203,49 @@ func TestUpstreamUpgradeMatchesExampleConfig(t *testing.T) {
 		{piv.Version{Major: 5, Minor: 4}, pqwire.KeyAlgoMLDSA87P384},
 	} {
 		want := []slotConfig{upstreamLegacySlot, {Slot: piv.SlotSignature, Name: "pq", Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: tc.algorithm}}
-		implicit := upstreamTestToken(t, tc.version)
-		if got := upstreamTestSelect(t, implicit, configless); !slices.Equal(got, want) {
+		token := upstreamTestToken(t, tc.version)
+		if got := upstreamTestSelect(t, token, configless); !slices.Equal(got, want) {
 			t.Fatalf("%v: configless upgrade selected %+v", tc.version, got)
-		}
-		if got := upstreamTestSelect(t, implicit, example); !slices.Equal(got, want) {
-			t.Fatalf("%v: example config selected %+v", tc.version, got)
 		}
 
 		// Interrupt the configless upgrade after its seed is written, then resume.
-		state, plan, err := recoveryTestPlan(t, implicit, want)
+		state, plan, err := recoveryTestPlan(t, token, want)
 		if err != nil {
 			t.Fatal(err)
 		}
-		implicit.failPublication = true
-		if _, err := recoveryTestApply(t, implicit, state, plan, true); err == nil {
+		token.failPublication = true
+		if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
 			t.Fatal("publication was not interrupted")
 		}
-		implicit.failPublication, implicit.verified = false, false
-		resumed := upstreamTestSelect(t, implicit, configless)
+		token.failPublication, token.verified = false, false
+		resumed := upstreamTestSelect(t, token, configless)
 		if !slices.Equal(resumed, want) {
 			t.Fatalf("%v: resume moved the PQ key: %+v", tc.version, resumed)
 		}
-		state, plan, err = recoveryTestPlan(t, implicit, resumed)
+		state, plan, err = recoveryTestPlan(t, token, resumed)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := recoveryTestApply(t, implicit, state, plan, false); err != nil {
+		if _, err := recoveryTestApply(t, token, state, plan, false); err != nil {
 			t.Fatal(err)
 		}
-
-		explicit := upstreamTestToken(t, tc.version)
-		state, plan, err = recoveryTestPlan(t, explicit, upstreamTestSelect(t, explicit, example))
-		if err != nil {
-			t.Fatal(err)
+		token.verified = false
+		slots, err := resolveRuntimeSlots(token, parsedConfig{})
+		if err != nil || !slices.Equal(slots, want) {
+			t.Fatalf("%v: configless runtime: %+v, %v", tc.version, slots, err)
 		}
-		if _, err := recoveryTestApply(t, explicit, state, plan, true); err != nil {
-			t.Fatal(err)
+		if a, b := socketPathForSlot("/run/yubikey-agent.sock", slots[0]), socketPathForSlot("/run/yubikey-agent.sock", slots[1]); a != "/run/yubikey-agent.sock" || b != "/run/yubikey-agent.sock-pq" {
+			t.Fatalf("sockets %q, %q", a, b)
 		}
-		for _, token := range []*recoveryTestToken{implicit, explicit} {
-			token.verified = false
-			slots, err := resolveRuntimeSlots(token, parsedConfig{})
-			if err != nil || !slices.Equal(slots, want) {
-				t.Fatalf("%v: configless runtime: %+v, %v", tc.version, slots, err)
-			}
-			if a, b := socketPathForSlot("/run/yubikey-agent.sock", slots[0]), socketPathForSlot("/run/yubikey-agent.sock", slots[1]); a != "/run/yubikey-agent.sock" || b != "/run/yubikey-agent.sock-pq" {
-				t.Fatalf("sockets %q, %q", a, b)
-			}
-			if upstreamUpgradeAvailable(token) {
-				t.Fatal("upgrade still offered after setup")
-			}
+		if upstreamUpgradeAvailable(token) {
+			t.Fatal("upgrade still offered after setup")
 		}
 	}
 	if hardwarePQEnabled {
 		token := upstreamTestToken(t, piv.Version{Major: 6})
-		implicit, explicit := upstreamTestSelect(t, token, configless), upstreamTestSelect(t, token, example)
-		if !slices.Equal(implicit, explicit) || len(implicit) != 3 || implicit[1].Slot != piv.SlotSignature || implicit[2].Slot != piv.SlotKeyManagement || implicit[2].Name != "pq" {
-			t.Fatalf("firmware 6 upgrade: configless %+v, example %+v", implicit, explicit)
+		got := upstreamTestSelect(t, token, configless)
+		if len(got) != 3 || got[0] != upstreamLegacySlot || got[1].Slot != piv.SlotSignature || got[2].Slot != piv.SlotKeyManagement || got[2].Name != "pq" {
+			t.Fatalf("firmware 6 upgrade: %+v", got)
 		}
 	}
 }

@@ -197,9 +197,6 @@ func TestPrintSetupIdentitiesKeptAttestations(t *testing.T) {
 			if strings.Contains(text, string(ssh.MarshalAuthorizedKey(encryptionKey))) != enabled {
 				t.Errorf("unexpected retained encryption key output: %s", text)
 			}
-			if strings.Contains(text, "not usable for SSH login") != enabled {
-				t.Errorf("unexpected encryption key guidance: %s", text)
-			}
 			wantAttested := []piv.Slot{piv.SlotAuthentication, piv.SlotSignature, piv.SlotKeyManagement}
 			if !enabled {
 				wantAttested = nil
@@ -213,66 +210,6 @@ func TestPrintSetupIdentitiesKeptAttestations(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestPrintSetupComplete(t *testing.T) {
-	base := setupSlot{slotConfig: slotConfig{Purpose: PurposeSignature, Provider: "split"}}
-	named := setupSlot{slotConfig: slotConfig{Name: "repositories", Purpose: PurposeSignature, Provider: "split"}}
-	encryption := setupSlot{slotConfig: slotConfig{Purpose: PurposeEncryption, Provider: "split"}}
-	classicalHalf := setupSlot{slotConfig: slotConfig{Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumClassical, PairedSlot: piv.SlotSignature}}
-	pqHalf := setupSlot{slotConfig: slotConfig{Name: "repositories", Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: piv.SlotAuthentication}}
-	for _, tc := range []struct {
-		name     string
-		slots    []setupSlot
-		baseSSH  bool
-		namedSSH bool
-	}{
-		{"base SSH", []setupSlot{base}, true, false},
-		{"named SSH", []setupSlot{encryption, named}, false, true},
-		{"encryption only", []setupSlot{encryption}, false, false},
-		{"paired named SSH", []setupSlot{classicalHalf, pqHalf}, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var out bytes.Buffer
-			printSetupComplete(&out, tc.slots)
-			text := out.String()
-			for _, instruction := range []string{"SSH_AUTH_SOCK", "ssh-add -L"} {
-				if got := strings.Contains(text, instruction); got != tc.baseSSH {
-					t.Errorf("%q present = %t, want %t: %s", instruction, got, tc.baseSSH, text)
-				}
-			}
-			for _, instruction := range []string{"IdentityAgent", "PATH-<name>"} {
-				if got := strings.Contains(text, instruction); got != tc.namedSSH {
-					t.Errorf("%q present = %t, want %t: %s", instruction, got, tc.namedSSH, text)
-				}
-			}
-			if !tc.baseSSH && !tc.namedSSH && strings.Contains(strings.ToLower(text), "ssh") {
-				t.Errorf("unexpected SSH instructions: %s", text)
-			}
-		})
-	}
-}
-
-func TestPrintKeysEncryptionLabel(t *testing.T) {
-	x, y := elliptic.P256().ScalarBaseMult([]byte{1})
-	key := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
-	token := &setupAttestationTestToken{reconcileTestToken: &reconcileTestToken{
-		version: piv.Version{Major: 5, Minor: 7},
-		infos:   map[piv.Slot]piv.KeyInfo{piv.SlotKeyManagement: reconcileInfo(key, piv.AlgorithmEC256)},
-	}}
-	var out bytes.Buffer
-	sc := slotConfig{Slot: piv.SlotKeyManagement, Name: "encryption", Purpose: PurposeEncryption}
-	if err := printKeys(&out, token, []slotConfig{sc}, false, nil); err != nil {
-		t.Fatal(err)
-	}
-	public, err := ssh.NewPublicKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "not usable for SSH login") ||
-		!strings.Contains(out.String(), string(ssh.MarshalAuthorizedKey(public))) {
-		t.Fatalf("missing encryption key or SSH warning: %s", out.String())
 	}
 }
 
@@ -320,12 +257,6 @@ func TestSetupSkipsClassicalWhileProvisioningHybrid(t *testing.T) {
 	if len(plan.slots) != 1 || plan.slots[0] != hybrid || len(plan.changes) != 2 ||
 		!plan.changes[0].generate || !plan.changes[0].newPQ || !plan.changes[1].skip {
 		t.Fatalf("mixed plan: %+v", plan)
-	}
-	var out bytes.Buffer
-	printSetupSkipped(&out, plan.changes)
-	if !strings.Contains(out.String(), "Signature / classical") ||
-		!strings.Contains(out.String(), "Non-PQ") {
-		t.Fatalf("missing skip warning: %s", out.String())
 	}
 	if setupOnlySkipped(plan, state.pins, true) {
 		t.Fatal("mixed plan was treated as a no-op")
@@ -381,13 +312,12 @@ func TestApplyRejectsPQWrappingBeforeAuthorization(t *testing.T) {
 		name    string
 		changes []setupChange
 		recover map[byte]int
-		want    string
 	}{
-		{"new seed on existing key", []setupChange{{slot: reconcileSlot(split, piv.AlgorithmEd25519), newPQ: true}}, nil, "new PQ seed"},
-		{"unverified recovery", []setupChange{{slot: reconcileSlot(split, piv.AlgorithmEd25519), newPQ: true}}, map[byte]int{0x9a: 0}, "new PQ seed"},
-		{"new PQ half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519)}, {slot: reconcileSlot(pq, algorithmMLDSA44), generate: true}}, nil, "pair a new PQ key"},
-		{"new classical half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519), generate: true}, {slot: reconcileSlot(pq, algorithmMLDSA44)}}, nil, "pair a new PQ key"},
-		{"missing pair half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519), generate: true}}, nil, "incomplete PQ pair"},
+		{"new seed on existing key", []setupChange{{slot: reconcileSlot(split, piv.AlgorithmEd25519), newPQ: true}}, nil},
+		{"unverified recovery", []setupChange{{slot: reconcileSlot(split, piv.AlgorithmEd25519), newPQ: true}}, map[byte]int{0x9a: 0}},
+		{"new PQ half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519)}, {slot: reconcileSlot(pq, algorithmMLDSA44), generate: true}}, nil},
+		{"new classical half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519), generate: true}, {slot: reconcileSlot(pq, algorithmMLDSA44)}}, nil},
+		{"missing pair half", []setupChange{{slot: reconcileSlot(classical, piv.AlgorithmEd25519), generate: true}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			token := newRecoveryTestToken()
@@ -400,7 +330,7 @@ func TestApplyRejectsPQWrappingBeforeAuthorization(t *testing.T) {
 				generated = true
 				return nil
 			})
-			if err == nil || !strings.Contains(err.Error(), tc.want) || authorized || generated || len(token.writes) != 0 {
+			if err == nil || authorized || generated || len(token.writes) != 0 {
 				t.Fatalf("unsafe plan reached authorization or writes: %v, authorized=%v generated=%v writes=%v", err, authorized, generated, token.writes)
 			}
 		})

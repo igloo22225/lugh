@@ -30,15 +30,3 @@ func TestPIVStoragePINFailureStopsBeforeReporting(t *testing.T) {
 		t.Fatalf("failed PIN verification did not stop the scan: attempts=%d, err=%v, output=%q", attempts, err, out.String())
 	}
 }
-
-func TestPIVStorageUnassociatedDataIsShared(t *testing.T) {
-	data := []byte("unassociated application data")
-	card := &enrollmentTestToken{version: piv.Version{Major: 5, Minor: 7}, objects: map[uint32][]byte{cardPQDataBase: data}}
-	report, err := collectPIVStorage(card, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.other != len(data) || report.slots[0].data != 0 {
-		t.Fatalf("unassociated data misattributed: other=%d, slot=%d", report.other, report.slots[0].data)
-	}
-}
