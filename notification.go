@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,22 +71,33 @@ func (n *notificationState) remove() {
 	}
 }
 
-func showNotification() error {
-	return touchNotification.show(startTouchNotification)
+func touchNotificationMessage(sc slotConfig) string {
+	label := slotDisplayName(sc)
+	if sc.Emoji != "" {
+		label = sc.Emoji + " " + label
+	}
+	return fmt.Sprintf("Please touch your YubiKey for %s.", label)
 }
 
-func startTouchNotification() (func(), error) {
+func showNotification(sc slotConfig) error {
+	return touchNotification.show(func() (func(), error) {
+		return startTouchNotification(sc)
+	})
+}
+
+func startTouchNotification(sc slotConfig) (func(), error) {
 	const title = "YubiKey-Agent touch requested"
-	const message = "Please touch your YubiKey now."
+	message := touchNotificationMessage(sc)
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		var args []string
+		script := "on run argv\n"
 		if !quietNotify {
-			args = append(args, "-e", "beep")
+			script += "beep\n"
 		}
-		dialog := fmt.Sprintf(`display dialog "%s" buttons "This alert will automatically clear itself." with title "%s"`, message, title)
-		cmd = exec.Command("osascript", append(args, "-e", dialog)...)
+		script += `display dialog (item 1 of argv) buttons "This alert will automatically clear itself." with title (item 2 of argv)
+end run`
+		cmd = exec.Command("osascript", "-e", script, "--", message, title)
 	case "linux":
 		powershell, err := exec.LookPath(wslPathToPowershell)
 		if err != nil {
@@ -93,8 +105,8 @@ func startTouchNotification() (func(), error) {
 		}
 		const popup = `$wshShell = New-Object -ComObject WScript.Shell
 $options = 0x0 + 0x30 + 0x1000 # OK button + exclamation icon + always-on-top
-$wshShell.Popup("%s", 0, "%s", $options)`
-		cmd = wslGeneratePowershellCmd(powershell, fmt.Sprintf(popup, message, title))
+$wshShell.Popup(%s, 0, %s, $options)`
+		cmd = wslGeneratePowershellCmd(powershell, fmt.Sprintf(popup, powershellLiteral(message), powershellLiteral(title)))
 	default:
 		return nil, fmt.Errorf("touch notifications are unsupported on %s", runtime.GOOS)
 	}
@@ -105,6 +117,14 @@ $wshShell.Popup("%s", 0, "%s", $options)`
 		_ = cmd.Process.Signal(os.Interrupt)
 		_ = cmd.Wait()
 	}, nil
+}
+
+func powershellLiteral(s string) string {
+	// PowerShell recognizes curly single quotes as string delimiters, too.
+	for _, quote := range []string{"'", "‘", "’", "‚", "‛"} {
+		s = strings.ReplaceAll(s, quote, quote+quote)
+	}
+	return "'" + s + "'"
 }
 
 func startDesktopNotification(title, message string) (func(), error) {

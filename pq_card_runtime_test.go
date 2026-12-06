@@ -148,7 +148,7 @@ func testCardPQPolicy(t *testing.T, pin piv.PINPolicy, touch piv.TouchPolicy) {
 		t.Fatal(err)
 	}
 	s := &ykSession{slots: saved, connect: func() (agentToken, error) { return card, nil },
-		notify: func() error { return nil },
+		notify: func(slotConfig) error { return nil },
 	}
 	pinPrompts := 0
 	s.pinPrompt = func(uint32, int) (string, error) { pinPrompts++; return "123456", nil }

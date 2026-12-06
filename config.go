@@ -53,6 +53,7 @@ func lookupSlot(name string) (piv.Slot, bool) {
 type slotConfig struct {
 	Slot               piv.Slot
 	Name               string
+	Emoji              string
 	Purpose            SlotPurpose
 	SkipTouch          bool
 	pinPolicy          piv.PINPolicy
@@ -89,6 +90,7 @@ type configFile struct {
 
 type identityConfig struct {
 	Name        *string `yaml:"name"`
+	Emoji       string  `yaml:"emoji,omitempty"`
 	Algorithm   string  `yaml:"algorithm"`
 	PIVSlot     string  `yaml:"piv-slot"`
 	PQSlot      string  `yaml:"pq-slot"`
@@ -107,6 +109,14 @@ type parsedConfig struct {
 }
 
 func (id identityConfig) slots() ([]slotConfig, error) {
+	if len(id.Emoji) > 32 {
+		return nil, errors.New("emoji must be at most 32 bytes")
+	}
+	for _, r := range id.Emoji {
+		if r < 0x20 || r == 0x7f {
+			return nil, errors.New("emoji must not contain ASCII control characters")
+		}
+	}
 	sc := slotConfig{Purpose: PurposeSignature, Provider: "legacy", SkipTouch: id.SkipTouch}
 	if id.PINPolicy != "" {
 		var err error
@@ -179,6 +189,7 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 	default:
 		sc.Name = slotName(sc.Slot)
 	}
+	sc.Emoji = id.Emoji
 	if pqSlot.Key != 0 && pqSlot != sc.Slot {
 		classical := slotConfig{Slot: sc.Slot, Purpose: sc.Purpose, Provider: "hardware", PostQuantum: PostQuantumClassical,
 			PairedSlot: pqSlot, KEMCurve: sc.KEMCurve, SignatureAlgorithm: sc.SignatureAlgorithm, pinPolicy: sc.pinPolicy}

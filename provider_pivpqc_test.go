@@ -817,7 +817,7 @@ func TestNativeP384Pairs(t *testing.T) {
 		t.Fatalf("native setup must not initialize software PQ storage: %v", err)
 	}
 	resolved, err := resolveRuntimeSlots(card, parsedConfig{})
-	if err != nil || !slices.Equal(resolved, slots) {
+	if err != nil || !samePinnedLayout(resolved, slots) {
 		t.Fatalf("native P-384 layout did not survive publication: %v, %v", resolved, err)
 	}
 	session := &ykSession{slots: resolved, connect: func() (agentToken, error) { return card, nil }}
@@ -909,7 +909,7 @@ func TestAutomaticNativeP384PairsSurviveEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolved, err := resolveRuntimeSlots(card, cfg)
-	if err != nil || !slices.Equal(resolved, slots) {
+	if err != nil || !samePinnedLayout(resolved, slots) {
 		t.Fatalf("automatic P-384 pairs did not survive enrollment: %+v, %v", resolved, err)
 	}
 }
@@ -981,7 +981,7 @@ func TestNativeSetupReplacesSoftwareEnrollment(t *testing.T) {
 		t.Fatal("old software PQ seed remained")
 	}
 	resolved, err := resolveRuntimeSlots(card, parsedConfig{})
-	if err != nil || !slices.Equal(resolved, slots) || hasSplitSlots(resolved) {
+	if err != nil || !samePinnedLayout(resolved, slots) || hasSplitSlots(resolved) {
 		t.Fatalf("replacement did not bind as a hardware pair: %+v, %v", resolved, err)
 	}
 }

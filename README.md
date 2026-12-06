@@ -182,6 +182,8 @@ identities:
 
 Each identity gets its own socket: with `-l /opt/homebrew/var/run/yubikey-agent` and `name: main`, the socket is `/opt/homebrew/var/run/yubikey-agent-main`. `name: ""` uses the path itself, and omitting `name` uses the slot name (`Authentication`, `Signature`, ...). See [config_example.yaml](config_example.yaml).
 
+An optional `emoji: 🔑` on an identity appears in its touch popup to help distinguish keys. Emoji are read from the config, so pass `-config` to the agent to see them.
+
 Setup saves the layout on the YubiKey, so the agent works without the config file after that. To add identities, rerun `yubikey-agent -setup -config ...`: it shows what will change, keeps existing enrolled identities that match the config, and keeps everything not in the config. If a key really has to be replaced, it says so and asks you to type a confirmation. Check your SSH authorized keys and anything encrypted to that key first.
 
 Default setup leaves the retired slots alone, since age-plugin-yubikey uses them. Automatic hardware PQ placement prefers standard slots and only uses unused retired slots (from `95` down to `82`) when no standard slot is free.

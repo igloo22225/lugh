@@ -141,7 +141,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 			resolved = make([]slotConfig, 0, len(cfg.Slots)+len(cfg.AutoPQ))
 		}
 		resolved = append(resolved, cfg.Slots[next:i]...)
-		pq.Name = base.Name
+		pq.Name, pq.Emoji = base.Name, base.Emoji
 		pq.pinPolicy, pq.touchPolicy, pq.SkipTouch = base.pinPolicy, base.touchPolicy, base.SkipTouch
 		pq.SignatureAlgorithm, pq.KEMCurve = base.SignatureAlgorithm, base.KEMCurve
 		resolved = append(resolved, slotConfig{Slot: base.Slot, Purpose: base.Purpose, Provider: pq.Provider, PostQuantum: PostQuantumClassical, PairedSlot: pq.Slot, KEMCurve: base.KEMCurve, SignatureAlgorithm: base.SignatureAlgorithm, pinPolicy: base.pinPolicy})

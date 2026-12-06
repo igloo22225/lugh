@@ -92,9 +92,9 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 	printSetupProviderWarnings(os.Stdout, version, plan.slots, hardwarePQ ||
 		slices.ContainsFunc(plan.slots, func(sc slotConfig) bool { return sc.isPaired() || sc.Provider == "hardware" }))
 	if !mutates && s.pins != nil && !s.pins.Pending {
-		if old, err := s.pins.configs(); err == nil && slices.Equal(old, plan.slots) {
+		if old, err := s.pins.configs(); err == nil && samePinnedLayout(old, plan.slots) {
 			fmt.Println("✅ Setup is already complete; no keys or enrollment metadata changed.")
-			return printKeptSSHKeys(os.Stdout, plan.changes)
+			return printSetupIdentities(os.Stdout, yk, s.store, plan.changes, cfg.Attestation)
 		}
 	}
 	printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
@@ -147,10 +147,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		}
 		done = append(done, kept)
 	}
-	hasPQKeys := slices.ContainsFunc(plan.slots, func(sc slotConfig) bool {
-		return sc.isSplit() || sc.isPaired() || sc.PostQuantum == PostQuantumPQ
-	})
-	printSetupComplete(os.Stdout, done, hasPQKeys)
+	printSetupComplete(os.Stdout, done)
 	return nil
 }
 func printSetupSkipped(out io.Writer, changes []setupChange) {
@@ -172,7 +169,14 @@ func setupOnlySkipped(plan setupReconciliation, pins *enrollmentPins, mutates bo
 		return false
 	}
 	old, err := pins.configs()
-	return err == nil && slices.Equal(old, plan.slots)
+	return err == nil && samePinnedLayout(old, plan.slots)
+}
+
+func samePinnedLayout(a, b []slotConfig) bool {
+	return slices.EqualFunc(a, b, func(a, b slotConfig) bool {
+		a.Emoji, b.Emoji = "", ""
+		return a == b
+	})
 }
 
 func printSetupIdentities(out io.Writer, yk attestationToken, index *pqIndex, changes []setupChange, attestation bool) error {
@@ -198,7 +202,7 @@ func printSetupIdentities(out io.Writer, yk attestationToken, index *pqIndex, ch
 			return err
 		}
 	}
-	return printKeptSSHKeys(out, changes)
+	return printKeptSSHKeys(out, yk, changes, attestation)
 }
 
 func printSetupChanges(out io.Writer, changes []setupChange, pins *enrollmentPins, hasConfigFile bool) {
@@ -281,18 +285,30 @@ func printSetupChange(out io.Writer, change *setupChange, hasConfigFile bool) {
 	}
 }
 
-func printKeptSSHKeys(out io.Writer, changes []setupChange) error {
+func printKeptSSHKeys(out io.Writer, yk attestationSource, changes []setupChange, attestation bool) error {
 	for _, change := range changes {
 		sc := change.slot.slotConfig
-		if change.public == nil || sc.Purpose != PurposeSignature || sc.isSplit() || sc.isPaired() {
+		if change.public == nil || sc.isSplit() || sc.isPaired() {
+			continue
+		}
+		if sc.Purpose != PurposeSignature && (!attestation || yk == nil) {
 			continue
 		}
 		key, err := unpairedPublicKey(sc, change.public)
 		if err != nil {
-			return fmt.Errorf("encoding retained SSH key for %s: %w", slotDisplayName(sc), err)
+			return fmt.Errorf("encoding retained public key for %s: %w", slotDisplayName(sc), err)
 		}
-		if _, err := fmt.Fprintf(out, "\n🔑 Slot %s SSH public key (kept):\n%s", slotDisplayName(sc), ssh.MarshalAuthorizedKey(key)); err != nil {
+		keyMsg := "SSH public key"
+		if sc.Purpose == PurposeEncryption {
+			keyMsg = "encryption public key [not usable for SSH login]"
+		}
+		if _, err := fmt.Fprintf(out, "\n🔑 Slot %s %s (kept):\n%s", slotDisplayName(sc), keyMsg, ssh.MarshalAuthorizedKey(key)); err != nil {
 			return err
+		}
+		if attestation && yk != nil {
+			if err := printIdentityAttestation(out, yk, sc); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

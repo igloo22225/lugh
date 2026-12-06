@@ -11,15 +11,18 @@ identities:
   # A custom name is appended to the base socket path. Omit name for the
   # canonical slot name, or set name: "" to use the base socket itself.
   - name: main
+    emoji: 🔑
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "9a"             # Authentication
     # Skip touch during setup (overrides -touch) and suppress notifications.
     # Existing keys retain their hardware touch policy.
     skip-touch: false
   - name: repositories
+    emoji: 📦
     algorithm: ssh-mldsa87-p384
     piv-slot: "9c"             # Signature
   - name: encryption
+    emoji: 🔒
     algorithm: mlkem768x25519
     piv-slot: "9d"             # Key Management
 

@@ -7,10 +7,12 @@ attestation: false
 
 identities:
   - name: "" # Use the base SSH agent socket.
+    emoji: 🔑
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "9a" # Ed25519 in Authentication.
     # pq-slot: "9c" # Require ML-DSA-44 in Signature.
   - name: kem
+    emoji: 🔒
     algorithm: mlkem768x25519
     piv-slot: "9d" # X25519 in Key Management.
     # pq-slot: "9e" # Require ML-KEM-768 in Card Authentication.

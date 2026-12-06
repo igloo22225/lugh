@@ -4,51 +4,62 @@ attestation: false
 identities:
   # Preserve the primary signing slot used by each device family.
   - name: ""
+    emoji: 🔑
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "9a"
     requires: x25519
   - name: ""
+    emoji: 🔑
     algorithm: ssh-mldsa87-p384
     piv-slot: "9a"
     requires: fips
   - name: ""
+    emoji: 🔑
     algorithm: ssh-mldsa87-p384
     piv-slot: "9a"
     requires: pre57
 
   - name: ssh-mldsa44-ed25519
+    emoji: 🖊️
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "9c"
     requires: fips
   - name: ssh-mldsa87-p384
+    emoji: 🖊️
     algorithm: ssh-mldsa87-p384
     piv-slot: "9c"
     requires: pre57
   - name: ssh-mldsa87-p384
+    emoji: 🖊️
     algorithm: ssh-mldsa87-p384
     piv-slot: "95"
     requires: x25519
 
   - name: kem
+    emoji: 🔒
     algorithm: mlkem768x25519
     piv-slot: "9d"
     requires: x25519
   - name: login-p384             # H2 ECDH, separate from signing and X-Wing
+    emoji: 🛡️
     algorithm: mlkem768p384
     piv-slot: "9e"
     requires: ed25519
   - name: login-p384
+    emoji: 🛡️
     algorithm: mlkem768p384
     piv-slot: "9d"
     requires: pre57
 
   # Additional native operations on a compatible PQ development YubiKey.
   - name: native-sign
+    emoji: 🖋️
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "8d"
     pq-slot: "8e"
     requires: native-pq
   - name: native-kem
+    emoji: 🔐
     algorithm: mlkem768x25519
     piv-slot: "8f"
     pq-slot: "90"

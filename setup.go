@@ -232,6 +232,9 @@ func retrieveManagementKey(yk *piv.YubiKey) []byte {
 	}
 	md, err := yk.Metadata(string(pin))
 	if err != nil {
+		if isPINBlocked(err) {
+			printPINLockout(os.Stderr)
+		}
 		log.Fatalln("Failed to retrieve management key (wrong PIN?):", err)
 	}
 	if md == nil || md.ManagementKey == nil {
@@ -403,25 +406,28 @@ func printSetupProviderWarnings(out io.Writer, version piv.Version, slots []slot
     on a computer you trust.`)
 		fmt.Fprintln(out, `
     For hybrid keys, your YubiKey still handles the classical part of
-    signing or encryption. When it blinks, touch it once to approve.`)
+    signing or encryption.`)
 	}
 }
 
-func printSetupComplete(out io.Writer, slots []setupSlot, hasPQKeys bool) {
+func printSetupComplete(out io.Writer, slots []setupSlot) {
 	fmt.Fprintln(out)
-	if hasPQKeys {
-		fmt.Fprintln(out, "✅ Key provisioning completed.")
-	} else {
-		fmt.Fprintln(out, "✅ Done! This YubiKey is ready to go.")
-	}
+	fmt.Fprintln(out, "✅ Done! This YubiKey is ready to go.")
 	var touch piv.TouchPolicy
+	var baseSSH, namedSSH bool
 	for _, sc := range slots {
 		if sc.TouchPolicy == piv.TouchPolicyAlways {
 			touch = piv.TouchPolicyAlways
-			break
-		}
-		if sc.TouchPolicy == piv.TouchPolicyCached {
+		} else if sc.TouchPolicy == piv.TouchPolicyCached && touch != piv.TouchPolicyAlways {
 			touch = piv.TouchPolicyCached
+		}
+		if sc.componentOnly() || sc.Purpose != PurposeSignature {
+			continue
+		}
+		if sc.Name == "" {
+			baseSSH = true
+		} else {
+			namedSSH = true
 		}
 	}
 	switch touch {
@@ -430,10 +436,16 @@ func printSetupComplete(out io.Writer, slots []setupSlot, hasPQKeys bool) {
 	case piv.TouchPolicyCached:
 		fmt.Fprintln(out, "🤏 When the YubiKey blinks, touch it to authorize the operation (cached for 15s).")
 	}
-	if !hasPQKeys {
+	if baseSSH || namedSSH {
 		fmt.Fprintln(out)
-		fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
-		fmt.Fprintln(out, `set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
+		fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd, systemd, or another service.")
+		if baseSSH {
+			fmt.Fprintln(out, `Set SSH_AUTH_SOCK to the base socket and test with "ssh-add -L".`)
+		}
+		if namedSSH {
+			fmt.Fprintln(out, "For named SSH identities, run with -l PATH and set IdentityAgent")
+			fmt.Fprintln(out, "to PATH-<name> in your SSH config.")
+		}
 	}
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "💭 Remember: everything breaks, have a backup plan.")
@@ -547,7 +559,6 @@ func printSetupPQKeys(out io.Writer, yk attestationSource, index *pqIndex, slots
 		}
 	}
 	fmt.Fprintln(out, "🔐 Encrypted PQ seeds and public enrollment metadata saved on the YubiKey.")
-	fmt.Fprintln(out, "💾 Keep a backup identity; losing or resetting this YubiKey loses its stored PQ seeds.")
 	return nil
 }
 
@@ -661,6 +672,9 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool) []byte {
 		defer fmt.Print("\n")
 		return term.ReadPassword(int(os.Stdin.Fd()))
 	}); err != nil {
+		if isPINBlocked(err) {
+			printPINLockout(os.Stderr)
+		}
 		log.Fatalf("Could not change the YubiKey PIV PIN: %v. Check `ykman piv info` before retrying.", explainPIVCredentialRejection(err))
 	}
 	if err := yk.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
@@ -681,6 +695,9 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool) []byte {
 	}
 	if authorizePIN {
 		if err := yk.VerifyPIN(string(pin)); err != nil {
+			if isPINBlocked(err) {
+				printPINLockout(os.Stderr)
+			}
 			log.Fatalf("Could not verify the new PIV PIN before sealing PQ seeds: %v", err)
 		}
 	}
@@ -692,7 +709,8 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool) []byte {
 // step left the default management key, so a rerun asks for the PIN it set.
 func setDefaultPIN(yk interface{ SetPIN(string, string) error }, pin string, currentPIN func() ([]byte, error)) error {
 	err := yk.SetPIN(piv.DefaultPIN, pin)
-	if !errors.As(err, new(piv.AuthErr)) {
+	var authErr piv.AuthErr
+	if !errors.As(err, &authErr) || authErr.Retries == 0 {
 		return err
 	}
 	fmt.Println("The PIN is no longer the default; an earlier setup may have changed it.")

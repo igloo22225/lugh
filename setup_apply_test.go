@@ -8,6 +8,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"os"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
@@ -128,6 +130,149 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 		if change.generate || change.newPQ || change.replace {
 			t.Fatalf("repeated setup would replace a key: %+v", change)
 		}
+	}
+}
+
+type setupAttestationTestToken struct {
+	*reconcileTestToken
+	deviceCert, slotCert *x509.Certificate
+	attested             []piv.Slot
+}
+
+func (t *setupAttestationTestToken) Attest(slot piv.Slot) (*x509.Certificate, error) {
+	t.attested = append(t.attested, slot)
+	return t.slotCert, nil
+}
+
+func (t *setupAttestationTestToken) AttestationCertificate() (*x509.Certificate, error) {
+	return t.deviceCert, nil
+}
+
+func TestPrintSetupIdentitiesKeptAttestations(t *testing.T) {
+	card, _, store := reconcileSignFixture(t)
+	device, slot := legacyAttestationFixture(t)
+	classical, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryption, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := []setupChange{
+		{slot: reconcileSlot(slotConfig{Slot: piv.SlotAuthentication, Name: "split", Purpose: PurposeSignature, Provider: "split"}, piv.AlgorithmEd25519)},
+		{slot: reconcileSlot(slotConfig{Slot: piv.SlotSignature, Name: "classical", Purpose: PurposeSignature}, piv.AlgorithmEC256), public: classical.Public()},
+		{slot: reconcileSlot(slotConfig{Slot: piv.SlotKeyManagement, Name: "encryption", Purpose: PurposeEncryption}, piv.AlgorithmEC256), public: encryption.Public()},
+	}
+	splitKey, err := store.Keys[0].publicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	classicalKey, err := ssh.NewPublicKey(classical.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptionKey, err := ssh.NewPublicKey(encryption.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := base64.StdEncoding.EncodeToString(slot.Raw) + "|" + base64.StdEncoding.EncodeToString(device.Raw)
+	for _, enabled := range []bool{false, true} {
+		name := "without attestation"
+		if enabled {
+			name = "with attestation"
+		}
+		t.Run(name, func(t *testing.T) {
+			token := &setupAttestationTestToken{reconcileTestToken: card, deviceCert: device, slotCert: slot}
+			var out bytes.Buffer
+			if err := printSetupIdentities(&out, token, store, changes, enabled); err != nil {
+				t.Fatalf("printing identities: %v", err)
+			}
+			text := out.String()
+			for _, key := range []ssh.PublicKey{splitKey, classicalKey} {
+				if !strings.Contains(text, string(ssh.MarshalAuthorizedKey(key))) {
+					t.Errorf("missing public key %s", key.Type())
+				}
+			}
+			if strings.Contains(text, string(ssh.MarshalAuthorizedKey(encryptionKey))) != enabled {
+				t.Errorf("unexpected retained encryption key output: %s", text)
+			}
+			if strings.Contains(text, "not usable for SSH login") != enabled {
+				t.Errorf("unexpected encryption key guidance: %s", text)
+			}
+			wantAttested := []piv.Slot{piv.SlotAuthentication, piv.SlotSignature, piv.SlotKeyManagement}
+			if !enabled {
+				wantAttested = nil
+			}
+			if strings.Count(text, bundle) != len(wantAttested) || len(token.attested) != len(wantAttested) {
+				t.Errorf("unexpected attestation output or slots: %s, %v", text, token.attested)
+			}
+			for _, slot := range wantAttested {
+				if !slices.Contains(token.attested, slot) {
+					t.Errorf("missing attestation for %s", slot)
+				}
+			}
+		})
+	}
+}
+
+func TestPrintSetupComplete(t *testing.T) {
+	base := setupSlot{slotConfig: slotConfig{Purpose: PurposeSignature, Provider: "split"}}
+	named := setupSlot{slotConfig: slotConfig{Name: "repositories", Purpose: PurposeSignature, Provider: "split"}}
+	encryption := setupSlot{slotConfig: slotConfig{Purpose: PurposeEncryption, Provider: "split"}}
+	classicalHalf := setupSlot{slotConfig: slotConfig{Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumClassical, PairedSlot: piv.SlotSignature}}
+	pqHalf := setupSlot{slotConfig: slotConfig{Name: "repositories", Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: piv.SlotAuthentication}}
+	for _, tc := range []struct {
+		name     string
+		slots    []setupSlot
+		baseSSH  bool
+		namedSSH bool
+	}{
+		{"base SSH", []setupSlot{base}, true, false},
+		{"named SSH", []setupSlot{encryption, named}, false, true},
+		{"encryption only", []setupSlot{encryption}, false, false},
+		{"paired named SSH", []setupSlot{classicalHalf, pqHalf}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			printSetupComplete(&out, tc.slots)
+			text := out.String()
+			for _, instruction := range []string{"SSH_AUTH_SOCK", "ssh-add -L"} {
+				if got := strings.Contains(text, instruction); got != tc.baseSSH {
+					t.Errorf("%q present = %t, want %t: %s", instruction, got, tc.baseSSH, text)
+				}
+			}
+			for _, instruction := range []string{"IdentityAgent", "PATH-<name>"} {
+				if got := strings.Contains(text, instruction); got != tc.namedSSH {
+					t.Errorf("%q present = %t, want %t: %s", instruction, got, tc.namedSSH, text)
+				}
+			}
+			if !tc.baseSSH && !tc.namedSSH && strings.Contains(strings.ToLower(text), "ssh") {
+				t.Errorf("unexpected SSH instructions: %s", text)
+			}
+		})
+	}
+}
+
+func TestPrintKeysEncryptionLabel(t *testing.T) {
+	x, y := elliptic.P256().ScalarBaseMult([]byte{1})
+	key := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
+	token := &setupAttestationTestToken{reconcileTestToken: &reconcileTestToken{
+		version: piv.Version{Major: 5, Minor: 7},
+		infos:   map[piv.Slot]piv.KeyInfo{piv.SlotKeyManagement: reconcileInfo(key, piv.AlgorithmEC256)},
+	}}
+	var out bytes.Buffer
+	sc := slotConfig{Slot: piv.SlotKeyManagement, Name: "encryption", Purpose: PurposeEncryption}
+	if err := printKeys(&out, token, []slotConfig{sc}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	public, err := ssh.NewPublicKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "not usable for SSH login") ||
+		!strings.Contains(out.String(), string(ssh.MarshalAuthorizedKey(public))) {
+		t.Fatalf("missing encryption key or SSH warning: %s", out.String())
 	}
 }
 

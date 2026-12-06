@@ -156,7 +156,7 @@ func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAt
 		fmt.Fprintln(out, "------------------------------")
 		label, separator := "Key", " "
 		if sc.Purpose == PurposeEncryption {
-			label = "Key [encryption sidecar only - will not work for SSH]"
+			label = "Encryption public key [not usable for SSH login]"
 		}
 		var encoded []byte
 		var key ssh.PublicKey

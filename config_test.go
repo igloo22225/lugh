@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -42,6 +43,75 @@ func TestConfigRejectsInvalidIdentities(t *testing.T) {
 				t.Fatalf("accepted invalid configuration:\n%s", tc.yaml)
 			}
 		})
+	}
+}
+
+func TestConfigEmoji(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		emoji string
+		valid bool
+	}{
+		{"absent", "", true},
+		{"variation selector", "🛡️", true},
+		{"joined emoji", "👩‍💻", true},
+		{"32 bytes", strings.Repeat("x", 32), true},
+		{"over 32 bytes", strings.Repeat("x", 33), false},
+		{"newline", "🔑\n", false},
+		{"tab", "\t", false},
+		{"null", "\x00", false},
+		{"delete", "\x7f", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "agent.yaml")
+			data := "identities:\n  - name: main\n    algorithm: ssh-classical\n    piv-slot: \"9a\"\n    emoji: " + strconv.Quote(tc.emoji) + "\n"
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadConfig(path)
+			if !tc.valid {
+				if err == nil || !strings.Contains(err.Error(), "emoji") {
+					t.Fatalf("invalid emoji %q: %v", tc.emoji, err)
+				}
+				return
+			}
+			if err != nil || len(cfg.Slots) != 1 || cfg.Slots[0].Emoji != tc.emoji {
+				t.Fatalf("emoji %q: %+v, %v", tc.emoji, cfg.Slots, err)
+			}
+		})
+	}
+
+	id := identityConfig{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9c", Emoji: "🔑"}
+	slots, err := id.slots()
+	if err != nil || len(slots) != 2 || !slots[0].componentOnly() || slots[0].Emoji != "" || slots[1].Emoji != id.Emoji {
+		t.Fatalf("paired identity emoji: %+v, %v", slots, err)
+	}
+}
+
+func TestEmojiDoesNotChangePinnedLayout(t *testing.T) {
+	old := slotConfig{Slot: piv.SlotAuthentication, Name: "main", Purpose: PurposeSignature, Provider: "legacy"}
+	pins := &enrollmentPins{Version: 1, Slots: []enrollmentSlot{pinSlot(old, nil)}}
+	updated := old
+	updated.Emoji = "🔑"
+	plan := setupReconciliation{slots: []slotConfig{updated}, changes: []setupChange{{skip: true}}}
+	if !samePinnedLayout([]slotConfig{old}, plan.slots) || !setupOnlySkipped(plan, pins, false) {
+		t.Fatal("adding emoji changed the pinned layout")
+	}
+	plan.slots[0].Emoji = "🛡️"
+	if !samePinnedLayout([]slotConfig{updated}, plan.slots) || !setupOnlySkipped(plan, pins, false) {
+		t.Fatal("editing emoji changed the pinned layout")
+	}
+	plan.slots[0].Name = "other"
+	if samePinnedLayout([]slotConfig{old}, plan.slots) || setupOnlySkipped(plan, pins, false) {
+		t.Fatal("a changed identity name matched the pinned layout")
+	}
+	if samePinnedLayout([]slotConfig{old}, nil) {
+		t.Fatal("different layout lengths matched")
+	}
+	pins = &enrollmentPins{Version: 1, Slots: []enrollmentSlot{pinSlot(updated, nil)}}
+	saved, err := pins.configs()
+	if err != nil || len(saved) != 1 || saved[0].Emoji != "" {
+		t.Fatalf("emoji was saved in the pinned layout: %+v, %v", saved, err)
 	}
 }
 
@@ -133,6 +203,20 @@ func TestBundledConfigs(t *testing.T) {
 			cfg, err := loadConfig(path)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if len(cfg.conditional) != 0 {
+				for _, id := range cfg.conditional {
+					slots, err := id.slots()
+					if err != nil || id.Emoji == "" || len(slots) == 0 || slots[len(slots)-1].Emoji != id.Emoji {
+						t.Fatalf("identity emoji was not parsed: %+v, %+v, %v", id, slots, err)
+					}
+				}
+			} else if path != "config_default.yaml" {
+				for _, sc := range cfg.Slots {
+					if !sc.componentOnly() && sc.Emoji == "" {
+						t.Fatalf("identity has no emoji: %+v", sc)
+					}
+				}
 			}
 			if strings.HasPrefix(path, "config_test") {
 				return
@@ -297,7 +381,7 @@ func TestAutomaticPQPlacement(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				enrollmentTestEnv(t)
-				yaml := "identities:\n  - name: selected\n    algorithm: " + tc.algorithm + "\n    pin-policy: never\n    skip-touch: true\n"
+				yaml := "identities:\n  - name: selected\n    emoji: 🛡️\n    algorithm: " + tc.algorithm + "\n    pin-policy: never\n    skip-touch: true\n"
 				if tc.pivSlot != "" {
 					yaml += "    piv-slot: \"" + tc.pivSlot + "\"\n"
 				}
@@ -333,7 +417,7 @@ func TestAutomaticPQPlacement(t *testing.T) {
 						t.Fatalf("expected one software identity: %+v", slots)
 					}
 					sc := slots[0]
-					if !sc.isSplit() || sc.Slot != tc.slot || sc.Name != "selected" || sc.Purpose != tc.purpose ||
+					if !sc.isSplit() || sc.Slot != tc.slot || sc.Name != "selected" || sc.Emoji != "🛡️" || sc.Purpose != tc.purpose ||
 						sc.SignatureAlgorithm != tc.signature || sc.KEMCurve != tc.curve {
 						t.Fatalf("software identity changed: %+v", sc)
 					}
@@ -347,7 +431,7 @@ func TestAutomaticPQPlacement(t *testing.T) {
 						classical = sc
 					}
 				}
-				if pq.Provider != "hardware" || pq.Name != "selected" || pq.Purpose != tc.purpose {
+				if pq.Provider != "hardware" || pq.Name != "selected" || pq.Emoji != "🛡️" || pq.Purpose != tc.purpose {
 					t.Fatalf("missing hardware PQ identity: %+v", slots)
 				}
 				if tc.purpose == PurposeSignature {
@@ -494,7 +578,7 @@ func TestAutomaticHybridUsesHardwarePins(t *testing.T) {
 		t.Skip("hardware provider is not enabled")
 	}
 	enrollmentTestEnv(t)
-	yaml := "identities:\n  - name: login\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n"
+	yaml := "identities:\n  - name: login\n    emoji: 🔑\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n"
 	explicit := loadPlacementConfig(t, yaml+"    pq-slot: \"83\"\n")
 	base, _, store := reconcileSignFixture(t)
 	card := &setupObjectTestToken{reconcileTestToken: *base, objects: make(map[uint32][]byte)}

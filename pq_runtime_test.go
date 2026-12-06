@@ -221,7 +221,7 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 		t.Fatalf("configless card resolution: %+v, %v", resolved, err)
 	}
 	active := agentToken(card)
-	s := &ykSession{slots: resolved, connect: func() (agentToken, error) { return active, nil }, notify: func() error { return nil }}
+	s := &ykSession{slots: resolved, connect: func() (agentToken, error) { return active, nil }, notify: func(slotConfig) error { return nil }}
 	signClient, kemClient := testPQClient(t, s, resolved[0]), testPQClient(t, s, resolved[1])
 	listedSign, err := signClient.List()
 	if err != nil || len(listedSign) != 1 || !bytes.Equal(listedSign[0].Marshal(), signing.Marshal()) {
@@ -385,7 +385,7 @@ func testSplitCurveAgent(t *testing.T, curve elliptic.Curve, ecdhCurve ecdh.Curv
 	}
 	expectedPQ, ciphertext := kem.pq.Encapsulate()
 	challenge := append(bytes.Clone(ciphertext), peer.PublicKey().Bytes()...)
-	session := &ykSession{cfg: cfg, slots: resolved, connect: func() (agentToken, error) { return card, nil }, notify: func() error { return nil }}
+	session := &ykSession{cfg: cfg, slots: resolved, connect: func() (agentToken, error) { return card, nil }, notify: func(slotConfig) error { return nil }}
 	client := testPQClient(t, session, resolved[0])
 	listed, err := client.List()
 	if err != nil || len(listed) != 1 || listed[0].Type() != keyType || !bytes.Equal(listed[0].Marshal(), kem.Marshal()) {
@@ -458,7 +458,7 @@ func TestSplitP384SignatureAgent(t *testing.T) {
 	if err != nil || len(resolved) != 1 || resolved[0] != sc {
 		t.Fatalf("enrolled P-384 signing profile was not recovered: %+v, %v", resolved, err)
 	}
-	session := &ykSession{slots: resolved, connect: func() (agentToken, error) { return card, nil }, notify: func() error { return nil }}
+	session := &ykSession{slots: resolved, connect: func() (agentToken, error) { return card, nil }, notify: func(slotConfig) error { return nil }}
 	client := testPQClient(t, session, sc)
 	listed, err := client.List()
 	if err != nil || len(listed) != 1 || listed[0].Type() != KeyAlgoMLDSA87P384 || !bytes.Equal(listed[0].Marshal(), pub.Marshal()) {

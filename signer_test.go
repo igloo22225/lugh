@@ -102,6 +102,56 @@ func TestStandaloneSigningDoesNotRetryErrors(t *testing.T) {
 	}
 }
 
+func TestSigningNotifiesWithIdentity(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := ssh.NewPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		touch     piv.TouchPolicy
+		skipTouch bool
+		wantCalls int
+	}{
+		{"touch required", piv.TouchPolicyAlways, false, 1},
+		{"touch disabled on key", piv.TouchPolicyNever, false, 0},
+		{"notifications disabled", piv.TouchPolicyAlways, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slot := slotConfig{Slot: piv.SlotKeyManagement, Name: "main", Emoji: "🔑", Purpose: PurposeSignature, Provider: "legacy", SkipTouch: tc.skipTouch}
+			card := &standaloneTestToken{
+				enrollmentTestToken: &enrollmentTestToken{serial: 962, version: piv.Version{Major: 5, Minor: 4}, infos: map[piv.Slot]piv.KeyInfo{
+					slot.Slot: {Algorithm: piv.AlgorithmEC256, PublicKey: &key.PublicKey, TouchPolicy: tc.touch},
+				}},
+				key: key,
+			}
+			var got slotConfig
+			calls := 0
+			session := &ykSession{token: card, serial: card.serial, slots: []slotConfig{slot}, notify: func(sc slotConfig) error {
+				calls++
+				got = sc
+				return nil
+			}}
+			a := &Agent{session: session, slotConfig: slot}
+			message := []byte("message")
+			sig, err := a.SignWithFlags(public, message, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := public.Verify(message, sig); err != nil {
+				t.Fatal(err)
+			}
+			if calls != tc.wantCalls || calls != 0 && got != slot {
+				t.Fatalf("notification calls = %d, slot = %+v; want %d, %+v", calls, got, tc.wantCalls, slot)
+			}
+		})
+	}
+}
+
 func TestListenSocketPermissions(t *testing.T) {
 	parent := filepath.Join(t.TempDir(), "private")
 	socket := filepath.Join(parent, "agent.sock")

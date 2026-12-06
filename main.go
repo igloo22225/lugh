@@ -226,6 +226,12 @@ func main() {
 			log.Fatalln(err)
 		}
 		yk := connectForSetup()
+		if isYKPINBlocked(yk) {
+			printPINLockout(os.Stderr)
+			yk.Close()
+			wslDetachLastConnectedBusID()
+			os.Exit(1)
+		}
 		defer yk.Close()
 		conditional := cfg.conditional != nil
 		selected := cfg.Slots
@@ -326,6 +332,9 @@ func runAgent(socketPath string, cfg parsedConfig) {
 	yks := &ykSession{cfg: cfg, socketPath: socketPath, connect: func() (agentToken, error) { return openYK() }, notify: showNotification}
 	var err error
 	if yk, openErr := yks.connect(); openErr == nil {
+		if isYKPINBlocked(yk) {
+			logPINLockout()
+		}
 		yks.slots, err = resolveRuntimeSlots(yk, cfg)
 		if err == nil {
 			err = yks.setToken(yk)
@@ -463,7 +472,7 @@ type ykSession struct {
 	listeners  []net.Listener
 	connect    func() (agentToken, error)
 	pinPrompt  func(uint32, int) (string, error)
-	notify     func() error
+	notify     func(slotConfig) error
 }
 
 type agentToken interface {
@@ -546,6 +555,9 @@ func (s *ykSession) reconnect() error {
 	yk, err := s.connect()
 	if err != nil {
 		return err
+	}
+	if isYKPINBlocked(yk) {
+		logPINLockout()
 	}
 	if s.offline {
 		err = s.adopt(yk)
@@ -835,7 +847,11 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			log.Println("Notify failed:", err)
 		}
 		defer removeNotification()
-		return a.decapsulate(public, req, index)
+		sig, err := a.decapsulate(public, req, index)
+		if err != nil && isPINBlocked(err) {
+			logPINLockout()
+		}
+		return sig, err
 	}
 	if flags&(SignatureFlagMLKEM768X25519|SignatureFlagMLKEM768P384) != 0 {
 		return nil, errors.New("KEM request does not match this identity")
@@ -869,15 +885,22 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	}
 	defer removeNotification()
 
-	log.Printf("Signature requested using key: %s / %s", ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
+	var sig *ssh.Signature
 	if peer != nil {
+		log.Printf("ECDH requested using key: %s / %s", ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
 		pivSigner, ok := s.(*yubiKeySigner)
 		if !ok {
 			return nil, errors.New("signer does not support standalone ECDH")
 		}
-		return pivSigner.ecdhPeer(peer)
+		sig, err = pivSigner.ecdhPeer(peer)
+	} else {
+		log.Printf("Signature requested using key: %s / %s", ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
+		sig, err = s.SignWithAlgorithm(rand.Reader, data, alg)
 	}
-	return s.SignWithAlgorithm(rand.Reader, data, alg)
+	if err != nil && isPINBlocked(err) {
+		logPINLockout()
+	}
+	return sig, err
 }
 
 // standaloneSignAlgorithm rejects ambiguous flags, wrong key types and malformed
@@ -962,7 +985,7 @@ func (a *Agent) showNotification() error {
 	if a.session.notify == nil || a.slotTouchNever() {
 		return nil
 	}
-	return a.session.notify()
+	return a.session.notify(a.slotConfig)
 }
 
 func (a *Agent) Extension(extensionType string, contents []byte) ([]byte, error) {

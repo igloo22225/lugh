@@ -4,21 +4,25 @@
 attestation: false
 identities:
   - name: native-sign
+    emoji: 🖋️
     algorithm: ssh-mldsa44-ed25519
     piv-slot: "8d"
     pq-slot: "8e"
     requires: native-pq
   - name: native-sign-p384
+    emoji: ✒️
     algorithm: ssh-mldsa87-p384
     piv-slot: "8a"
     pq-slot: "8b"
     requires: native-pq
   - name: native-kem
+    emoji: 🔐
     algorithm: mlkem768x25519
     piv-slot: "8f"
     pq-slot: "90"
     requires: native-pq
   - name: native-kem-p384
+    emoji: 🛡️
     algorithm: mlkem768p384
     piv-slot: "8c"
     pq-slot: "91"
