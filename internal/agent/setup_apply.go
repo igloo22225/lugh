@@ -104,6 +104,19 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 			return err
 		}
 	}
+	var defaultMgmtKeyChecked, defaultMgmtKey bool
+	isDefaultMgmtKey := func() bool {
+		if !defaultMgmtKeyChecked {
+			defaultMgmtKeyChecked = true
+			defaultMgmtKey = hasDefaultManagementKey(yk)
+		}
+		return defaultMgmtKey
+	}
+	if unverified := unverifiedPre53Slots(plan); len(unverified) > 0 && s.pins == nil && !isDefaultMgmtKey() {
+		if err := confirmUnverifiedPre53Slots(unverified, hasConfigFile); err != nil {
+			return err
+		}
+	}
 	var managementKey []byte
 	defer func() { clear(managementKey) }()
 	authorize := func() []byte {
@@ -112,7 +125,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		}
 		// Pending publication must reuse the current credentials, never try
 		// the factory management key or change the PIN on retry.
-		if (s.pins == nil || !s.pins.Pending) && yk.SetManagementKey(piv.DefaultManagementKey, piv.DefaultManagementKey) == nil {
+		if (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
 			managementKey = setupPINAndManagementKey(yk, planNeedsIrisKey(yk, s, plan))
 		} else {
 			fmt.Println("Existing device configuration detected.")
@@ -151,6 +164,24 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 	printSetupComplete(os.Stdout, done)
 	return nil
 }
+
+func unverifiedPre53Slots(plan setupReconciliation) []slotConfig {
+	var slots []slotConfig
+	for _, change := range plan.changes {
+		if change.generate && !change.replace && plan.cardSlots[change.slot.Slot.Key].unverifiedEmpty {
+			slots = append(slots, change.slot.slotConfig)
+		}
+	}
+	return slots
+}
+
+func hasDefaultManagementKey(yk *piv.YubiKey) bool {
+	if checker, ok := any(yk).(interface{ HasDefaultManagementKey() bool }); ok {
+		return checker.HasDefaultManagementKey()
+	}
+	return yk.SetManagementKey(piv.DefaultManagementKey, piv.DefaultManagementKey) == nil
+}
+
 func printSetupSkipped(out io.Writer, changes []setupChange) {
 	for _, change := range changes {
 		if change.skip {

@@ -9,9 +9,13 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,14 +27,16 @@ type legacyAttestationToken struct {
 	enrollmentTestToken
 	deviceCert *x509.Certificate
 	slotCert   *x509.Certificate
+	deviceErr  error
+	slotErr    error
 }
 
 func (t *legacyAttestationToken) AttestationCertificate() (*x509.Certificate, error) {
-	return t.deviceCert, nil
+	return t.deviceCert, t.deviceErr
 }
 
 func (t *legacyAttestationToken) Attest(piv.Slot) (*x509.Certificate, error) {
-	return t.slotCert, nil
+	return t.slotCert, t.slotErr
 }
 
 func legacyAttestationFixture(t *testing.T) (device, slot *x509.Certificate) {
@@ -81,6 +87,33 @@ func TestSplitKeyInfoLegacyAttestation(t *testing.T) {
 			}
 			if tc.ok && (info.PINPolicy != piv.PINPolicyOnce || info.TouchPolicy != piv.TouchPolicyNever) {
 				t.Fatalf("expected the slot's signed policy: %+v", info)
+			}
+		})
+	}
+}
+
+func TestSplitKeyInfoLegacyAttestationErrors(t *testing.T) {
+	_, slotCert := legacyAttestationFixture(t)
+	for _, version := range []piv.Version{{Major: 4, Minor: 3, Patch: 7}, {Major: 5, Minor: 2}} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			yk := &legacyAttestationToken{
+				enrollmentTestToken: enrollmentTestToken{serial: 12345678, version: version},
+				slotCert:            slotCert,
+				deviceErr:           fmt.Errorf("missing: %w", piv.ErrNotFound),
+			}
+			_, err := splitKeyInfo(yk, yk.serial)(piv.SlotAuthentication)
+			if err == nil || errors.Is(err, piv.ErrNotFound) || err.Error() != "device attestation certificate (slot f9) is missing" {
+				t.Fatalf("missing device certificate misclassified: %v", err)
+			}
+			yk.deviceErr = io.ErrClosedPipe
+			_, err = splitKeyInfo(yk, yk.serial)(piv.SlotAuthentication)
+			if !errors.Is(err, io.ErrClosedPipe) || !strings.Contains(err.Error(), "reading device attestation certificate") {
+				t.Fatalf("device certificate read error not wrapped: %v", err)
+			}
+			yk.slotErr = piv.ErrNotFound
+			_, err = splitKeyInfo(yk, yk.serial)(piv.SlotAuthentication)
+			if !errors.Is(err, piv.ErrNotFound) {
+				t.Fatalf("empty attestation slot error changed: %v", err)
 			}
 		})
 	}

@@ -173,6 +173,17 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 				return fmt.Errorf("checking replacement of slot %02x: %w", slot, err)
 			}
 		} else if change.newPQ && setupPQRecord(index, slot) == nil {
+			if plan.cardSlots[uint32(slot)].unverifiedEmpty {
+				data, err := card.ReadObject(cardPQDataTag(slot))
+				clear(data)
+				if err == nil {
+					return fmt.Errorf("slot %02x has existing PIV data object; refusing to overwrite without slot metadata", slot)
+				}
+				if !errors.Is(err, piv.ErrNotFound) {
+					return fmt.Errorf("reading PQ data for slot %02x: %w", slot, err)
+				}
+				continue
+			}
 			if err := preflightHybridPQRecord(card, slot, nil, cardSlotBinding(plan.cardSlots, slot)); err != nil {
 				return err
 			}

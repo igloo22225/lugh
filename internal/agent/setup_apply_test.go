@@ -406,3 +406,34 @@ func TestApplyRejectsPQWrappingBeforeAuthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestUnverifiedPre53Slots(t *testing.T) {
+	slots := []slotConfig{
+		{Slot: piv.Slot{Key: 0x82}, Name: "first"},
+		{Slot: piv.Slot{Key: 0x83}},
+		{Slot: piv.Slot{Key: 0x84}},
+		{Slot: piv.Slot{Key: 0x85}},
+		{Slot: piv.Slot{Key: 0x86}, Name: "second"},
+		{Slot: piv.Slot{Key: 0x87}},
+	}
+	plan := setupReconciliation{
+		changes: []setupChange{
+			{slot: setupSlot{slotConfig: slots[0]}, generate: true},
+			{slot: setupSlot{slotConfig: slots[1]}},
+			{slot: setupSlot{slotConfig: slots[2]}, generate: true, replace: true},
+			{slot: setupSlot{slotConfig: slots[3]}, generate: true},
+			{slot: setupSlot{slotConfig: slots[4]}, generate: true},
+			{slot: setupSlot{slotConfig: slots[5]}, generate: true},
+		},
+		cardSlots: map[uint32]setupCardSlot{
+			slots[0].Slot.Key: {unverifiedEmpty: true},
+			slots[1].Slot.Key: {unverifiedEmpty: true},
+			slots[2].Slot.Key: {unverifiedEmpty: true},
+			slots[3].Slot.Key: {},
+			slots[4].Slot.Key: {unverifiedEmpty: true},
+		},
+	}
+	if got, want := unverifiedPre53Slots(plan), []slotConfig{slots[0], slots[4]}; !slices.Equal(got, want) {
+		t.Fatalf("unverifiedPre53Slots() = %v, want %v", got, want)
+	}
+}

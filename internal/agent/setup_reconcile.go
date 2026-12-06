@@ -80,9 +80,10 @@ func checkSetupLayout(slots []slotConfig) error {
 }
 
 type setupCardSlot struct {
-	info        piv.KeyInfo
-	occupied    bool
-	knownPolicy bool
+	info            piv.KeyInfo
+	occupied        bool
+	knownPolicy     bool
+	unverifiedEmpty bool
 }
 
 // Inspect metadata first. A certificate is evidence of an occupied object,
@@ -139,7 +140,7 @@ func inspectSetupSlot(yk runtimeToken, serial uint32, slot piv.Slot) (setupCardS
 	if !canProveEmpty {
 		return setupCardSlot{}, fmt.Errorf("cannot determine whether slot %s is empty: %w", slot, err)
 	}
-	return setupCardSlot{}, nil
+	return setupCardSlot{unverifiedEmpty: !supportsKeyInfo(yk)}, nil
 }
 
 func setupPublicAlgorithm(pub crypto.PublicKey) piv.Algorithm {

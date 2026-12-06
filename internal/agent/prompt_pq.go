@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 const experimentalHardwarePQ = "On-token PQ requires compatible firmware 6+ development YubiKeys, which are not generally available."
@@ -23,6 +24,15 @@ func confirmSetupReplacement() error {
 	}
 	defer tty.Close()
 	return readSetupReplacementConfirmation(tty, tty)
+}
+
+func confirmUnverifiedPre53Slots(slots []slotConfig, hasConfigFile bool) error {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("confirming unverified slots requires an interactive terminal: %w", err)
+	}
+	defer tty.Close()
+	return readUnverifiedPre53Confirmation(tty, tty, slots, hasConfigFile)
 }
 
 func printDestructiveWarning(out io.Writer, lines ...string) error {
@@ -57,6 +67,34 @@ func readSetupReplacementConfirmation(input io.Reader, output io.Writer) error {
 	answer, err := bufio.NewReaderSize(input, 64).ReadSlice('\n')
 	if err != nil || !bytes.Equal(answer, []byte("YESIMSUREIWANTTOWIPEKEYS\n")) {
 		return errors.New("key replacement not confirmed; no keys were changed")
+	}
+	return nil
+}
+
+func readUnverifiedPre53Confirmation(input io.Reader, output io.Writer, slots []slotConfig, hasConfigFile bool) error {
+	names := make([]string, len(slots))
+	for i, sc := range slots {
+		names[i] = slotDisplayName(sc)
+	}
+	slotNames := strings.Join(names, ", ")
+
+	if _, err := fmt.Fprint(output, "💥 You've got a YubiKey with firmware below 5.3 that has a management key set. We suspect you've previously used PIV for something other than yubikey-agent!\n"+
+		"If you've previously generated keys and imported them into your YubiKey, it's impossible for us to identify them automatically.\n"+
+		"If you have done so, we may interpret the slot as 'empty' when in fact it contains key material. Keys generated on-YubiKey are identifiable automatically and will be flagged correctly.\n\n"); err != nil {
+		return err
+	}
+	var err error
+	if hasConfigFile {
+		_, err = fmt.Fprintf(output, "You've given us a config, which will have us generating keys in slots %s. Are you certain these slots are safe? Type yes im sure in all caps with no spaces to confirm: ", slotNames)
+	} else {
+		_, err = fmt.Fprintf(output, "We're running without a config. Slot %s looks like it's free - are you certain there is no imported key present in the slot? Type yes im sure in all caps with no spaces to confirm: ", slotNames)
+	}
+	if err != nil {
+		return err
+	}
+	answer, err := bufio.NewReaderSize(input, 64).ReadSlice('\n')
+	if err != nil || !bytes.Equal(answer, []byte("YESIMSURE\n")) {
+		return errors.New("setup not confirmed; no keys were changed")
 	}
 	return nil
 }

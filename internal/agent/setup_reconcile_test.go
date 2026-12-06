@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -312,6 +313,134 @@ func TestReconcileCertificateAndReadFailures(t *testing.T) {
 	}
 	if a, err := setupAlgorithm(piv.Version{Major: 3, Minor: 4}, legacy); err != nil || a != 0 {
 		t.Fatalf("pre-4.0 classical slot was not deferred to reconciliation: %v, %v", a, err)
+	}
+}
+
+func TestReconcileMissingDeviceAttestationCertificate(t *testing.T) {
+	_, slotCert := legacyAttestationFixture(t)
+	sc := slotConfig{Slot: piv.SlotAuthentication, Provider: "split", Purpose: PurposeSignature}
+	selected := []setupSlot{reconcileSlot(sc, piv.AlgorithmEC256)}
+	for _, version := range []piv.Version{{Major: 4, Minor: 3, Patch: 7}, {Major: 5, Minor: 2}} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			card := &legacyAttestationToken{
+				enrollmentTestToken: enrollmentTestToken{serial: 817, version: version},
+				slotCert:            slotCert,
+				deviceErr:           piv.ErrNotFound,
+			}
+			_, err := inspectSetupSlot(card, card.serial, sc.Slot)
+			if err == nil || errors.Is(err, piv.ErrNotFound) {
+				t.Fatalf("slot inspection accepted missing device attestation: %v", err)
+			}
+			plan, err := planSetupReconciliation(card, card.serial, selected, nil, nil)
+			if err == nil || errors.Is(err, piv.ErrNotFound) {
+				t.Fatalf("reconciliation accepted missing device attestation: %+v, %v", plan, err)
+			}
+		})
+	}
+}
+
+func TestReconcileUnverifiedEmptySlots(t *testing.T) {
+	sc := slotConfig{Slot: piv.SlotAuthentication, Provider: "split", Purpose: PurposeSignature}
+	selected := []setupSlot{reconcileSlot(sc, piv.AlgorithmEC256)}
+	for _, tc := range []struct {
+		name            string
+		version         piv.Version
+		unverifiedEmpty bool
+	}{
+		{"before attestation", piv.Version{Major: 4, Minor: 2}, false},
+		{"first attestation", piv.Version{Major: 4, Minor: 3}, true},
+		{"last before metadata", piv.Version{Major: 5, Minor: 2}, true},
+		{"first metadata", piv.Version{Major: 5, Minor: 3}, false},
+		{"later metadata", piv.Version{Major: 5, Minor: 7}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &legacyAttestationToken{
+				enrollmentTestToken: enrollmentTestToken{serial: 817, version: tc.version},
+				slotErr:             piv.ErrNotFound,
+			}
+			state, err := inspectSetupSlot(card, card.serial, sc.Slot)
+			if err != nil || state.occupied || state.unverifiedEmpty != tc.unverifiedEmpty {
+				t.Fatalf("unexpected slot inspection: %+v, %v", state, err)
+			}
+			plan, err := planSetupReconciliation(card, card.serial, selected, nil, nil)
+			if err != nil || plan.cardSlots[sc.Slot.Key].unverifiedEmpty != tc.unverifiedEmpty ||
+				len(plan.changes) != 1 || !plan.changes[0].generate {
+				t.Fatalf("unexpected empty-slot plan: %+v, %v", plan, err)
+			}
+		})
+	}
+
+	_, slotCert := legacyAttestationFixture(t)
+	card := &legacyAttestationToken{
+		enrollmentTestToken: enrollmentTestToken{
+			serial: 817, version: piv.Version{Major: 5, Minor: 2},
+			certs: map[piv.Slot]*x509.Certificate{sc.Slot: slotCert},
+		},
+		slotErr: piv.ErrNotFound,
+	}
+	state, err := inspectSetupSlot(card, card.serial, sc.Slot)
+	if err != nil || !state.occupied || state.unverifiedEmpty {
+		t.Fatalf("certificate-backed slot was marked empty: %+v, %v", state, err)
+	}
+}
+
+type reconcileObjectReadErrorToken struct {
+	*setupObjectTestToken
+	data []byte
+}
+
+func (t *reconcileObjectReadErrorToken) ReadObject(uint32) ([]byte, error) {
+	return t.data, io.ErrClosedPipe
+}
+
+func TestPreflightUnverifiedEmptySlotPQData(t *testing.T) {
+	sc := slotConfig{Slot: piv.SlotAuthentication, Provider: "split", Purpose: PurposeSignature}
+	slot := byte(sc.Slot.Key)
+	entry, err := cardPQEncodeEntry("other.example/entry", cardPQEntryPlain, []byte("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := append([]byte(cardPQDataMagic), bytes.Repeat([]byte{0x42}, 32)...)
+	object = append(object, entry...)
+	card := &setupObjectTestToken{
+		reconcileTestToken: reconcileTestToken{version: piv.Version{Major: 5, Minor: 2}},
+		objects:            map[uint32][]byte{cardPQDataTag(slot): object},
+	}
+	plan := setupReconciliation{
+		changes:   []setupChange{{slot: reconcileSlot(sc, piv.AlgorithmEC256), newPQ: true}},
+		cardSlots: map[uint32]setupCardSlot{sc.Slot.Key: {unverifiedEmpty: true}},
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"piv data", object},
+		{"foreign data", []byte("other application")},
+		{"empty object", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card.objects[cardPQDataTag(slot)] = tc.data
+			if err := preflightSetupPQRecords(card, nil, plan, true); err == nil || !strings.Contains(err.Error(), "existing PIV data object") {
+				t.Fatalf("unverified slot's PIV data was treated as stale: %v", err)
+			}
+		})
+	}
+	card.objects[cardPQDataTag(slot)] = object
+	plan.cardSlots[sc.Slot.Key] = setupCardSlot{}
+	if err := preflightSetupPQRecords(card, nil, plan, true); err != nil {
+		t.Fatalf("proven-empty slot no longer ignores stale data: %v", err)
+	}
+	plan.cardSlots[sc.Slot.Key] = setupCardSlot{unverifiedEmpty: true}
+	delete(card.objects, cardPQDataTag(slot))
+	if err := preflightSetupPQRecords(card, nil, plan, true); err != nil {
+		t.Fatalf("missing PIV data was rejected: %v", err)
+	}
+	failing := &reconcileObjectReadErrorToken{setupObjectTestToken: card, data: []byte("sensitive")}
+	if err := preflightSetupPQRecords(failing, nil, plan, true); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("PIV data read error was not propagated: %v", err)
+	}
+	if !bytes.Equal(failing.data, make([]byte, len(failing.data))) {
+		t.Fatal("PIV data returned with a read error was not cleared")
 	}
 }
 

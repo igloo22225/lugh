@@ -86,7 +86,10 @@ func splitKeyInfo(yk runtimeToken, serial uint32) func(piv.Slot) (piv.KeyInfo, e
 		}
 		deviceCert, err := attester.AttestationCertificate()
 		if err != nil {
-			return piv.KeyInfo{}, err
+			if errors.Is(err, piv.ErrNotFound) {
+				return piv.KeyInfo{}, errors.New("device attestation certificate (slot f9) is missing")
+			}
+			return piv.KeyInfo{}, fmt.Errorf("reading device attestation certificate: %w", err)
 		}
 		// Some YubiKey 4 device certificates lack Basic Constraints; piv-go
 		// accounts for that below. Require a signature from this device key.
