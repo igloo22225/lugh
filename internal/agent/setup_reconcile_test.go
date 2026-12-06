@@ -1,0 +1,411 @@
+package agent
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/mlkem"
+	"crypto/rand"
+	"crypto/x509"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+
+	"filippo.io/yubikey-agent/internal/pqwire"
+	"github.com/go-piv/piv-go/v2/piv"
+)
+
+type reconcileTestToken struct {
+	serial     uint32
+	version    piv.Version
+	infos      map[piv.Slot]piv.KeyInfo
+	infoErrors map[piv.Slot]error
+	certs      map[piv.Slot]*x509.Certificate
+}
+
+func (c *reconcileTestToken) Serial() (uint32, error) { return c.serial, nil }
+func (c *reconcileTestToken) Version() piv.Version    { return c.version }
+func (c *reconcileTestToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
+	if err := c.infoErrors[slot]; err != nil {
+		return piv.KeyInfo{}, err
+	}
+	if info, ok := c.infos[slot]; ok {
+		return info, nil
+	}
+	return piv.KeyInfo{}, piv.ErrNotFound
+}
+func (c *reconcileTestToken) Certificate(slot piv.Slot) (*x509.Certificate, error) {
+	if cert, ok := c.certs[slot]; ok {
+		return cert, nil
+	}
+	return nil, piv.ErrNotFound
+}
+
+func reconcileInfo(pub crypto.PublicKey, algorithm piv.Algorithm) piv.KeyInfo {
+	return piv.KeyInfo{PublicKey: pub, Algorithm: algorithm, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}
+}
+
+func reconcileSlot(sc slotConfig, algorithm piv.Algorithm) setupSlot {
+	return setupSlot{slotConfig: sc, Key: piv.Key{Algorithm: algorithm, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}}
+}
+
+func reconcileSignFixture(t *testing.T) (*reconcileTestToken, *enrollmentPins, *pqIndex) {
+	t.Helper()
+	const serial = 817
+	ed := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	dsa, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{4}, mldsa.PrivateKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := pqwire.NewCompositePublicKey(dsa.Public().(*mldsa.PublicKey), ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := &reconcileTestToken{serial: serial, version: piv.Version{Major: 5, Minor: 7}, infos: map[piv.Slot]piv.KeyInfo{
+		piv.SlotAuthentication: reconcileInfo(ed, piv.AlgorithmEd25519),
+	}}
+	sc := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split"}
+	wire := pub.Marshal()
+	store := &pqIndex{Serial: serial, Keys: []pqRecord{{
+		Slot: 0x9a, Pub: bytes.Clone(wire),
+	}}}
+	pins := &enrollmentPins{Version: 1, Serial: serial, Slots: []enrollmentSlot{pinSlot(sc, wire)}, Records: []enrollmentRecord{{Slot: 0x9a, Public: bytes.Clone(wire)}}}
+	return card, pins, store
+}
+
+func reconcileRetired(t *testing.T, n uint32) piv.Slot {
+	t.Helper()
+	slot, ok := piv.RetiredKeyManagementSlot(n)
+	if !ok {
+		t.Fatal("invalid retired slot")
+	}
+	return slot
+}
+
+func TestReconcileDoesNotReclassifyCertificateBackedSigning(t *testing.T) {
+	card, pins, store := reconcileSignFixture(t)
+	legacy := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "legacy"}
+	plan, err := planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(legacy, piv.AlgorithmEd25519)}, pins, store)
+	if err != nil || !plan.changes[0].skip || plan.changes[0].generate || plan.changes[0].replace || len(plan.dropPQ) != 0 ||
+		len(plan.slots) != 1 || !plan.slots[0].isSplit() {
+		t.Fatalf("hybrid was not safely preserved: %+v, %v", plan, err)
+	}
+}
+
+func TestReconcileReuseAndReplaceStandalone(t *testing.T) {
+	card, pins, store := reconcileSignFixture(t)
+	sc, err := pins.configs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := reconcileSlot(sc[0], piv.AlgorithmEd25519)
+	plan, err := planSetupReconciliation(card, card.serial, []setupSlot{selected}, pins, store)
+	if err != nil || len(plan.changes) != 1 || plan.changes[0].generate || plan.changes[0].newPQ || plan.changes[0].replace || len(plan.dropPQ) != 0 {
+		t.Fatalf("same identity was not retained: %+v, %v", plan, err)
+	}
+	plan, err = planSetupReconciliation(card, card.serial, []setupSlot{selected}, nil, nil)
+	if err != nil || len(plan.changes) != 1 || !plan.changes[0].generate || !plan.changes[0].newPQ ||
+		!plan.changes[0].replace || plan.changes[0].public != nil {
+		t.Fatalf("standalone key was not replaced: %+v, %v", plan, err)
+	}
+}
+
+func TestReconcileDoesNotWrapStandaloneSplitKeys(t *testing.T) {
+	x, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{2}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		config    slotConfig
+		algorithm piv.Algorithm
+		public    crypto.PublicKey
+	}{
+		{"Ed25519 signing", slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split"}, piv.AlgorithmEd25519, ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public()},
+		{"X25519 encryption", slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, Provider: "split"}, piv.AlgorithmX25519, x.PublicKey()},
+		{"P-384 signing", slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384}, piv.AlgorithmEC384, p384.Public()},
+		{"P-384 encryption", slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}, piv.AlgorithmEC384, p384.Public()},
+	} {
+		for _, certified := range []bool{false, true} {
+			name := tc.name
+			if certified {
+				name += " with certificate"
+			} else {
+				name += " without certificate"
+			}
+			t.Run(name, func(t *testing.T) {
+				card := &reconcileTestToken{serial: 817, version: piv.Version{Major: 5, Minor: 7},
+					infos: map[piv.Slot]piv.KeyInfo{tc.config.Slot: reconcileInfo(tc.public, tc.algorithm)}}
+				var cert *x509.Certificate
+				if certified {
+					cert = &x509.Certificate{PublicKey: tc.public}
+					card.certs = map[piv.Slot]*x509.Certificate{tc.config.Slot: cert}
+				}
+				plan, err := planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(tc.config, tc.algorithm)}, nil, nil)
+				if err != nil || len(plan.changes) != 1 {
+					t.Fatalf("planning: %+v, %v", plan, err)
+				}
+				change := plan.changes[0]
+				if !change.generate || !change.newPQ || !change.replace || change.public != nil || change.certificate != cert {
+					t.Fatalf("standalone key was not replaced: %+v", change)
+				}
+			})
+		}
+	}
+}
+
+func TestReconcileNativeReplacementDropsCompatibleSplitRecord(t *testing.T) {
+	if !hardwarePQEnabled {
+		t.Skip("hardware provider is not enabled")
+	}
+	card, pins, store := reconcileSignFixture(t)
+	card.version = piv.Version{Major: 6}
+	info := card.infos[piv.SlotAuthentication]
+	info.TouchPolicy = piv.TouchPolicyNever
+	card.infos[piv.SlotAuthentication] = info
+	slots, err := (identityConfig{Algorithm: pqwire.KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9c"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planSetupReconciliation(card, card.serial, selected, pins, store)
+	if err != nil || len(plan.changes) != 2 || !plan.changes[0].replace || !plan.changes[0].generate || !plan.changes[1].generate || !plan.dropPQ[0x9a] {
+		t.Fatalf("compatible classical key bypassed split replacement: %+v, %v", plan, err)
+	}
+}
+
+func TestReconcileCannotLeaveUnselectedSplitOnNativeFirmware(t *testing.T) {
+	if !hardwarePQEnabled {
+		t.Skip("hardware provider is not enabled")
+	}
+	card, pins, store := reconcileSignFixture(t)
+	card.version = piv.Version{Major: 6}
+	slots, err := (identityConfig{Algorithm: pqwire.KeyAlgoMLKEM768X25519, PIVSlot: "9d", PQSlot: "9c"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planSetupReconciliation(card, card.serial, selected, pins, store); err == nil || !strings.Contains(err.Error(), "-setup") {
+		t.Fatalf("setup left an old split identity enabled: %v", err)
+	}
+}
+
+func TestReconcileExplicitReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(*reconcileTestToken)
+	}{
+		{"changed public key", func(c *reconcileTestToken) {
+			info := c.infos[piv.SlotAuthentication]
+			info.PublicKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, ed25519.SeedSize)).Public()
+			c.infos[piv.SlotAuthentication] = info
+		}},
+		{"empty card slot", func(c *reconcileTestToken) { delete(c.infos, piv.SlotAuthentication) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card, pins, store := reconcileSignFixture(t)
+			tc.alter(card)
+			slots, _ := pins.configs()
+			plan, err := planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(slots[0], piv.AlgorithmEd25519)}, pins, store)
+			if err != nil || !plan.changes[0].generate || !plan.changes[0].newPQ || !plan.changes[0].replace || !plan.dropPQ[0x9a] {
+				t.Fatalf("changed hybrid did not require approved replacement: %+v, %v", plan, err)
+			}
+		})
+	}
+}
+
+func TestReconcileRejectsUnselectedAndCorruptBindings(t *testing.T) {
+	card, pins, store := reconcileSignFixture(t)
+	extra := slotConfig{Slot: reconcileRetired(t, 0x83), Name: "new", Provider: "split", Purpose: PurposeEncryption, KEMCurve: "p384"}
+	selected := []setupSlot{reconcileSlot(extra, piv.AlgorithmEC384)}
+	info := card.infos[piv.SlotAuthentication]
+	info.PublicKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize)).Public()
+	card.infos[piv.SlotAuthentication] = info
+	if _, err := planSetupReconciliation(card, card.serial, selected, pins, store); err == nil {
+		t.Fatal("changed unselected split record was accepted")
+	}
+	card, pins, store = reconcileSignFixture(t)
+	store.Serial++
+	if _, err := planSetupReconciliation(card, card.serial, selected, pins, store); err == nil {
+		t.Fatal("store for another token was accepted")
+	}
+}
+
+func TestReconcilePolicyAndUnselectedLegacyPins(t *testing.T) {
+	card, _, _ := reconcileSignFixture(t)
+	legacy := slotConfig{Slot: piv.SlotAuthentication, Provider: "legacy", Purpose: PurposeSignature}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := reconcileInfo(key.Public(), piv.AlgorithmEC256)
+	info.TouchPolicy = piv.TouchPolicyNever
+	card.infos[legacy.Slot] = info
+	pub, err := unpairedPublicKey(legacy, info.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := &enrollmentPins{Version: 1, Serial: card.serial, Slots: []enrollmentSlot{pinSlot(legacy, pub.Marshal())}}
+	selected := reconcileSlot(legacy, piv.AlgorithmEd25519)
+	selected.keepPolicy = true
+	plan, err := planSetupReconciliation(card, card.serial, []setupSlot{selected}, pins, nil)
+	if err != nil || plan.changes[0].generate || plan.changes[0].slot.TouchPolicy != piv.TouchPolicyNever {
+		t.Fatalf("matching standalone pin did not preserve policy: %+v, %v", plan, err)
+	}
+	selected.keepPolicy = false
+	plan, err = planSetupReconciliation(card, card.serial, []setupSlot{selected}, pins, nil)
+	if err != nil || plan.changes[0].generate || plan.changes[0].replace || plan.changes[0].skip || plan.changes[0].public == nil {
+		t.Fatalf("existing P-256 key was not preserved: %+v, %v", plan, err)
+	}
+	extra := slotConfig{Slot: reconcileRetired(t, 0x83), Name: "extra", Provider: "legacy", Purpose: PurposeSignature}
+	plan, err = planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(extra, piv.AlgorithmEd25519)}, pins, nil)
+	if err != nil || len(plan.slots) != 1 || plan.slots[0] != legacy || !plan.changes[0].skip {
+		t.Fatalf("unselected legacy slot was not retained: %+v, %v", plan, err)
+	}
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.PublicKey = other.Public()
+	card.infos[legacy.Slot] = info
+	if _, err := planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(extra, piv.AlgorithmEd25519)}, pins, nil); err == nil {
+		t.Fatal("changed unselected legacy identity was accepted")
+	}
+}
+
+func TestReconcileCertificateAndReadFailures(t *testing.T) {
+	card, _, _ := reconcileSignFixture(t)
+	legacy := slotConfig{Slot: piv.SlotAuthentication, Provider: "legacy", Purpose: PurposeSignature}
+	selected := []setupSlot{reconcileSlot(legacy, piv.AlgorithmEd25519)}
+	pub := card.infos[legacy.Slot].PublicKey
+	delete(card.infos, legacy.Slot)
+	card.certs = map[piv.Slot]*x509.Certificate{legacy.Slot: {PublicKey: pub}}
+	plan, err := planSetupReconciliation(card, card.serial, selected, nil, nil)
+	if err != nil || !plan.changes[0].skip || plan.changes[0].generate || plan.changes[0].replace {
+		t.Fatalf("non-P-256 certificate was not skipped: %+v, %v", plan, err)
+	}
+	card.certs = nil
+	card.infoErrors = map[piv.Slot]error{legacy.Slot: io.ErrClosedPipe}
+	if _, err := planSetupReconciliation(card, card.serial, selected, nil, nil); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("metadata error was not propagated: %v", err)
+	}
+	card.infoErrors = nil
+	card.version = piv.Version{Major: 4, Minor: 2}
+	plan, err = planSetupReconciliation(card, card.serial, selected, nil, nil)
+	if err != nil || !plan.changes[0].skip || plan.changes[0].generate || plan.changes[0].replace || len(plan.slots) != 0 {
+		t.Fatalf("old-card slot without a certificate was not skipped: %+v, %v", plan, err)
+	}
+	if a, err := setupAlgorithm(piv.Version{Major: 3, Minor: 4}, legacy); err != nil || a != 0 {
+		t.Fatalf("pre-4.0 classical slot was not deferred to reconciliation: %v, %v", a, err)
+	}
+}
+
+func TestReconcilePendingAndPrePinsLegacy(t *testing.T) {
+	card, pins, store := reconcileSignFixture(t)
+	pins.Pending = true
+	slots, _ := pins.configs()
+	plan, err := planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(slots[0], piv.AlgorithmEd25519)}, pins, store)
+	if err != nil || plan.changes[0].generate || plan.changes[0].newPQ {
+		t.Fatalf("pending snapshot did not preserve the prior identity: %+v, %v", plan, err)
+	}
+	empty := &enrollmentPins{Version: 1, Serial: card.serial, Pending: true}
+	legacy := slotConfig{Slot: piv.SlotAuthentication, Provider: "legacy", Purpose: PurposeSignature}
+	plan, err = planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(legacy, piv.AlgorithmEd25519)}, empty, nil)
+	if err != nil || !plan.changes[0].skip || plan.changes[0].generate {
+		t.Fatalf("empty pending marker exposed a non-P-256 key: %+v, %v", plan, err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.infos[piv.SlotAuthentication] = reconcileInfo(key.Public(), piv.AlgorithmEC256)
+	extra := slotConfig{Slot: reconcileRetired(t, 0x83), Name: "extra", Provider: "legacy", Purpose: PurposeSignature}
+	plan, err = planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(extra, piv.AlgorithmEd25519)}, nil, nil)
+	if err != nil || len(plan.slots) != 1 || plan.slots[0] != defaultSlotConfig()[0] || !plan.changes[0].skip {
+		t.Fatalf("pre-pins Authentication identity was not retained: %+v, %v", plan, err)
+	}
+}
+
+func TestReconcileReplacementLeavesOtherRecordIntact(t *testing.T) {
+	card, pins, store := reconcileSignFixture(t)
+	x, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{5}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kem, err := mlkem.NewDecapsulationKey768(bytes.Repeat([]byte{7}, mlkem.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := pqwire.NewKEMPublicKey(kem.EncapsulationKey(), x.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kemSlot := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Provider: "split", Purpose: PurposeEncryption}
+	wire := pub.Marshal()
+	record := pqRecord{Slot: byte(kemSlot.Slot.Key), Pub: wire}
+	before := bytes.Clone(store.Keys[0].Pub)
+	store.Keys = append(store.Keys, record)
+	pins.Records = append(pins.Records, enrollmentRecord{Slot: record.Slot, Public: wire})
+	pins.Slots = append(pins.Slots, pinSlot(kemSlot, wire))
+	card.infos[kemSlot.Slot] = reconcileInfo(x.PublicKey(), piv.AlgorithmX25519)
+	changed := card.infos[kemSlot.Slot]
+	changed.TouchPolicy = piv.TouchPolicyNever
+	card.infos[kemSlot.Slot] = changed
+	plan, err := planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(kemSlot, piv.AlgorithmX25519)}, pins, store)
+	if err != nil || !plan.dropPQ[record.Slot] || plan.dropPQ[0x9a] || !bytes.Equal(store.Keys[0].Pub, before) || len(plan.slots) != 2 {
+		t.Fatalf("KEM replacement affected the unselected signing record: %+v, %v", plan, err)
+	}
+}
+
+func TestReconcileLegacyP256CertificatesAndHybridFirmware(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, purpose := range []SlotPurpose{PurposeSignature, PurposeEncryption} {
+		t.Run(string(purpose), func(t *testing.T) {
+			sc := slotConfig{Slot: piv.SlotAuthentication, Provider: "legacy", Purpose: purpose}
+			card := &reconcileTestToken{serial: 817, version: piv.Version{Major: 4, Minor: 2},
+				certs: map[piv.Slot]*x509.Certificate{sc.Slot: {PublicKey: key.Public()}}}
+			selected, err := preflightSetup(card.version, []slotConfig{sc}, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := planSetupReconciliation(card, card.serial, selected, nil, nil)
+			if err != nil || len(plan.slots) != 1 || len(plan.changes) != 1 {
+				t.Fatalf("legacy plan: %+v, %v", plan, err)
+			}
+			change := plan.changes[0]
+			if change.skip || change.generate || change.replace || change.public != key.Public() {
+				t.Fatalf("legacy key was not kept: %+v", change)
+			}
+			if _, err := configuredPublicKey(card, sc); err != nil {
+				t.Fatalf("legacy public key is unusable: %v", err)
+			}
+		})
+	}
+	for _, sc := range []slotConfig{
+		{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384},
+		{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"},
+	} {
+		if _, err := preflightSetup(piv.Version{Major: 4, Minor: 2}, []slotConfig{sc}, piv.TouchPolicyAlways, piv.PINPolicyOnce); err == nil ||
+			!strings.Contains(err.Error(), "PQ key generation requires YubiKey firmware 4.3 or later") {
+			t.Fatalf("old hybrid firmware was accepted: %v", err)
+		}
+	}
+}
