@@ -12,7 +12,7 @@ import (
 func boundPQIndex(yk runtimeToken, slots []slotConfig) (*pqIndex, error) {
 	serial, err := yk.Serial()
 	if err != nil {
-		return nil, fmt.Errorf("read YubiKey serial for PQ enrollment: %w", err)
+		return nil, fmt.Errorf(daemonReadPQSerialFailed, err)
 	}
 	return readAndValidateSplit(yk, serial, slots)
 }
@@ -23,7 +23,7 @@ func (a *Agent) withPQSeed(index *pqIndex, record *pqRecord, sealed bool, use fu
 	// index and record are from the already validated public binding for this
 	// request. Do not repeat card metadata operations after the touch.
 	if index.Serial != a.session.serial {
-		return errors.New("invalid on-card PQ unlock request")
+		return errors.New(daemonInvalidPQUnlock)
 	}
 	card, ok := a.session.token.(pqObjectReader)
 	if !ok {

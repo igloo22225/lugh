@@ -18,14 +18,14 @@ var scriptTemplate = template.Must(template.New("script").Parse(`
 var app = Application.currentApplication()
 app.includeStandardAdditions = true
 app.displayDialog(
-	"YubiKey serial number: {{ .Serial }} " +
-	"({{ .Tries }} tries remaining)\n\n" +
-	"🔢 Enter the PIN that unlocks your YubiKey:", {
+	"` + promptDarwinPINSerial + `" +
+	"` + promptDarwinPINTries + `\n\n" +
+	"` + promptPINEnter + `", {
     defaultAnswer: "",
-	withTitle: "🔢 YubiKey PIN",
-    buttons: ["Cancel", "OK"],
-    defaultButton: "OK",
-	cancelButton: "Cancel",
+	withTitle: "` + promptPINTitle + `",
+    buttons: ["` + promptPINCancel + `", "` + promptPINOK + `"],
+    defaultButton: "` + promptPINOK + `",
+	cancelButton: "` + promptPINCancel + `",
     hiddenAnswer: true,
 })`))
 
@@ -42,13 +42,13 @@ func getPIN(serial uint32, retries int) (string, error) {
 	out, err := c.Output()
 	defer clear(out)
 	if err != nil {
-		return "", fmt.Errorf("failed to execute osascript: %v", err)
+		return "", fmt.Errorf(promptDarwinPINExecuteError, err)
 	}
 	var x struct {
 		PIN string `json:"textReturned"`
 	}
 	if err := json.Unmarshal(out, &x); err != nil {
-		return "", fmt.Errorf("failed to parse osascript output: %v", err)
+		return "", fmt.Errorf(promptDarwinPINParseError, err)
 	}
 	return x.PIN, nil
 }

@@ -62,7 +62,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 				return nil, err
 			}
 			if err := checkSetupLayout(saved); err != nil {
-				return nil, fmt.Errorf("invalid pinned layout: %w", err)
+				return nil, fmt.Errorf(msgAutoPQInvalidPinnedLayout, err)
 			}
 		}
 		for _, sc := range saved {
@@ -97,12 +97,12 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 					continue
 				}
 				if uint32(r.Classical) != base.Slot.Key {
-					return nil, fmt.Errorf("interrupted native pair reserves slot %s for its PQ component", base.Slot)
+					return nil, fmt.Errorf(msgAutoPQInterruptedReservedSlot, base.Slot)
 				}
 				_, pendingPQ := r.configs()
 				pendingPQ.Purpose, pendingPQ.KEMCurve, pendingPQ.SignatureAlgorithm = base.Purpose, base.KEMCurve, base.SignatureAlgorithm
 				if !matchesNativeReplacement(r, pendingPQ) || pq.Slot.Key != 0 && !matchesNativeReplacement(r, pq) {
-					return nil, fmt.Errorf("interrupted native pair for %s requires its original purpose and algorithm", slotDisplayName(base))
+					return nil, fmt.Errorf(msgAutoPQInterruptedAlgorithm, slotDisplayName(base))
 				}
 				if pq.Slot.Key == 0 && occupied != nil {
 					pq = pendingPQ
@@ -111,27 +111,27 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 		}
 		if pq.Slot.Key == 0 && occupied != nil {
 			if pins != nil && pins.Pending {
-				return nil, fmt.Errorf("interrupted setup for %s: specify PQ placement explicitly to resume", slotDisplayName(base))
+				return nil, fmt.Errorf(msgAutoPQInterruptedPlacement, slotDisplayName(base))
 			}
 			pinnedSplit := slices.ContainsFunc(saved, func(sc slotConfig) bool {
 				return sc.Slot == base.Slot && sc.isSplit()
 			})
 			if pinned[base.Slot.Key] && !pinnedSplit {
-				return nil, fmt.Errorf("%s: classical slot %s has an incompatible enrolled key; choose another piv-slot or specify pq-slot to replace it", slotDisplayName(base), base.Slot)
+				return nil, fmt.Errorf(msgAutoPQIncompatibleClassicalSlot, slotDisplayName(base), base.Slot)
 			}
 			used, err := occupied(base.Slot)
 			if err != nil {
-				return nil, fmt.Errorf("checking classical slot %s for automatic placement: %w", base.Slot, err)
+				return nil, fmt.Errorf(msgAutoPQCheckClassicalSlot, base.Slot, err)
 			}
 			if used && !pinnedSplit {
-				return nil, fmt.Errorf("%s: classical slot %s already holds an unpinned key; choose another piv-slot or specify pq-slot to replace it", slotDisplayName(base), base.Slot)
+				return nil, fmt.Errorf(msgAutoPQUnpinnedClassicalSlot, slotDisplayName(base), base.Slot)
 			}
 			slot, err := vacantAutoPQSlot(base.Purpose, &reserved, occupied)
 			if err != nil {
 				return nil, err
 			}
 			if slot.Key == 0 {
-				return nil, fmt.Errorf("no free PQ slot for %s; free a slot or specify pq-slot to replace it", slotDisplayName(base))
+				return nil, fmt.Errorf(msgAutoPQNoFreeSlot, slotDisplayName(base))
 			}
 			pq = slotConfig{Slot: slot, Purpose: base.Purpose, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: base.Slot}
 		}
@@ -155,7 +155,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 	}
 	resolved = append(resolved, cfg.Slots[next:]...)
 	if err := checkSetupLayout(resolved); err != nil {
-		return nil, fmt.Errorf("automatic PQ placement conflicts with the configured identities: %w", err)
+		return nil, fmt.Errorf(msgAutoPQLayoutConflict, err)
 	}
 	return resolved, nil
 }
@@ -175,7 +175,7 @@ func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, veri
 		wire := pins.Slots[i].Public
 		key, err := (&pqRecord{Slot: byte(base.Slot.Key), Pub: wire}).publicKey()
 		if err != nil || key.Type() != want {
-			return slotConfig{}, fmt.Errorf("saved on-token PQ identity %s does not match requested algorithm %s", slotDisplayName(sc), want)
+			return slotConfig{}, fmt.Errorf(msgAutoPQAlgorithmMismatch, slotDisplayName(sc), want)
 		}
 		if verify != nil {
 			if err := verify(sc, wire); err != nil {
@@ -206,7 +206,7 @@ func vacantAutoPQSlot(purpose SlotPurpose, reserved *[256]bool, occupied func(pi
 		}
 		used, err := occupied(slot)
 		if err != nil {
-			return piv.Slot{}, fmt.Errorf("checking PQ slot %s for automatic placement: %w", slot, err)
+			return piv.Slot{}, fmt.Errorf(msgAutoPQCheckSlot, slot, err)
 		}
 		if !used {
 			return slot, nil
@@ -219,10 +219,10 @@ func vacantAutoPQSlot(purpose SlotPurpose, reserved *[256]bool, occupied func(pi
 func verifyAutoPQPin(yk runtimeToken, sc slotConfig, wire []byte) error {
 	key, err := configuredPublicKey(yk, sc)
 	if err != nil {
-		return fmt.Errorf("checking saved on-token PQ identity %s: %w", slotDisplayName(sc), err)
+		return fmt.Errorf(msgAutoPQCheckSavedIdentity, slotDisplayName(sc), err)
 	}
 	if !bytes.Equal(key.Marshal(), wire) {
-		return fmt.Errorf("saved on-token PQ identity %s has changed", slotDisplayName(sc))
+		return fmt.Errorf(msgAutoPQChangedIdentity, slotDisplayName(sc))
 	}
 	return nil
 }

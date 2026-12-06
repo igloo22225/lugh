@@ -2,7 +2,7 @@ package agent
 
 import "errors"
 
-var errCardPQObjectReadRequired = errors.New("on-card PQ storage requires PIV object support; see the README for build instructions")
+var errCardPQObjectReadRequired = errors.New(msgCardPQObjectReadRequired)
 
 // The piv-go fork provides these interfaces. Reads do not select an applet or
 // change the PIN state.

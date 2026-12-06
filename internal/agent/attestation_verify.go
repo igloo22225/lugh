@@ -24,7 +24,7 @@ func verifyAttestations(attestationsPath, keysPath string, out io.Writer) error 
 	if err := scanAttestationFile(keysPath, func(line int, text string) error {
 		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(text))
 		if err != nil {
-			return fmt.Errorf("invalid OpenSSH public key: %w", err)
+			return fmt.Errorf(msgAttestVerifyInvalidPublicKey, err)
 		}
 		wireKey := string(key.Marshal())
 		keyLines[wireKey] = append(keyLines[wireKey], line)
@@ -33,7 +33,7 @@ func verifyAttestations(attestationsPath, keysPath string, out io.Writer) error 
 		return err
 	}
 	if len(keyLines) == 0 {
-		return fmt.Errorf("%s: no public keys found", keysPath)
+		return fmt.Errorf(msgAttestVerifyNoPublicKeys, keysPath)
 	}
 
 	matched := 0
@@ -44,22 +44,22 @@ func verifyAttestations(attestationsPath, keysPath string, out io.Writer) error 
 		}
 		key, err := ssh.NewPublicKey(leaf.PublicKey)
 		if err != nil {
-			return fmt.Errorf("unsupported OpenSSH key in attestation: %w", err)
+			return fmt.Errorf(msgAttestVerifyUnsupportedPublicKey, err)
 		}
 		wireKey := string(key.Marshal())
 		lines := keyLines[wireKey]
 		if len(lines) == 0 {
-			return fmt.Errorf("no unmatched public key in %s matches this attestation", keysPath)
+			return fmt.Errorf(msgAttestVerifyNoUnmatchedKey, keysPath)
 		}
 		keyLines[wireKey] = lines[1:]
 		matched++
-		_, err = fmt.Fprintf(out, "Attestation line %d matches public key line %d (%s)\n", line, lines[0], describeAttestationLeaf(leaf))
+		_, err = fmt.Fprintf(out, msgAttestVerifyMatch, line, lines[0], describeAttestationLeaf(leaf))
 		return err
 	}); err != nil {
 		return err
 	}
 	if matched == 0 {
-		return fmt.Errorf("%s: no attestations found", attestationsPath)
+		return fmt.Errorf(msgAttestVerifyNoAttestations, attestationsPath)
 	}
 	firstUnmatched := 0
 	for _, lines := range keyLines {
@@ -68,9 +68,9 @@ func verifyAttestations(attestationsPath, keysPath string, out io.Writer) error 
 		}
 	}
 	if firstUnmatched != 0 {
-		return fmt.Errorf("%s:%d: no matching attestation", keysPath, firstUnmatched)
+		return fmt.Errorf(msgAttestVerifyNoMatch, keysPath, firstUnmatched)
 	}
-	_, err := fmt.Fprintln(out, "Consistency checks passed. The supplied intermediates were not verified against a trusted root.")
+	_, err := fmt.Fprintln(out, msgAttestVerifyConsistency)
 	return err
 }
 
@@ -87,11 +87,11 @@ func scanAttestationFile(path string, visit func(line int, text string) error) e
 			continue
 		}
 		if err := visit(line, text); err != nil {
-			return fmt.Errorf("%s:%d: %w", path, line, err)
+			return fmt.Errorf(msgAttestVerifyFileLine, path, line, err)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return fmt.Errorf(msgAttestVerifyReadFile, path, err)
 	}
 	return nil
 }
@@ -99,18 +99,18 @@ func scanAttestationFile(path string, visit func(line int, text string) error) e
 func verifyAttestationPair(text string) (*x509.Certificate, error) {
 	leafText, intermediateText, ok := strings.Cut(text, "|")
 	if !ok {
-		return nil, fmt.Errorf("expected base64(leaf)|base64(intermediate)")
+		return nil, fmt.Errorf(msgAttestVerifyExpectedPair)
 	}
 	leaf, err := decodeAttestationCertificate(leafText)
 	if err != nil {
-		return nil, fmt.Errorf("invalid leaf certificate: %w", err)
+		return nil, fmt.Errorf(msgAttestVerifyInvalidLeaf, err)
 	}
 	intermediate, err := decodeAttestationCertificate(intermediateText)
 	if err != nil {
-		return nil, fmt.Errorf("invalid intermediate certificate: %w", err)
+		return nil, fmt.Errorf(msgAttestVerifyInvalidIntermediate, err)
 	}
 	if leaf.Equal(intermediate) {
-		return nil, fmt.Errorf("leaf and intermediate certificates are identical")
+		return nil, fmt.Errorf(msgAttestVerifyIdenticalCertificates)
 	}
 	roots := x509.NewCertPool()
 	if !intermediate.BasicConstraintsValid {
@@ -120,7 +120,7 @@ func verifyAttestationPair(text string) (*x509.Certificate, error) {
 	}
 	roots.AddCert(intermediate)
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
-		return nil, fmt.Errorf("leaf does not verify against the supplied intermediate: %w", err)
+		return nil, fmt.Errorf(msgAttestVerifyLeafVerification, err)
 	}
 	return leaf, nil
 }
@@ -141,13 +141,13 @@ func decodeAttestationCertificate(text string) (*x509.Certificate, error) {
 
 func describeAttestationLeaf(leaf *x509.Certificate) string {
 	const prefix = "YubiKey PIV Attestation "
-	slot := "unknown"
+	slot := msgAttestVerifyUnknown
 	if suffix, ok := strings.CutPrefix(leaf.Subject.CommonName, prefix); ok && len(suffix) == 2 {
 		if id, err := strconv.ParseUint(suffix, 16, 8); err == nil {
 			slot = fmt.Sprintf("%02x", id)
 		}
 	}
-	serial, model := "unknown", "unknown model"
+	serial, model := msgAttestVerifyUnknown, msgAttestVerifyUnknownModel
 	for _, ext := range leaf.Extensions {
 		switch ext.Id.String() {
 		case "1.3.6.1.4.1.41482.3.7": // Yubico serial number
@@ -161,5 +161,5 @@ func describeAttestationLeaf(leaf *x509.Certificate) string {
 			}
 		}
 	}
-	return fmt.Sprintf("slot %s, serial %s, %s", slot, serial, model)
+	return fmt.Sprintf(msgAttestVerifyDescription, slot, serial, model)
 }

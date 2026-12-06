@@ -23,7 +23,7 @@ const (
 	algorithmMLKEM768 = piv.AlgorithmMLKEM768
 )
 
-var errHardwareBuildRequired = errors.New("on-token PQ requires the optional hardware-enabled build")
+var errHardwareBuildRequired = errors.New(msgHardwareBuildRequired)
 
 func freshHardwareSigningSlots() []slotConfig {
 	return []slotConfig{
@@ -38,40 +38,40 @@ func hardwarePairedPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, err
 	}
 	pq, err := yk.KeyInfo(sc.Slot)
 	if err != nil {
-		return nil, fmt.Errorf("PQ slot %s: %w", sc.Slot, err)
+		return nil, fmt.Errorf(hardwarePQSlotError, sc.Slot, err)
 	}
 	classical, err := yk.KeyInfo(sc.PairedSlot)
 	if err != nil {
-		return nil, fmt.Errorf("classical slot %s: %w", sc.PairedSlot, err)
+		return nil, fmt.Errorf(msgClassicalSlotError, sc.PairedSlot, err)
 	}
 	if !validPQPINPolicy(pq.PINPolicy) || pq.PINPolicy != classical.PINPolicy ||
 		!validPQTouchPolicy(pq.TouchPolicy) || classical.TouchPolicy != piv.TouchPolicyNever {
-		return nil, errors.New("paired keys require matching PIN policies (never, once, or always), a valid PQ touch policy, and classical touch-never")
+		return nil, errors.New(hardwarePairPolicyMismatch)
 	}
 	if sc.Purpose == PurposeSignature {
 		pqKey, ok := pq.PublicKey.(*mldsa.PublicKey)
 		if !ok {
-			return nil, fmt.Errorf("PQ slot %s must contain an ML-DSA key", sc.Slot)
+			return nil, fmt.Errorf(hardwareSlotNeedsMLDSA, sc.Slot)
 		}
 		pub, err := pqwire.NewCompositePublicKey(pqKey, classical.PublicKey)
 		if err != nil {
-			return nil, fmt.Errorf("signing slots %s and %s: %w", sc.Slot, sc.PairedSlot, err)
+			return nil, fmt.Errorf(hardwareSigningSlotsError, sc.Slot, sc.PairedSlot, err)
 		}
 		if want := sc.signatureSuite(); pub.Type() != want {
-			return nil, fmt.Errorf("signing slots %s and %s must use %s", sc.Slot, sc.PairedSlot, want)
+			return nil, fmt.Errorf(hardwareSigningSuiteMismatch, sc.Slot, sc.PairedSlot, want)
 		}
 		return pub, nil
 	}
 	pqKey, ok := pq.PublicKey.(*mlkem.EncapsulationKey768)
 	if !ok {
-		return nil, fmt.Errorf("PQ slot %s must contain ML-KEM-768", sc.Slot)
+		return nil, fmt.Errorf(hardwareSlotNeedsMLKEM, sc.Slot)
 	}
 	classicalKey, err := pivKEMPublicKey(classical.PublicKey)
 	if err != nil {
-		return nil, fmt.Errorf("classical slot %s: %w", sc.PairedSlot, err)
+		return nil, fmt.Errorf(msgClassicalSlotError, sc.PairedSlot, err)
 	}
 	if want := sc.kemClassicalCurve(); classicalKey.Curve() != want {
-		return nil, fmt.Errorf("classical slot %s must contain %s", sc.PairedSlot, want)
+		return nil, fmt.Errorf(hardwareClassicalCurveMismatch, sc.PairedSlot, want)
 	}
 	return pqwire.NewKEMPublicKey(pqKey, classicalKey)
 }
@@ -114,7 +114,7 @@ func (s *hardwareCompositeSigner) SignWithAlgorithm(rand io.Reader, data []byte,
 func (a *Agent) hardwareSigner(public *pqwire.CompositePublicKey) (ssh.AlgorithmSigner, error) {
 	info, err := a.session.token.KeyInfo(a.slotConfig.Slot)
 	if err != nil {
-		return nil, fmt.Errorf("PQ slot %s: %w", a.slotConfig.Slot, err)
+		return nil, fmt.Errorf(hardwarePQSlotError, a.slotConfig.Slot, err)
 	}
 	prompt, cleanup := hardwarePairPrompt(a, info.PINPolicy)
 	pq, err := a.privateKeyWithPolicy(a.slotConfig.Slot, public.PQ(), info.PINPolicy, prompt)
@@ -138,10 +138,10 @@ func (a *Agent) hardwareSigner(public *pqwire.CompositePublicKey) (ssh.Algorithm
 func (a *Agent) hardwareDecapsulate(public *pqwire.KEMPublicKey, req pqwire.KEMRequest) (*ssh.Signature, error) {
 	info, err := a.session.token.KeyInfo(a.slotConfig.Slot)
 	if err != nil {
-		return nil, fmt.Errorf("PQ slot %s: %w", a.slotConfig.Slot, err)
+		return nil, fmt.Errorf(hardwarePQSlotError, a.slotConfig.Slot, err)
 	}
 	if !validPQPINPolicy(info.PINPolicy) || !validPQTouchPolicy(info.TouchPolicy) {
-		return nil, fmt.Errorf("PQ slot %s has an unsupported PIN or touch policy", a.slotConfig.Slot)
+		return nil, fmt.Errorf(hardwareUnsupportedSlotPolicy, a.slotConfig.Slot)
 	}
 	var prompt func() (string, error)
 	if info.PINPolicy == piv.PINPolicyAlways {
@@ -155,7 +155,7 @@ func (a *Agent) hardwareDecapsulate(public *pqwire.KEMPublicKey, req pqwire.KEMR
 	}
 	decapsulator, ok := pq.(crypto.Decapsulator)
 	if !ok {
-		return nil, errors.New("PIV key does not support ML-KEM decapsulation")
+		return nil, errors.New(hardwareNoDecapsulation)
 	}
 	agreement, err := a.pivECDHWithPolicy(a.slotConfig.PairedSlot, public.Classical(), info.PINPolicy, prompt)
 	if err != nil {

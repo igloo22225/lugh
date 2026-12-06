@@ -19,7 +19,7 @@ func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState
 	data, err := card.ReadObject(cardPQDataTag(slot))
 	if err != nil {
 		clear(data)
-		return nil, fmt.Errorf("reading PQ data for slot %02x: %w", slot, err)
+		return nil, fmt.Errorf(setupMsgReadPQData, slot, err)
 	}
 	if !bytes.HasPrefix(data, []byte(cardPQDataMagic)) {
 		clear(data)
@@ -59,7 +59,7 @@ func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState
 	obj, err := parseCardPQObject(slot, data)
 	if err != nil {
 		clear(data)
-		return nil, fmt.Errorf("parsing PQ data for slot %02x: %w", slot, err)
+		return nil, fmt.Errorf(setupMsgParsePQData, slot, err)
 	}
 	return obj, nil
 }
@@ -76,7 +76,7 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 	}
 	for slot := range plan.dropPQ {
 		if setupPQRecord(s.store, slot) != nil {
-			return fmt.Errorf("interrupted replacement of pinned PQ record %02x cannot be resumed safely", slot)
+			return fmt.Errorf(setupMsgInterruptedPQReplacement, slot)
 		}
 	}
 	oldSlots, err := s.pins.configs()
@@ -89,7 +89,7 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 		}
 		for _, old := range oldSlots {
 			if setupIdentityOf(old) == setupIdentityOf(change.slot.slotConfig) {
-				return fmt.Errorf("interrupted replacement of pinned identity %s cannot be resumed safely", slotDisplayName(old))
+				return fmt.Errorf(setupMsgInterruptedIdentityReplacement, slotDisplayName(old))
 			}
 		}
 	}
@@ -115,7 +115,7 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 		clearCardPQObject(obj)
 		if !owned {
 			if i, ok := selected[slot]; ok && hasHybrid && !plan.changes[i].slot.isSplit() {
-				return fmt.Errorf("slot %02x has unowned C2SP hybrid data; refusing to replace the key", slot)
+				return fmt.Errorf(setupMsgUnownedC2SPHybridData, slot)
 			}
 			continue
 		}
@@ -124,11 +124,11 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 		}
 		i, ok := selected[slot]
 		if !ok {
-			return fmt.Errorf("pending enrollment has an unselected PQ seed in slot %02x; retry with the original YAML configuration", slot)
+			return fmt.Errorf(setupMsgUnselectedPendingSeed, slot)
 		}
 		change := &plan.changes[i]
 		if change.skip {
-			return fmt.Errorf("slot %02x has an interrupted hybrid; retry with its hybrid configuration", slot)
+			return fmt.Errorf(setupMsgInterruptedHybrid, slot)
 		}
 		if change.previous != nil {
 			continue
@@ -138,7 +138,7 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 			// key generation. Authenticate the still-current seed.
 			change.generate = true
 			change.replace = true
-			change.reason = "the interrupted hybrid will be replaced"
+			change.reason = setupMsgInterruptedHybridReason
 			plan.dropPQ[slot] = true
 			plan.recoverPQ[slot] = i
 		} else if change.adopt == nil {
@@ -168,22 +168,22 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 			return nil, err
 		}
 		if obj == nil {
-			return nil, fmt.Errorf("pending PQ seed in slot %02x is no longer current", slot)
+			return nil, fmt.Errorf(setupMsgPendingSeedNotCurrent, slot)
 		}
 		defer clearCardPQObject(obj)
 		if !obj.ownsHybrid() {
-			return nil, fmt.Errorf("pending PQ seed in slot %02x is not an owned hybrid", slot)
+			return nil, fmt.Errorf(setupMsgPendingSeedNotOwned, slot)
 		}
 		sealed := cardSlotSealed(plan.cardSlots, slot)
 		if (obj.entries[obj.hybrid].entryType == cardPQEntrySealed) != sealed {
-			return nil, fmt.Errorf("pending PIV hybrid in slot %02x does not match its PIN policy", slot)
+			return nil, fmt.Errorf(setupMsgPendingHybridPolicyMismatch, slot)
 		}
 		if _, err := yk.Certificate(change.slot.Slot); !errors.Is(err, piv.ErrNotFound) {
-			return nil, fmt.Errorf("pending PIV hybrid in slot %02x no longer has an empty certificate slot", slot)
+			return nil, fmt.Errorf(setupMsgPendingCertificateNotEmpty, slot)
 		}
 		seed, oid, err := openHybridSeed(obj, key, slot, sealed)
 		if err != nil {
-			return nil, fmt.Errorf("authenticating pending hybrid in slot %02x: %w", slot, err)
+			return nil, fmt.Errorf(setupMsgAuthenticatePendingHybrid, slot, err)
 		}
 		config, public := change.slot.slotConfig, change.public
 		if plan.dropPQ[slot] {
@@ -204,19 +204,19 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		record, err := deriveSetupPQRecord(config, public, seed)
 		clear(seed)
 		if err != nil {
-			return nil, fmt.Errorf("deriving pending PIV hybrid in slot %02x: %w", slot, err)
+			return nil, fmt.Errorf(setupMsgDerivePendingHybrid, slot, err)
 		}
 		wantOID, err := hybridKeyOID(record)
 		if err != nil {
 			return nil, err
 		}
 		if !wantOID.Equal(oid) {
-			return nil, fmt.Errorf("pending PIV hybrid in slot %02x does not match the requested suite", slot)
+			return nil, fmt.Errorf(setupMsgPendingHybridSuiteMismatch, slot)
 		}
 		clearCardPQObject(obj)
 		if plan.dropPQ[slot] {
 			if err := preflightHybridPQRecord(card, slot, record, cardSlotBinding(plan.cardSlots, slot)); err != nil {
-				return nil, fmt.Errorf("checking replacement of slot %02x: %w", slot, err)
+				return nil, fmt.Errorf(setupMsgCheckSlotReplacement, slot, err)
 			}
 			previous[slot] = record
 			delete(plan.recoverPQ, slot)
@@ -229,7 +229,7 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		return nil, nil
 	}
 	if err := validatePQIndex(f); err != nil {
-		return nil, fmt.Errorf("invalid recovered PQ layout: %w", err)
+		return nil, fmt.Errorf(setupMsgInvalidRecoveredPQLayout, err)
 	}
 	return f, nil
 }

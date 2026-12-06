@@ -123,7 +123,7 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 	}
 	card, ok := yk.(pqObjectCard)
 	if !ok {
-		return errors.New("on-card software PQ requires PIV object support; see the README for build instructions")
+		return errors.New(setupMsgPQObjectSupportRequired)
 	}
 	if index != nil {
 		for i := range index.Keys {
@@ -135,7 +135,7 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 					return err
 				}
 				if err := preflightHybridPQRecord(card, record.Slot, previous, currentBinding); err != nil {
-					return fmt.Errorf("checking replacement of slot %02x: %w", record.Slot, err)
+					return fmt.Errorf(setupMsgCheckSlotReplacement, record.Slot, err)
 				}
 				continue
 			}
@@ -150,7 +150,7 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 				return err
 			}
 			if obj == nil {
-				return fmt.Errorf("slot %02x has no current PIV hybrid entry", record.Slot)
+				return fmt.Errorf(setupMsgNoCurrentHybridEntry, record.Slot)
 			}
 			expectedEntryType := cardPQEntrySealed
 			if !cardSlotSealed(plan.cardSlots, record.Slot) {
@@ -159,7 +159,7 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 			matches := obj.hybrid >= 0 && obj.entries[obj.hybrid].entryType == expectedEntryType && bytes.Equal(obj.binding, binding)
 			clearCardPQObject(obj)
 			if !matches {
-				return fmt.Errorf("slot %02x has no matching PIV hybrid entry for its PIN policy", record.Slot)
+				return fmt.Errorf(setupMsgNoMatchingHybridEntry, record.Slot)
 			}
 		}
 	}
@@ -170,17 +170,17 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 		}
 		if change.previous != nil {
 			if err := preflightHybridPQRecord(card, slot, change.previous, cardSlotBinding(plan.cardSlots, slot)); err != nil {
-				return fmt.Errorf("checking replacement of slot %02x: %w", slot, err)
+				return fmt.Errorf(setupMsgCheckSlotReplacement, slot, err)
 			}
 		} else if change.newPQ && setupPQRecord(index, slot) == nil {
 			if plan.cardSlots[uint32(slot)].unverifiedEmpty {
 				data, err := card.ReadObject(cardPQDataTag(slot))
 				clear(data)
 				if err == nil {
-					return fmt.Errorf("slot %02x has existing PIV data object; refusing to overwrite without slot metadata", slot)
+					return fmt.Errorf(setupMsgExistingPIVObject, slot)
 				}
 				if !errors.Is(err, piv.ErrNotFound) {
-					return fmt.Errorf("reading PQ data for slot %02x: %w", slot, err)
+					return fmt.Errorf(setupMsgReadPQData, slot, err)
 				}
 				continue
 			}
@@ -210,7 +210,7 @@ func checkSetupNonWrapping(plan setupReconciliation, allowRecovery bool) error {
 		if change.newPQ && !change.generate {
 			index, recovering := plan.recoverPQ[byte(change.slot.Slot.Key)]
 			if !allowRecovery || !recovering || index != i {
-				return errors.New("refusing to bind a new PQ seed to an existing PIV key")
+				return errors.New(setupMsgRefuseNewSeedOnExistingKey)
 			}
 		}
 		if change.slot.isPaired() {
@@ -219,13 +219,13 @@ func checkSetupNonWrapping(plan setupReconciliation, allowRecovery bool) error {
 				if peer.slot.Slot == change.slot.PairedSlot && peer.slot.PairedSlot == change.slot.Slot {
 					found = true
 					if change.generate != peer.generate {
-						return errors.New("refusing to pair a new PQ key with an existing classical key")
+						return errors.New(setupMsgRefuseNewPQOnExistingClassical)
 					}
 					break
 				}
 			}
 			if !found {
-				return errors.New("refusing an incomplete PQ pair")
+				return errors.New(setupMsgRefuseIncompletePQPair)
 			}
 		}
 	}
@@ -237,13 +237,13 @@ func checkSetupNonWrapping(plan setupReconciliation, allowRecovery bool) error {
 func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconciliation, authorize func() []byte, generate func(setupSlot) crypto.PublicKey) (*pqIndex, error) {
 	card, ok := yk.(pqObjectCard)
 	if !ok {
-		return nil, errors.New("on-card enrollment requires PIV object support; see the README for build instructions")
+		return nil, errors.New(setupMsgEnrollmentObjectSupportRequired)
 	}
 	if s.pins != nil && s.pins.Pending && !plan.pendingChecked {
-		return nil, errors.New("pending enrollment has not been checked for unselected PQ seeds")
+		return nil, errors.New(setupMsgPendingNotChecked)
 	}
 	if len(plan.slots) == 0 && len(plan.dropPQ) != 0 {
-		return nil, errors.New("replacement would leave no publishable enrollment")
+		return nil, errors.New(setupMsgNoPublishableEnrollment)
 	}
 	if err := checkSetupNonWrapping(plan, s.pins != nil && s.pins.Pending && plan.pendingChecked); err != nil {
 		return nil, err
@@ -254,16 +254,16 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 	})
 	for _, change := range plan.changes {
 		if change.newPQ && !canWriteCert {
-			return nil, errors.New("split enrollment needs a writable PIV certificate slot")
+			return nil, errors.New(setupMsgWritableCertificateRequired)
 		}
 		if change.certificate != nil {
 			slot := change.slot.Slot
 			current, err := yk.Certificate(slot)
 			if err != nil || current == nil || !bytes.Equal(current.Raw, change.certificate.Raw) {
-				return nil, fmt.Errorf("certificate in slot %s changed after planning; rerun setup", slot)
+				return nil, fmt.Errorf(setupMsgCertificateChanged, slot)
 			}
 			if change.generate && !canDeleteCert {
-				return nil, errors.New("certificate removal requires PIV object support; see the README for build instructions")
+				return nil, errors.New(setupMsgCertificateRemovalSupportRequired)
 			}
 		}
 	}
@@ -321,7 +321,7 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 		seed, err := openCardPQRecord(card, key, change.adopt, cardSlotSealed(plan.cardSlots, change.adopt.Slot))
 		clear(seed)
 		if err != nil {
-			return nil, fmt.Errorf("authenticating PIV hybrid in slot %s: %w", change.slot.Slot, err)
+			return nil, fmt.Errorf(setupMsgAuthenticateHybrid, change.slot.Slot, err)
 		}
 		if index == s.store {
 			index = &pqIndex{Serial: s.serial}
@@ -396,7 +396,7 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 		}
 		if !cardManifestSamePins(s.pins, &marker) {
 			if err := writeEnrollmentPins(card, managementKey, &marker, s.pins != nil); err != nil {
-				return nil, fmt.Errorf("reserving pending enrollment: %w", err)
+				return nil, fmt.Errorf(setupMsgReserveEnrollment, err)
 			}
 		}
 	}
@@ -415,10 +415,10 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 			if change.certificate != nil {
 				slot := change.slot.Slot
 				if err := deleter.DeleteCertificate(authorize(), slot); err != nil {
-					return nil, fmt.Errorf("removing old certificate in slot %s: %w", slot, err)
+					return nil, fmt.Errorf(setupMsgRemoveCertificate, slot, err)
 				}
 				if _, err := yk.Certificate(slot); !errors.Is(err, piv.ErrNotFound) {
-					return nil, fmt.Errorf("cannot verify certificate removal in slot %s", slot)
+					return nil, fmt.Errorf(setupMsgVerifyCertificateRemoval, slot)
 				}
 			}
 			pub = generate(change.slot)
@@ -493,7 +493,7 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 	}
 	if len(plan.slots) != 0 {
 		if err := writeEnrollmentPins(card, managementKey, pins, s.pins != nil || pending); err != nil {
-			return nil, fmt.Errorf("publishing public enrollment: %w", err)
+			return nil, fmt.Errorf(setupMsgPublishEnrollment, err)
 		}
 	}
 	return index, nil

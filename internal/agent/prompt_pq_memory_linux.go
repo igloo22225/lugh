@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var errPQSwap = errors.New("swap is active and this process may be swapped out")
+var errPQSwap = errors.New(daemonSwapActive)
 
 // protectPQMemory is best-effort: either control may be unavailable in a
 // restricted environment. Do this before reading or generating PQ secrets.

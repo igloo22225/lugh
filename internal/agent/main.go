@@ -39,91 +39,25 @@ import (
 // Run starts the command-line agent.
 func Run() {
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage of yubikey-agent:\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "  Setup:\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup\n")
-		fmt.Fprintf(os.Stderr, "\t\tProvision PQ signing on a fresh supported token; KEM requires explicit YAML configuration.\n")
+		fmt.Fprint(os.Stderr, cliUsageIntro)
 		if hardwarePQEnabled {
 			fmt.Fprintf(os.Stderr, "\t\t%s\n", experimentalHardwarePQ)
 		}
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -slot SLOT\n")
-		fmt.Fprintf(os.Stderr, "\t\tGenerate a key on a specific slot. Can be run on an already-\n")
-		fmt.Fprintf(os.Stderr, "\t\tprovisioned YubiKey to add a slot without wiping existing keys.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -touch POLICY\n")
-		fmt.Fprintf(os.Stderr, "\t\tSet the touch policy for generated keys. POLICY is one of:\n")
-		fmt.Fprintf(os.Stderr, "\t\t  always  - require a physical touch for every operation (default)\n")
-		fmt.Fprintf(os.Stderr, "\t\t  never   - never require a touch\n")
-		fmt.Fprintf(os.Stderr, "\t\t  cached  - require a touch, then cache for 15 seconds\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -pin-policy POLICY\n")
-		fmt.Fprintf(os.Stderr, "\t\tSet the PIN policy for generated keys. POLICY is one of:\n")
-		fmt.Fprintf(os.Stderr, "\t\t  once    - require a PIN once per session (default)\n")
-		fmt.Fprintf(os.Stderr, "\t\t  always  - require a PIN for every operation\n")
-		fmt.Fprintf(os.Stderr, "\t\t  never   - never require a PIN\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup -config CONFIG\n")
-		fmt.Fprintf(os.Stderr, "\t\tProvision the identities defined in the config file.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "  Dump:\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -dump\n")
-		fmt.Fprintf(os.Stderr, "\t\tShow all public keys in the layout saved on the connected YubiKey\n")
-		fmt.Fprintf(os.Stderr, "\t\t(the Authentication slot on legacy or unprovisioned keys).\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -dump -config CONFIG\n")
-		fmt.Fprintf(os.Stderr, "\t\tShow public keys for identities in the config file. If\n")
-		fmt.Fprintf(os.Stderr, "\t\tattestation is enabled in the config, attestation strings\n")
-		fmt.Fprintf(os.Stderr, "\t\tare printed alongside each key.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "  PIV storage:\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -storage\n")
-		fmt.Fprintf(os.Stderr, "\t\tShow per-key and shared PIV storage (firmware below 6).\n")
-		fmt.Fprintf(os.Stderr, "\t\tPrompts for the PIV PIN if needed to count protected objects.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "  Verify attestations offline:\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -config CONFIG -verify-attestation PAIRS -public-keys KEYS\n")
-		fmt.Fprintf(os.Stderr, "\t\tCheck certificate pairs against OpenSSH public keys, one entry per line.\n")
-		fmt.Fprintf(os.Stderr, "\t\tRequires attestation: true in CONFIG. Does not check a trusted root.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "  Agent:\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH\n")
-		fmt.Fprintf(os.Stderr, "\t\tRun the saved enrollment (default socket: PATH).\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH -config CONFIG\n")
-		fmt.Fprintf(os.Stderr, "\t\tRun one socket per identity; paired classical slots are components only.\n")
-		fmt.Fprintf(os.Stderr, "\t\tPATH is used as a base: each named identity\n")
-		fmt.Fprintf(os.Stderr, "\t\tproduces PATH-<name> (e.g. -l /tmp/agent.sock with an identity\n")
-		fmt.Fprintf(os.Stderr, "\t\tnamed \"main\" creates /tmp/agent.sock-main). Use name: \"\"\n")
-		fmt.Fprintf(os.Stderr, "\t\tfor PATH itself; omitting name uses the slot name.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "  Quiet:\n")
-		fmt.Fprintf(os.Stderr, "\tyubikey-agent -q\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "\t\t(Darwin only) don't beep on press notifications.\n")
-		fmt.Fprintf(os.Stderr, "\n")
-		fmt.Fprintf(os.Stderr, "  Slots:\n")
-		fmt.Fprintf(os.Stderr, "\tAuthentication     9a   (default when no config is provided)\n")
-		fmt.Fprintf(os.Stderr, "\tSignature          9c\n")
-		fmt.Fprintf(os.Stderr, "\tKeyManagement      9d\n")
-		fmt.Fprintf(os.Stderr, "\tCardAuthentication 9e\n")
-		fmt.Fprintf(os.Stderr, "\tRetired            82-95 (hex; use the ID in config or -slot)\n")
-		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprint(os.Stderr, cliUsageDetails)
 	}
 
-	socketPath := flag.String("l", "", "agent: path of the UNIX socket to listen on")
-	configPath := flag.String("config", "", "agent/setup: path to YAML config file")
-	resetFlag := flag.Bool("really-delete-all-piv-keys", false, "setup: reset the PIV applet")
-	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
-	setupSlot := flag.String("slot", "", "setup: PIV slot to configure (Authentication, Signature, KeyManagement, CardAuthentication, or retired slot 82-95)")
-	touchFlag := flag.String("touch", "always", `setup: touch policy for generated keys ("always", "never", or "cached")`)
-	pinPolicyFlag := flag.String("pin-policy", "once", `setup: PIN policy for generated keys ("once", "always", or "never")`)
-	dumpFlag := flag.Bool("dump", false, "dump: show all public keys on the connected YubiKey")
-	storageFlag := flag.Bool("storage", false, "storage: show stored PIV bytes per key (firmware below 6)")
-	verifyPath := flag.String("verify-attestation", "", "verify: path to attestation certificate pairs")
-	publicKeysPath := flag.String("public-keys", "", "verify: path to OpenSSH public keys")
-	quietFlag := flag.Bool("q", false, "quiet: Don't send beep on alert.")
+	socketPath := flag.String("l", "", cliHelpSocket)
+	configPath := flag.String("config", "", cliHelpConfig)
+	resetFlag := flag.Bool("really-delete-all-piv-keys", false, cliHelpReset)
+	setupFlag := flag.Bool("setup", false, cliHelpSetup)
+	setupSlot := flag.String("slot", "", cliHelpSlot)
+	touchFlag := flag.String("touch", "always", cliHelpTouch)
+	pinPolicyFlag := flag.String("pin-policy", "once", cliHelpPINPolicy)
+	dumpFlag := flag.Bool("dump", false, cliHelpDump)
+	storageFlag := flag.Bool("storage", false, cliHelpStorage)
+	verifyPath := flag.String("verify-attestation", "", cliHelpVerify)
+	publicKeysPath := flag.String("public-keys", "", cliHelpPublicKeys)
+	quietFlag := flag.Bool("q", false, cliHelpQuiet)
 	flag.Parse()
 
 	if flag.NArg() > 0 {
@@ -135,26 +69,26 @@ func Run() {
 	flag.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	verifyRequested := visited["verify-attestation"] || visited["public-keys"]
 	if *storageFlag && (verifyRequested || *setupFlag || *dumpFlag || visited["l"] || visited["config"]) {
-		log.Fatal("-storage cannot be combined with setup, dump, agent, config, or attestation verification options")
+		log.Fatal(cliStorageConflict)
 	}
 	if verifyRequested {
 		log.SetFlags(0)
 		if *verifyPath == "" || *publicKeysPath == "" {
-			log.Fatal("-verify-attestation and -public-keys must be used together")
+			log.Fatal(cliVerifyNeedsBothPaths)
 		}
 		if *setupFlag || *dumpFlag || visited["l"] || visited["slot"] ||
 			visited["touch"] || visited["pin-policy"] || visited["really-delete-all-piv-keys"] {
-			log.Fatal("attestation verification cannot be combined with agent, dump, or setup options")
+			log.Fatal(cliVerifyConflict)
 		}
 	}
 	if *setupFlag && *dumpFlag {
-		log.Fatalln("-setup and -dump are mutually exclusive")
+		log.Fatalln(cliSetupDumpConflict)
 	}
 	if !*setupFlag && (visited["slot"] || visited["touch"] || visited["pin-policy"] || visited["really-delete-all-piv-keys"]) {
-		log.Fatalln("-slot, -touch, -pin-policy, and -really-delete-all-piv-keys require -setup")
+		log.Fatalln(cliOptionsRequireSetup)
 	}
 	if *resetFlag && (visited["config"] || visited["slot"] || visited["touch"] || visited["pin-policy"]) {
-		log.Fatal("-really-delete-all-piv-keys cannot be combined with -config, -slot, -touch, or -pin-policy; run it alone, then run -setup")
+		log.Fatal(cliResetConflict)
 	}
 
 	if *quietFlag {
@@ -174,7 +108,7 @@ func Run() {
 		yk := connectForSetup()
 		defer yk.Close()
 		runReset(yk)
-		fmt.Println("✅ PIV applet reset. Run yubikey-agent -setup to provision a new key.")
+		fmt.Println(cliResetComplete)
 		return
 	}
 
@@ -183,13 +117,13 @@ func Run() {
 		var err error
 		cfg, err = loadConfig(*configPath)
 		if err != nil {
-			log.Fatalln("Failed to load config:", err)
+			log.Fatalln(cliConfigLoadFailed, err)
 		}
 	}
 
 	if verifyRequested {
 		if !cfg.Attestation {
-			log.Fatal("attestation verification requires attestation: true in the config")
+			log.Fatal(cliVerifyNeedsAttestation)
 		}
 		if err := verifyAttestations(*verifyPath, *publicKeysPath, os.Stdout); err != nil {
 			log.Fatal(err)
@@ -253,7 +187,7 @@ func Run() {
 				log.Fatalln(err)
 			}
 			if conditional && !slices.Contains(selected, sc) {
-				log.Fatalf("slot %s is not configured for the connected YubiKey", sc.Slot)
+				log.Fatalf(cliSlotNotConfigured, sc.Slot)
 			}
 			if sc.isPaired() {
 				var pair []slotConfig
@@ -288,7 +222,7 @@ func Run() {
 			os.Exit(1)
 		}
 		if memoryErr != nil {
-			log.Printf("Warning: post-quantum secrets may be written to swap (%v). Run the agent with the systemd unit; see systemd.md.", memoryErr)
+			log.Printf(daemonSwapWarning, memoryErr)
 		}
 		runAgent(*socketPath, cfg)
 	}
@@ -312,8 +246,7 @@ func validateSlotPurposes(yk runtimeToken, slots []slotConfig) error {
 			continue
 		}
 		if _, err := unpairedPublicKey(sc, pub); err != nil {
-			return fmt.Errorf("slot %s is configured for %s but does not contain a P-256 key: %w",
-				slotDisplayName(sc), sc.Purpose, err)
+			return fmt.Errorf(daemonSlotPurposeMismatch, slotDisplayName(sc), sc.Purpose, err)
 		}
 	}
 	return nil
@@ -324,9 +257,9 @@ func runAgent(socketPath string, cfg parsedConfig) {
 	syscall.Umask(0077)
 
 	if term.IsTerminal(int(os.Stdin.Fd())) {
-		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
-		log.Println("Running multiple instances is likely to lead to conflicts.")
-		log.Println("Consider using the launchd or systemd services.")
+		log.Println(daemonBackgroundWarning)
+		log.Println(daemonMultipleInstancesWarning)
+		log.Println(daemonServiceSuggestion)
 	}
 
 	// All agents share a single YubiKey session and mutex, since PIV
@@ -339,7 +272,7 @@ func runAgent(socketPath string, cfg parsedConfig) {
 		}
 		yks.slots, err = resolveRuntimeSlots(yk, cfg)
 		if err == nil && !cfg.ExplicitSlots && upstreamUpgradeAvailable(yk) {
-			log.Printf("A post-quantum key can be added next to your existing key: run yubikey-agent -setup. It will be served on %s-pq.", socketPath)
+			log.Printf(daemonPQUpgradeSuggestion, socketPath)
 		}
 		if err == nil {
 			err = yks.setToken(yk)
@@ -352,7 +285,7 @@ func runAgent(socketPath string, cfg parsedConfig) {
 		yks.offline = true
 	}
 	if err != nil {
-		log.Fatalln("Slot configuration mismatch:", err)
+		log.Fatalln(daemonConfigMismatch, err)
 	}
 
 	yks.mu.Lock()
@@ -394,24 +327,24 @@ func (s *ykSession) listen(sc slotConfig) error {
 
 	if info, err := os.Lstat(agentSocketPath); err == nil && info.Mode().Type() == os.ModeSocket {
 		if err := os.Remove(agentSocketPath); err != nil {
-			return fmt.Errorf("failed to remove old agent socket: %w", err)
+			return fmt.Errorf(daemonRemoveSocketFailed, err)
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(agentSocketPath), 0700); err != nil {
-		return fmt.Errorf("failed to create UNIX socket folder: %w", err)
+		return fmt.Errorf(daemonCreateSocketFolderFailed, err)
 	}
 	l, err := net.Listen("unix", agentSocketPath)
 	if err != nil {
-		return fmt.Errorf("failed to listen on UNIX socket: %w", err)
+		return fmt.Errorf(daemonListenFailed, err)
 	}
 	if err := os.Chmod(agentSocketPath, 0600); err != nil {
 		l.Close()
-		return fmt.Errorf("failed to restrict UNIX socket permissions: %w", err)
+		return fmt.Errorf(daemonSocketPermissionsFailed, err)
 	}
 	s.agents = append(s.agents, a)
 	s.listeners = append(s.listeners, l)
 
-	log.Printf("Listening on %s (%s)", agentSocketPath, slotDisplayName(sc))
+	log.Printf(daemonListening, agentSocketPath, slotDisplayName(sc))
 
 	go func() {
 		for {
@@ -424,11 +357,11 @@ func (s *ykSession) listen(sc slotConfig) error {
 					Temporary() bool
 				}
 				if err, ok := err.(temporary); ok && err.Temporary() {
-					log.Println("Temporary Accept error, sleeping 1s:", err)
+					log.Println(daemonTemporaryAcceptError, err)
 					time.Sleep(1 * time.Second)
 					continue
 				}
-				log.Fatalln("Failed to accept connections:", err)
+				log.Fatalln(daemonAcceptFailed, err)
 			}
 			go a.serveConn(c)
 		}
@@ -491,10 +424,10 @@ type agentToken interface {
 func (s *ykSession) setToken(token agentToken) error {
 	serial, err := token.Serial()
 	if err != nil {
-		return fmt.Errorf("cannot identify YubiKey: %w", err)
+		return fmt.Errorf(daemonIdentifyFailed, err)
 	}
 	if serial == 0 {
-		return errors.New("YubiKey has no usable serial")
+		return errors.New(msgNoUsableSerial)
 	}
 	s.serial = serial
 	if err := validateSlotPurposes(token, s.slots); err != nil {
@@ -526,7 +459,7 @@ var _ agent.ExtendedAgent = &Agent{}
 func (a *Agent) serveConn(c net.Conn) {
 	defer c.Close()
 	if err := agent.ServeAgent(a, c); err != io.EOF {
-		log.Println("Agent client connection ended with error:", err)
+		log.Println(daemonClientError, err)
 	}
 }
 
@@ -539,7 +472,7 @@ func healthy(yk agentToken) bool {
 
 func (a *Agent) ensureYK() error {
 	if a.session.closing {
-		return errors.New("agent is stopping")
+		return errors.New(daemonStopping)
 	}
 	if a.session.token == nil || !healthy(a.session.token) {
 		if err := a.session.reconnect(); err != nil {
@@ -548,7 +481,7 @@ func (a *Agent) ensureYK() error {
 	}
 	if !slices.Contains(a.session.slots, a.slotConfig) {
 		// A socket opened at an offline start that the token doesn't have.
-		return errors.New("YubiKey enrollment has no identity for this socket")
+		return errors.New(daemonNoSocketIdentity)
 	}
 	return nil
 }
@@ -576,7 +509,7 @@ func (s *ykSession) reconnect() error {
 	}
 	slots, err := resolveRuntimeSlots(yk, s.cfg)
 	if err == nil && !slices.Equal(slots, s.slots) {
-		err = errors.New("YubiKey enrollment does not match the daemon's listeners; restart with the intended token")
+		err = errors.New(daemonEnrollmentMismatch)
 	}
 	if err != nil {
 		s.closeToken()
@@ -595,7 +528,7 @@ func openYK() (yk *piv.YubiKey, err error) {
 		return nil, err
 	}
 	if len(cards) == 0 {
-		return nil, errors.New("no YubiKey detected")
+		return nil, errors.New(msgNoYubiKey)
 	}
 	// TODO: support multiple YubiKeys. For now, select the first one that opens
 	// successfully, to skip any internal unused smart card readers.
@@ -633,7 +566,7 @@ func (a *Agent) getPIN() (string, error) {
 		err := a.showNotification()
 		if err != nil {
 			// notification failure is not a hard failure
-			log.Println("Re-notify failed:", err)
+			log.Println(daemonRenotifyFailed, err)
 		}
 	}
 
@@ -645,7 +578,7 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	defer a.session.mu.Unlock()
 
 	if err := a.ensureYK(); err != nil {
-		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
+		return nil, fmt.Errorf(daemonReachFailed, err)
 	}
 
 	pk, _, err := a.publicKey()
@@ -661,7 +594,7 @@ func (a *Agent) List() ([]*agent.Key, error) {
 
 func configuredPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) {
 	if sc.isSplit() {
-		return nil, errors.New("split identity requires a bound on-card PQ record")
+		return nil, errors.New(daemonSplitNeedsRecord)
 	}
 	if sc.isPaired() {
 		if _, err := readClassicalCertificate(yk, sc.Slot); err != nil && !errors.Is(err, piv.ErrNotFound) {
@@ -684,18 +617,18 @@ func configuredPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) 
 
 func unpairedPublicKey(sc slotConfig, pubKey crypto.PublicKey) (ssh.PublicKey, error) {
 	if sc.PostQuantum == PostQuantumPQ {
-		return nil, fmt.Errorf("slot %s does not contain the configured PQ identity", sc.Slot)
+		return nil, fmt.Errorf(daemonMissingPQIdentity, sc.Slot)
 	}
 	if _, ok := pubKey.(*mldsa.PublicKey); ok {
-		return nil, errors.New("an ML-DSA SSH identity requires a configured ML-DSA-44/Ed25519 pair")
+		return nil, errors.New(daemonMLDSANeedsPair)
 	}
 	p, ok := pubKey.(*ecdsa.PublicKey)
 	if !ok || p == nil || p.Curve != elliptic.P256() || p.X == nil || p.Y == nil || !p.Curve.IsOnCurve(p.X, p.Y) {
-		return nil, fmt.Errorf("unsupported classical public key %T (only P-256 is supported)", pubKey)
+		return nil, fmt.Errorf(daemonUnsupportedClassicalKey, pubKey)
 	}
 	pk, err := ssh.NewPublicKey(pubKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to process public key: %w", err)
+		return nil, fmt.Errorf(daemonProcessPublicKeyFailed, err)
 	}
 	return pk, nil
 }
@@ -709,16 +642,16 @@ func getCryptoPublicKey(yk runtimeToken, slot piv.Slot) (crypto.PublicKey, error
 		info, err := yk.KeyInfo(slot)
 		if err == nil {
 			if info.PublicKey == nil {
-				return nil, errors.New("key metadata has no public key")
+				return nil, errors.New(daemonMetadataMissingPublicKey)
 			}
 			return info.PublicKey, nil
 		}
 		if !metadataCommandUnsupported(err) {
-			return nil, fmt.Errorf("could not get key metadata: %w", err)
+			return nil, fmt.Errorf(daemonGetMetadataFailed, err)
 		}
 	}
 	if certErr != nil {
-		return nil, fmt.Errorf("could not get certificate: %w", certErr)
+		return nil, fmt.Errorf(daemonGetCertificateFailed, certErr)
 	}
 	return cert.PublicKey, nil
 }
@@ -726,13 +659,13 @@ func getCryptoPublicKey(yk runtimeToken, slot piv.Slot) (crypto.PublicKey, error
 func readClassicalCertificate(yk runtimeToken, slot piv.Slot) (*x509.Certificate, error) {
 	cert, err := yk.Certificate(slot)
 	if err != nil {
-		return nil, fmt.Errorf("checking certificate in slot %s: %w", slot, err)
+		return nil, fmt.Errorf(daemonCheckCertificateFailed, slot, err)
 	}
 	if cert == nil {
-		return nil, fmt.Errorf("slot %s returned an empty certificate", slot)
+		return nil, fmt.Errorf(msgEmptySlotCertificate, slot)
 	}
 	if declaresPIVHybrid(cert) {
-		return nil, fmt.Errorf("slot %s has a PIV hybrid certificate; refusing to expose its classical component", slot)
+		return nil, fmt.Errorf(daemonRefuseHybridComponent, slot)
 	}
 	return cert, nil
 }
@@ -756,7 +689,7 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 	defer a.session.mu.Unlock()
 
 	if err := a.ensureYK(); err != nil {
-		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
+		return nil, fmt.Errorf(daemonReachFailed, err)
 	}
 
 	pk, _, err := a.publicKey()
@@ -764,7 +697,7 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 		return nil, err
 	}
 	if _, ok := pk.(*pqwire.KEMPublicKey); ok {
-		return nil, errors.New("KEM identities do not support SSH signatures")
+		return nil, errors.New(daemonKEMCannotSign)
 	}
 	return []ssh.Signer{&agentSigner{agent: a, public: pk}}, nil
 }
@@ -807,12 +740,12 @@ func (a *Agent) signer(pk ssh.PublicKey, index *pqIndex) (ssh.AlgorithmSigner, e
 	}
 	cryptoKey, ok := pk.(ssh.CryptoPublicKey)
 	if !ok {
-		return nil, fmt.Errorf("key type %s cannot sign", pk.Type())
+		return nil, fmt.Errorf(daemonKeyTypeCannotSign, pk.Type())
 	}
 	public := cryptoKey.CryptoPublicKey()
 	priv, err := a.privateKey(a.slotConfig.Slot, public)
 	if err != nil {
-		return nil, fmt.Errorf("failed to prepare private key: %w", err)
+		return nil, fmt.Errorf(daemonPreparePrivateKeyFailed, err)
 	}
 	return NewSignerFromKey(priv)
 }
@@ -826,7 +759,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	defer a.session.mu.Unlock()
 
 	if err := a.ensureYK(); err != nil {
-		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
+		return nil, fmt.Errorf(daemonReachFailed, err)
 	}
 	if !a.slotConfig.isSplit() && !a.slotConfig.isPaired() && !hasSplitSlots(a.session.slots) {
 		defer func() {
@@ -841,7 +774,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		return nil, err
 	}
 	if key == nil || !bytes.Equal(pk.Marshal(), key.Marshal()) {
-		return nil, fmt.Errorf("no private keys match the requested public key")
+		return nil, fmt.Errorf(daemonNoMatchingKey)
 	}
 	if public, ok := pk.(*pqwire.KEMPublicKey); ok {
 		req, err := pqwire.ParseKEMRequest(public, data, flags)
@@ -849,7 +782,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			return nil, err
 		}
 		if err := a.showNotification(); err != nil {
-			log.Println("Notify failed:", err)
+			log.Println(daemonNotifyFailed, err)
 		}
 		defer removeNotification()
 		sig, err := a.decapsulate(public, req, index)
@@ -859,10 +792,10 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		return sig, err
 	}
 	if flags&(pqwire.SignatureFlagMLKEM768X25519|pqwire.SignatureFlagMLKEM768P384) != 0 {
-		return nil, errors.New("KEM request does not match this identity")
+		return nil, errors.New(daemonKEMIdentityMismatch)
 	}
 	if _, ok := pk.(*pqwire.CompositePublicKey); ok && flags != 0 {
-		return nil, errors.New("composite SSH signatures do not accept operation or RSA flags")
+		return nil, errors.New(daemonCompositeFlagsUnsupported)
 	}
 
 	alg, peer, err := standaloneSignAlgorithm(pk, data, flags)
@@ -871,12 +804,10 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	}
 
 	if peer != nil && a.slotConfig.Purpose != PurposeEncryption {
-		return nil, fmt.Errorf("ECDH requested on slot %s which is configured for %s, not encryption",
-			slotDisplayName(a.slotConfig), a.slotConfig.Purpose)
+		return nil, fmt.Errorf(daemonECDHPurposeMismatch, slotDisplayName(a.slotConfig), a.slotConfig.Purpose)
 	}
 	if peer == nil && a.slotConfig.Purpose == PurposeEncryption {
-		return nil, fmt.Errorf("signature requested on slot %s which is configured for encryption only",
-			slotDisplayName(a.slotConfig))
+		return nil, fmt.Errorf(daemonSignPurposeMismatch, slotDisplayName(a.slotConfig))
 	}
 	s, err := a.signer(pk, index)
 	if err != nil {
@@ -886,20 +817,20 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	err = a.showNotification()
 	if err != nil {
 		// notification failure is not a hard failure
-		log.Println("Notify failed:", err)
+		log.Println(daemonNotifyFailed, err)
 	}
 	defer removeNotification()
 
 	var sig *ssh.Signature
 	if peer != nil {
-		log.Printf("ECDH requested using key: %s / %s", ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
+		log.Printf(daemonECDHRequested, ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
 		pivSigner, ok := s.(*yubiKeySigner)
 		if !ok {
-			return nil, errors.New("signer does not support standalone ECDH")
+			return nil, errors.New(daemonNoStandaloneECDH)
 		}
 		sig, err = pivSigner.ecdhPeer(peer)
 	} else {
-		log.Printf("Signature requested using key: %s / %s", ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
+		log.Printf(daemonSignatureRequested, ssh.MarshalAuthorizedKey(key), slotDisplayName(a.slotConfig))
 		sig, err = s.SignWithAlgorithm(rand.Reader, data, alg)
 	}
 	if err != nil && isPINBlocked(err) {
@@ -916,10 +847,10 @@ func standaloneSignAlgorithm(pk ssh.PublicKey, data []byte, flags agent.Signatur
 		return alg, nil, nil
 	}
 	if flags != SignatureFlagECDH {
-		return "", nil, fmt.Errorf("unsupported or combined signature flags %#x", flags)
+		return "", nil, fmt.Errorf(daemonUnsupportedSignFlags, flags)
 	}
 	if pk.Type() != ssh.KeyAlgoECDSA256 {
-		return "", nil, fmt.Errorf("operation flags %#x require a %s key, not %s", flags, ssh.KeyAlgoECDSA256, pk.Type())
+		return "", nil, fmt.Errorf(daemonSignFlagsKeyMismatch, flags, ssh.KeyAlgoECDSA256, pk.Type())
 	}
 	peer, err := pqwire.ParseECDHPeer(ecdh.P256(), data)
 	return KeyAlgoECDH256, peer, err
@@ -949,7 +880,7 @@ func (a *Agent) pivECDHWithPolicy(slot piv.Slot, public *ecdh.PublicKey, pinPoli
 	}
 	agreement, ok := key.(ecdhKeyAgreement)
 	if !ok {
-		return nil, fmt.Errorf("PIV key in slot %s does not support ECDH", slot)
+		return nil, fmt.Errorf(daemonPIVKeyNoECDH, slot)
 	}
 	return agreement, nil
 }
@@ -997,7 +928,7 @@ func (a *Agent) Extension(extensionType string, contents []byte) ([]byte, error)
 	return nil, agent.ErrExtensionUnsupported
 }
 
-var ErrOperationUnsupported = errors.New("operation unsupported")
+var ErrOperationUnsupported = errors.New(daemonOperationUnsupported)
 
 func (a *Agent) Add(key agent.AddedKey) error {
 	return ErrOperationUnsupported

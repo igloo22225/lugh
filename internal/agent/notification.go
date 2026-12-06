@@ -76,7 +76,7 @@ func touchNotificationMessage(sc slotConfig) string {
 	if sc.Emoji != "" {
 		label = sc.Emoji + " " + label
 	}
-	return fmt.Sprintf("Please touch your YubiKey for %s.", label)
+	return fmt.Sprintf(notificationTouchMessage, label)
 }
 
 func showNotification(sc slotConfig) error {
@@ -86,7 +86,6 @@ func showNotification(sc slotConfig) error {
 }
 
 func startTouchNotification(sc slotConfig) (func(), error) {
-	const title = "YubiKey-Agent touch requested"
 	message := touchNotificationMessage(sc)
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -95,23 +94,23 @@ func startTouchNotification(sc slotConfig) (func(), error) {
 		if !quietNotify {
 			script += "beep\n"
 		}
-		script += `display dialog (item 1 of argv) buttons "This alert will automatically clear itself." with title (item 2 of argv)
+		script += `display dialog (item 1 of argv) buttons "` + notificationAutoClearButton + `" with title (item 2 of argv)
 end run`
-		cmd = exec.Command("osascript", "-e", script, "--", message, title)
+		cmd = exec.Command("osascript", "-e", script, "--", message, notificationTouchTitle)
 	case "linux":
 		powershell, err := exec.LookPath(wslPathToPowershell)
 		if err != nil {
-			return startDesktopNotification(title, message)
+			return startDesktopNotification(notificationTouchTitle, message)
 		}
 		const popup = `$wshShell = New-Object -ComObject WScript.Shell
 $options = 0x0 + 0x30 + 0x1000 # OK button + exclamation icon + always-on-top
 $wshShell.Popup(%s, 0, %s, $options)`
-		cmd = wslGeneratePowershellCmd(powershell, fmt.Sprintf(popup, powershellLiteral(message), powershellLiteral(title)))
+		cmd = wslGeneratePowershellCmd(powershell, fmt.Sprintf(popup, powershellLiteral(message), powershellLiteral(notificationTouchTitle)))
 	default:
-		return nil, fmt.Errorf("touch notifications are unsupported on %s", runtime.GOOS)
+		return nil, fmt.Errorf(notificationUnsupportedError, runtime.GOOS)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start touch notification: %w", err)
+		return nil, fmt.Errorf(notificationStartError, err)
 	}
 	return func() {
 		_ = cmd.Process.Signal(os.Interrupt)
@@ -136,26 +135,26 @@ func startDesktopNotification(title, message string) (func(), error) {
 	deadline.Stop()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("connect to the desktop session bus: %w", err)
+		return nil, fmt.Errorf(notificationBusConnectError, err)
 	}
 	const service = "org.freedesktop.Notifications"
 	desktop := conn.Object(service, "/org/freedesktop/Notifications")
 	callCtx, finish := context.WithTimeout(ctx, dbusTimeout)
 	var id uint32
 	err = desktop.CallWithContext(callCtx, service+".Notify", 0,
-		"YubiKey-Agent", uint32(0), "dialog-password", title, message,
+		notificationApplicationName, uint32(0), "dialog-password", title, message,
 		[]string{}, map[string]dbus.Variant{}, int32(touchNotificationTimeout.Milliseconds())).Store(&id)
 	finish()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("send desktop notification: %w", err)
+		return nil, fmt.Errorf(notificationSendError, err)
 	}
 	return func() {
 		defer cancel()
 		closeCtx, finish := context.WithTimeout(ctx, dbusTimeout)
 		defer finish()
 		if err := desktop.CallWithContext(closeCtx, service+".CloseNotification", 0, id).Err; err != nil {
-			log.Println("Failed to dismiss desktop notification:", err)
+			log.Println(notificationDismissError, err)
 		}
 	}, nil
 }

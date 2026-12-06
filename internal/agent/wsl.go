@@ -29,7 +29,7 @@ func wslFindAndAttachYubiKey() error {
 	cmd := wslGeneratePowershellCmd(powershell, psCmd)
 	out, err := cmd.Output()
 	if err != nil {
-		return errors.New("WSL: failed to list USB devices")
+		return errors.New(wslListDevicesError)
 	}
 	raw := strings.Split(strings.ToLower(string(out)), "\n")
 	busid := ""
@@ -52,7 +52,7 @@ func wslFindAndAttachYubiKey() error {
 				cmd = wslGeneratePowershellCmd(powershell, psCmd)
 				err = cmd.Run()
 				if err != nil {
-					return fmt.Errorf("WSL: failed to attach USB device (busid: %s)", busid)
+					return fmt.Errorf(wslAttachDeviceError, busid)
 				}
 				wslLastAttachedBusID = busid
 				time.Sleep(1 * time.Second) // wait for the device to be ready
@@ -61,7 +61,7 @@ func wslFindAndAttachYubiKey() error {
 		}
 	}
 	if busid == "" {
-		return errors.New("WSL: no YubiKey shared or attached, please run `usbpid bind --force --busid <busid>` on Windows as administrator")
+		return errors.New(wslNoSharedDeviceError)
 	}
 	return nil
 }
@@ -79,7 +79,7 @@ func wslDetachLastConnectedBusID() {
 	cmd := wslGeneratePowershellCmd(powershell, psCmd)
 	err = cmd.Run()
 	if err != nil {
-		log.Printf("WSL: failed to detach USB device (busid: %s)\n", wslLastAttachedBusID)
+		log.Printf(wslDetachDeviceError, wslLastAttachedBusID)
 	}
 	wslLastAttachedBusID = ""
 }

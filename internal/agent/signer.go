@@ -40,7 +40,7 @@ func (s *agentSigner) SignWithAlgorithm(_ io.Reader, data []byte, algorithm stri
 	case s.public.Type() == ssh.KeyAlgoECDSA256 && algorithm == KeyAlgoECDH256:
 		flags = SignatureFlagECDH
 	default:
-		return nil, fmt.Errorf("unsupported algorithm %q for %s", algorithm, s.public.Type())
+		return nil, fmt.Errorf(signerUnsupportedAlgorithm, algorithm, s.public.Type())
 	}
 	return s.agent.SignWithFlags(s.public, data, flags)
 }
@@ -70,7 +70,7 @@ func standaloneECDH(agreement ecdhKeyAgreement, peer *ecdh.PublicKey) (*ssh.Sign
 	}
 	defer clear(secret)
 	if len(secret) != 32 {
-		return nil, fmt.Errorf("invalid %s shared secret length %d", KeyAlgoECDH256, len(secret))
+		return nil, fmt.Errorf(signerInvalidSecretLength, KeyAlgoECDH256, len(secret))
 	}
 	blob := ssh.Marshal(struct{ Secret []byte }{secret})
 	return &ssh.Signature{Format: KeyAlgoECDH256, Blob: blob}, nil
@@ -78,7 +78,7 @@ func standaloneECDH(agreement ecdhKeyAgreement, peer *ecdh.PublicKey) (*ssh.Sign
 
 func (s *yubiKeySigner) ecdh(data []byte, curve ecdh.Curve, keyType string) (*ssh.Signature, error) {
 	if s.PublicKey().Type() != keyType {
-		return nil, fmt.Errorf("ECDH requested for %s key but private key uses %s", keyType, s.PublicKey().Type())
+		return nil, fmt.Errorf(signerECDHKeyTypeMismatch, keyType, s.PublicKey().Type())
 	}
 	peer, err := pqwire.ParseECDHPeer(curve, data)
 	if err != nil {
@@ -90,7 +90,7 @@ func (s *yubiKeySigner) ecdh(data []byte, curve ecdh.Curve, keyType string) (*ss
 func (s *yubiKeySigner) ecdhPeer(peer *ecdh.PublicKey) (*ssh.Signature, error) {
 	agreement, ok := s.PrivateKey.(ecdhKeyAgreement)
 	if !ok {
-		return nil, fmt.Errorf("private key %T does not support ECDH", s.PrivateKey)
+		return nil, fmt.Errorf(signerPrivateKeyNoECDH, s.PrivateKey)
 	}
 	return standaloneECDH(agreement, peer)
 }
@@ -110,7 +110,7 @@ func NewSignerFromKey(k crypto.PrivateKey) (*yubiKeySigner, error) {
 	}
 	as, ok := s.(ssh.AlgorithmSigner)
 	if !ok {
-		return nil, fmt.Errorf("signer for %T does not implement AlgorithmSigner", k)
+		return nil, fmt.Errorf(signerNotAlgorithmSigner, k)
 	}
 	return &yubiKeySigner{as, k}, nil
 }

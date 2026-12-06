@@ -19,7 +19,7 @@ const (
 	algorithmMLKEM768
 )
 
-var errHardwareBuildRequired = errors.New("on-token PQ requires the optional hardware-enabled build")
+var errHardwareBuildRequired = errors.New(msgHardwareBuildRequired)
 
 func freshHardwareSigningSlots() []slotConfig { return nil }
 

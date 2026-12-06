@@ -52,13 +52,13 @@ func checkSetupLayout(slots []slotConfig) error {
 	for _, sc := range slots {
 		id := setupIdentityOf(sc)
 		if ids[id] {
-			return fmt.Errorf("identity for slot %s is configured more than once", slotDisplayName(sc))
+			return fmt.Errorf(setupMsgDuplicateIdentity, slotDisplayName(sc))
 		}
 		ids[id] = true
 		physical[sc.Slot.Key] = sc
 		if !sc.componentOnly() {
 			if sockets[sc.Name] {
-				return fmt.Errorf("socket %q is configured more than once", sc.Name)
+				return fmt.Errorf(setupMsgDuplicateSocket, sc.Name)
 			}
 			sockets[sc.Name] = true
 		}
@@ -73,7 +73,7 @@ func checkSetupLayout(slots []slotConfig) error {
 			(peer.PostQuantum != PostQuantumPQ && peer.PostQuantum != PostQuantumClassical) ||
 			peer.PostQuantum == sc.PostQuantum || peer.Purpose != sc.Purpose || peer.KEMCurve != sc.KEMCurve ||
 			peer.SignatureAlgorithm != sc.SignatureAlgorithm {
-			return fmt.Errorf("slot %s requires a reciprocal, complementary pair", slotDisplayName(sc))
+			return fmt.Errorf(setupMsgComplementaryPairRequired, slotDisplayName(sc))
 		}
 	}
 	return nil
@@ -98,7 +98,7 @@ func inspectSetupSlot(yk runtimeToken, serial uint32, slot piv.Slot) (setupCardS
 		if errors.Is(err, piv.ErrNotFound) {
 			canProveEmpty = true
 		} else if err != nil && !metadataCommandUnsupported(err) {
-			return setupCardSlot{}, fmt.Errorf("reading metadata for slot %s: %w", slot, err)
+			return setupCardSlot{}, fmt.Errorf(setupMsgReadSlotMetadata, slot, err)
 		}
 	} else if supportsSlotAttestation(yk.Version()) {
 		if _, ok := yk.(interface {
@@ -109,36 +109,36 @@ func inspectSetupSlot(yk runtimeToken, serial uint32, slot piv.Slot) (setupCardS
 			if errors.Is(err, piv.ErrNotFound) {
 				canProveEmpty = true
 			} else if err != nil {
-				return setupCardSlot{}, fmt.Errorf("attesting slot %s: %w", slot, err)
+				return setupCardSlot{}, fmt.Errorf(setupMsgAttestSlot, slot, err)
 			}
 		} else {
-			err = errors.New("slot attestation unavailable")
+			err = errors.New(setupMsgAttestationUnavailable)
 		}
 	} else {
 		// Firmware before 4.3 cannot prove that a certificate-free slot is empty.
-		err = errors.New("slot metadata and attestation unavailable")
+		err = errors.New(setupMsgMetadataAndAttestationUnavailable)
 	}
 	if err == nil {
 		if info.PublicKey == nil {
-			return setupCardSlot{}, fmt.Errorf("slot %s metadata has no public key", slot)
+			return setupCardSlot{}, fmt.Errorf(setupMsgSlotMetadataNoPublicKey, slot)
 		}
 		return setupCardSlot{info: info, occupied: true, knownPolicy: true}, nil
 	}
 	cert, certErr := yk.Certificate(slot)
 	if certErr == nil {
 		if cert == nil {
-			return setupCardSlot{}, fmt.Errorf("slot %s returned an empty certificate", slot)
+			return setupCardSlot{}, fmt.Errorf(msgEmptySlotCertificate, slot)
 		}
 		return setupCardSlot{info: piv.KeyInfo{PublicKey: cert.PublicKey}, occupied: true}, nil
 	}
 	if !errors.Is(certErr, piv.ErrNotFound) {
-		return setupCardSlot{}, fmt.Errorf("reading certificate for slot %s: %w", slot, certErr)
+		return setupCardSlot{}, fmt.Errorf(setupMsgReadSlotCertificate, slot, certErr)
 	}
 	if !supportsKeyInfo(yk) && !supportsSlotAttestation(yk.Version()) {
 		return setupCardSlot{}, nil
 	}
 	if !canProveEmpty {
-		return setupCardSlot{}, fmt.Errorf("cannot determine whether slot %s is empty: %w", slot, err)
+		return setupCardSlot{}, fmt.Errorf(setupMsgCannotDetermineEmptySlot, slot, err)
 	}
 	return setupCardSlot{unverifiedEmpty: !supportsKeyInfo(yk)}, nil
 }
@@ -224,7 +224,7 @@ func setupRecordClassical(record *pqRecord) (crypto.PublicKey, error) {
 	case *pqwire.KEMPublicKey:
 		return p.Classical(), nil
 	default:
-		return nil, errors.New("unsupported PQ record")
+		return nil, errors.New(setupMsgUnsupportedPQRecord)
 	}
 }
 
@@ -256,7 +256,7 @@ func setupPairPublics(sc slotConfig, wire []byte) (crypto.PublicKey, crypto.Publ
 			return p.PQ(), p.Classical(), nil
 		}
 	}
-	return nil, nil, errors.New("invalid pinned hardware pair")
+	return nil, nil, errors.New(setupMsgInvalidPinnedPair)
 }
 
 func validSetupStandalonePin(wire []byte) bool {
@@ -347,14 +347,14 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 	for _, s := range selected {
 		id := setupIdentityOf(s.slotConfig)
 		if selectedIDs[id] {
-			return plan, fmt.Errorf("slot %s is selected more than once", slotDisplayName(s.slotConfig))
+			return plan, fmt.Errorf(setupMsgSelectedSlotTwice, slotDisplayName(s.slotConfig))
 		}
 		selectedIDs[id] = true
 		selectedPhysical[uint32(id)] = true
 	}
 	if old != nil && old.Pending && len(old.Slots) == 0 && len(old.Records) == 0 && len(old.NativeReplacements) == 0 {
 		if old.Serial != serial || old.Version != 1 {
-			return plan, errors.New("invalid pending public enrollment pins")
+			return plan, errors.New(setupMsgInvalidPendingPins)
 		}
 		old = nil
 	}
@@ -362,7 +362,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 	var oldSlots []slotConfig
 	if old != nil {
 		if old.Serial != serial {
-			return plan, errors.New("public enrollment pins have the wrong serial")
+			return plan, errors.New(setupMsgWrongPinsSerial)
 		}
 		if len(old.Slots) != 0 {
 			var err error
@@ -371,10 +371,10 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 				return plan, err
 			}
 		} else if !old.Pending || old.Version != 1 {
-			return plan, errors.New("invalid pending public enrollment pins")
+			return plan, errors.New(setupMsgInvalidPendingPins)
 		}
 		if err := checkSetupLayout(oldSlots); err != nil {
-			return plan, fmt.Errorf("invalid pinned layout: %w", err)
+			return plan, fmt.Errorf(setupMsgInvalidPinnedLayout, err)
 		}
 	}
 	if pending && old != nil {
@@ -389,7 +389,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 				}
 			}
 			if !pqMatch || !classicalMatch {
-				return plan, fmt.Errorf("interrupted native pair %02x/%02x requires both original slots and the same purpose and algorithm", r.Classical, r.PQ)
+				return plan, fmt.Errorf(setupMsgInterruptedNativePair, r.Classical, r.PQ)
 			}
 		}
 	}
@@ -402,13 +402,13 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 		for _, previous := range oldSlots {
 			if previous.Provider == "hardware" && previous.isPaired() &&
 				previous.Slot == s.Slot && previous.PairedSlot != s.PairedSlot {
-				return plan, fmt.Errorf("cannot move the pinned pair in slot %s; restore its original pq-slot", s.Slot)
+				return plan, fmt.Errorf(setupMsgCannotMovePinnedPair, s.Slot)
 			}
 		}
 	}
 	if store != nil {
 		if old == nil || store.Serial != serial {
-			return plan, errors.New("PQ layout has no matching public enrollment metadata")
+			return plan, errors.New(setupMsgNoMatchingEnrollment)
 		}
 		if err := validatePQIndex(store); err != nil {
 			return plan, err
@@ -420,12 +420,12 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			count = len(store.Keys)
 		}
 		if len(old.Records) != count {
-			return plan, errors.New("PQ layout differs from public enrollment metadata")
+			return plan, errors.New(setupMsgDifferentPQLayout)
 		}
 		pins := make(map[byte][]byte, count)
 		for _, r := range old.Records {
 			if _, ok := pins[r.Slot]; ok {
-				return plan, errors.New("duplicate PQ record in public enrollment pins")
+				return plan, errors.New(setupMsgDuplicatePQRecord)
 			}
 			pins[r.Slot] = r.Public
 		}
@@ -433,7 +433,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			for i := range store.Keys {
 				record := &store.Keys[i]
 				if pinned, ok := pins[record.Slot]; !ok || !bytes.Equal(pinned, record.Pub) {
-					return plan, errors.New("PQ layout differs from public enrollment metadata")
+					return plan, errors.New(setupMsgDifferentPQLayout)
 				}
 			}
 		}
@@ -443,7 +443,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			}
 			record, err := sc.pqRecord(store)
 			if err != nil || !bytes.Equal(old.Slots[i].Public, record.Pub) {
-				return plan, fmt.Errorf("pinned split identity in slot %s differs from the card's PQ layout", slotDisplayName(sc))
+				return plan, fmt.Errorf(setupMsgDifferentPinnedSplit, slotDisplayName(sc))
 			}
 		}
 	}
@@ -469,7 +469,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			changedBinding[slot.Key] = true
 			return nil
 		}
-		return fmt.Errorf("unselected pinned public key in slot %s changed or is unavailable", slot)
+		return fmt.Errorf(setupMsgUnselectedKeyChanged, slot)
 	}
 	for i, sc := range oldSlots {
 		if sc.isSplit() || sc.componentOnly() {
@@ -478,7 +478,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 		if sc.isPaired() {
 			pq, classical, err := setupPairPublics(sc, old.Slots[i].Public)
 			if err != nil {
-				return plan, fmt.Errorf("pinned pair in slot %s: %w", sc.Slot, err)
+				return plan, fmt.Errorf(setupMsgPinnedPair, sc.Slot, err)
 			}
 			pqState, err := stateFor(sc.Slot)
 			if err != nil {
@@ -500,7 +500,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			continue
 		}
 		if !validSetupStandalonePin(old.Slots[i].Public) {
-			return plan, fmt.Errorf("invalid pinned public key in slot %s", sc.Slot)
+			return plan, fmt.Errorf(setupMsgInvalidPinnedPublicKey, sc.Slot)
 		}
 		state, err := stateFor(sc.Slot)
 		if err != nil {
@@ -523,7 +523,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			records[record.Slot] = record
 			slot, ok := lookupSlot(fmt.Sprintf("%x", record.Slot))
 			if !ok {
-				return plan, fmt.Errorf("invalid PQ record slot %02x", record.Slot)
+				return plan, fmt.Errorf(setupMsgInvalidPQRecordSlot, record.Slot)
 			}
 			expected, err := setupRecordClassical(record)
 			if err != nil {
@@ -536,7 +536,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			match := state.knownPolicy && validPQPINPolicy(state.info.PINPolicy) && validPQTouchPolicy(state.info.TouchPolicy) &&
 				setupPublicEqual(state.info.PublicKey, expected)
 			if err := checkBinding(slot, match); err != nil {
-				return plan, fmt.Errorf("PQ record binding: %w", err)
+				return plan, fmt.Errorf(setupMsgPQRecordBinding, err)
 			}
 			if !match {
 				plan.dropPQ[record.Slot] = true
@@ -561,7 +561,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 				states[sc.Slot.Key] = setupCardSlot{info: piv.KeyInfo{PublicKey: pub}, occupied: true}
 			}
 		} else if !errors.Is(err, piv.ErrNotFound) {
-			return plan, fmt.Errorf("checking legacy Authentication identity: %w", err)
+			return plan, fmt.Errorf(setupMsgCheckLegacyIdentity, err)
 		}
 	}
 
@@ -582,12 +582,12 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 					previous.PostQuantum == PostQuantumPQ)
 			}
 			if !current && !pendingNativeReplacement(old, s.slotConfig) {
-				return plan, fmt.Errorf("slot %s contains an older or unpinned PQ key; use a free slot for a new enrollment", s.Slot)
+				return plan, fmt.Errorf(setupMsgOlderOrUnpinnedPQKey, s.Slot)
 			}
 		}
 		cert, err = yk.Certificate(s.Slot)
 		if err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return plan, fmt.Errorf("checking certificate in slot %s: %w", s.Slot, err)
+			return plan, fmt.Errorf(setupMsgCheckCertificate, s.Slot, err)
 		}
 		change.certificate = cert
 		if cert != nil && declaresPIVHybrid(cert) && record == nil {
@@ -603,11 +603,11 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 				}
 			}
 			if !s.isSplit() && !owned {
-				return plan, fmt.Errorf("slot %s has an unowned PIV hybrid certificate; refusing to replace it", s.Slot)
+				return plan, fmt.Errorf(setupMsgUnownedHybridCertificate, s.Slot)
 			}
 			change.adopt, err = hybridRecordFromCertificate(cert, s.Slot)
 			if err != nil {
-				return plan, fmt.Errorf("reading PIV hybrid in slot %s: %w", s.Slot, err)
+				return plan, fmt.Errorf(setupMsgReadHybrid, s.Slot, err)
 			}
 			if owned {
 				change.previous = change.adopt
@@ -704,14 +704,14 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 				change.adopt = nil
 				plan.dropPQ[byte(s.Slot.Key)] = true
 				change.replace = true
-				change.reason = "existing encrypted PQ identity is incompatible"
+				change.reason = setupMsgIncompatibleEncryptedIdentity
 			} else {
 				change.previous = nil
 				if !compatible || !s.isSplit() || record != nil {
-					return plan, fmt.Errorf("existing PIV hybrid in slot %s does not match the requested key or policy", s.Slot)
+					return plan, fmt.Errorf(setupMsgHybridMismatch, s.Slot)
 				}
 				if adoptErr != nil {
-					return plan, fmt.Errorf("adopting PIV hybrid in slot %s: %w", s.Slot, adoptErr)
+					return plan, fmt.Errorf(setupMsgAdoptHybrid, s.Slot, adoptErr)
 				}
 			}
 		}
@@ -737,21 +737,21 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			if change.replace && change.reason == "" {
 				switch {
 				case changedBinding[s.Slot.Key]:
-					change.reason = "the card no longer matches the saved public key or its policy"
+					change.reason = setupMsgChangedBindingReason
 				case migratingSplit:
-					change.reason = "the software PQ identity must be replaced with an on-card pair"
+					change.reason = setupMsgMigrateSplitReason
 				case roleChanged:
-					change.reason = "the slot changes between signing and key agreement"
+					change.reason = setupMsgChangedRoleReason
 				case !state.knownPolicy:
-					change.reason = "the slot is occupied but its PIN/touch policy cannot be verified"
+					change.reason = setupMsgUnknownPolicyReason
 				case !compatibleAlgorithm:
-					change.reason = "the key algorithm does not match the requested setup"
+					change.reason = setupMsgAlgorithmMismatchReason
 				case compatible && record != nil:
-					change.reason = "existing encrypted PQ identity is incompatible"
+					change.reason = setupMsgIncompatibleEncryptedIdentity
 				case compatible:
-					change.reason = "setup will not reuse an existing key in a new PQ identity"
+					change.reason = setupMsgCannotReuseKeyReason
 				default:
-					change.reason = "the PIN or touch policy does not match the requested setup"
+					change.reason = setupMsgPolicyMismatchReason
 				}
 			}
 			if record != nil {
@@ -779,7 +779,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			slot := byte(peer.slot.Slot.Key)
 			if states[peer.slot.Slot.Key].occupied || changedBinding[peer.slot.Slot.Key] || records[slot] != nil {
 				peer.replace = true
-				peer.reason = "the paired PQ slot is being replaced; both halves will be regenerated"
+				peer.reason = setupMsgPairedReplacementReason
 			}
 			if records[slot] != nil {
 				plan.dropPQ[slot] = true
@@ -807,7 +807,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 					state.occupied && state.info.PublicKey != nil
 				clearCardPQObject(obj)
 				if hasHybrid {
-					return plan, fmt.Errorf("slot %s has C2SP hybrid data; refusing to replace the key", slot)
+					return plan, fmt.Errorf(setupMsgC2SPHybridData, slot)
 				}
 			}
 		}

@@ -22,10 +22,10 @@ type setupState struct {
 func loadSetupState(yk runtimeToken) (setupState, error) {
 	serial, err := yk.Serial()
 	if err != nil {
-		return setupState{}, fmt.Errorf("reading YubiKey serial: %w", err)
+		return setupState{}, fmt.Errorf(setupMsgReadSerial, err)
 	}
 	if serial == 0 {
-		return setupState{}, errors.New("YubiKey has no usable serial")
+		return setupState{}, errors.New(msgNoUsableSerial)
 	}
 	s := setupState{serial: serial}
 	s.pins, err = readEnrollmentPinsForSetup(yk, serial, true)
@@ -38,7 +38,7 @@ func loadSetupState(yk runtimeToken) (setupState, error) {
 			return setupState{}, err
 		}
 		if untracked {
-			return setupState{}, errors.New("the YubiKey has sealed PQ seeds without enrollment metadata; refusing to replace its keys")
+			return setupState{}, errors.New(setupMsgUntrackedPQSeeds)
 		}
 	}
 	if s.pins != nil && len(s.pins.Records) != 0 {
@@ -79,7 +79,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		})
 		if !cfg.ExplicitSlots && !migratingSplit && !resumingNative && (change.generate || change.newPQ) && sc.Purpose == PurposeEncryption &&
 			(sc.isSplit() || sc.isPaired()) {
-			return fmt.Errorf("generating KEM for %s requires the original or an explicit YAML configuration", slotDisplayName(sc.slotConfig))
+			return fmt.Errorf(setupMsgKEMConfigurationRequired, slotDisplayName(sc.slotConfig))
 		}
 	}
 	if setupOnlySkipped(plan, s.pins, mutates) {
@@ -94,7 +94,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		slices.ContainsFunc(plan.slots, func(sc slotConfig) bool { return sc.isPaired() || sc.Provider == "hardware" }))
 	if !mutates && s.pins != nil && !s.pins.Pending {
 		if old, err := s.pins.configs(); err == nil && samePinnedLayout(old, plan.slots) {
-			fmt.Println("✅ Setup is already complete; no keys or enrollment metadata changed.")
+			fmt.Println(setupMsgAlreadyComplete)
 			return printSetupIdentities(os.Stdout, yk, s.store, plan.changes, cfg.Attestation)
 		}
 	}
@@ -133,7 +133,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		if (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
 			managementKey = setupPINAndManagementKey(yk, planNeedsIrisKey(yk, s, plan))
 		} else {
-			fmt.Println("Existing device configuration detected.")
+			fmt.Println(setupMsgExistingDevice)
 			managementKey = retrieveManagementKey(yk)
 		}
 		return managementKey
@@ -190,7 +190,7 @@ func hasDefaultManagementKey(yk *piv.YubiKey) bool {
 func printSetupSkipped(out io.Writer, changes []setupChange) {
 	for _, change := range changes {
 		if change.skip {
-			fmt.Fprintf(out, "⚠️  %s: Non-PQ safe key generation is no longer supported.\n", slotDisplayName(change.slot.slotConfig))
+			fmt.Fprintf(out, setupMsgSkippedClassical, slotDisplayName(change.slot.slotConfig))
 		}
 	}
 }
@@ -244,7 +244,7 @@ func printSetupIdentities(out io.Writer, yk attestationToken, index *pqIndex, ch
 
 func printSetupChanges(out io.Writer, changes []setupChange, pins *enrollmentPins, hasConfigFile bool) {
 	if pins != nil && len(pins.Slots) != 0 {
-		fmt.Fprintln(out, "Existing enrollment found; keeping matching identities.")
+		fmt.Fprintln(out, setupMsgExistingEnrollment)
 	}
 	for i := range changes {
 		change := &changes[i]
@@ -274,9 +274,9 @@ func printSetupChanges(out io.Writer, changes []setupChange, pins *enrollmentPin
 						}
 					}
 					if pq.slot.Name == "" {
-						fmt.Fprintf(out, "🔗 %s (paired identity on the base socket)\n", suite)
+						fmt.Fprintf(out, setupMsgPairedBaseIdentity, suite)
 					} else {
-						fmt.Fprintf(out, "🔗 %s (paired %s identity)\n", pq.slot.Name, suite)
+						fmt.Fprintf(out, setupMsgPairedNamedIdentity, pq.slot.Name, suite)
 					}
 					printSetupChange(out, classical, hasConfigFile)
 					printSetupChange(out, pq, hasConfigFile)
@@ -295,30 +295,30 @@ func printSetupChange(out io.Writer, change *setupChange, hasConfigFile bool) {
 		indent, name = "    ", sc.Slot.String()
 		switch change.slot.Algorithm {
 		case piv.AlgorithmEd25519:
-			detail = " (Ed25519, classical)"
+			detail = setupMsgPairEd25519Detail
 		case piv.AlgorithmX25519:
-			detail = " (X25519, classical)"
+			detail = setupMsgPairX25519Detail
 		case piv.AlgorithmEC384:
-			detail = " (P-384, classical)"
+			detail = setupMsgPairP384Detail
 		case algorithmMLDSA44:
-			detail = " (ML-DSA-44, post-quantum)"
+			detail = setupMsgPairMLDSA44Detail
 		case algorithmMLDSA87:
-			detail = " (ML-DSA-87, post-quantum)"
+			detail = setupMsgPairMLDSA87Detail
 		case algorithmMLKEM768:
-			detail = " (ML-KEM-768, post-quantum)"
+			detail = setupMsgPairMLKEM768Detail
 		}
 	} else {
 		name = slotDisplayName(sc)
 	}
 	switch {
 	case change.replace:
-		fmt.Fprintf(out, "%s⚠️  Replace %s%s: %s\n", indent, name, detail, change.reason)
+		fmt.Fprintf(out, setupMsgReplaceIdentity, indent, name, detail, change.reason)
 	case change.generate || change.newPQ:
 		if hasConfigFile || sc.isPaired() || sc.Slot != piv.SlotAuthentication {
-			fmt.Fprintf(out, "%s➕ Add %s%s\n", indent, name, detail)
+			fmt.Fprintf(out, setupMsgAddIdentity, indent, name, detail)
 		}
 	default:
-		fmt.Fprintf(out, "%s🔑 Keep %s%s\n", indent, name, detail)
+		fmt.Fprintf(out, setupMsgKeepIdentity, indent, name, detail)
 	}
 }
 
@@ -333,13 +333,13 @@ func printKeptSSHKeys(out io.Writer, yk attestationSource, changes []setupChange
 		}
 		key, err := unpairedPublicKey(sc, change.public)
 		if err != nil {
-			return fmt.Errorf("encoding retained public key for %s: %w", slotDisplayName(sc), err)
+			return fmt.Errorf(setupMsgEncodeRetainedKey, slotDisplayName(sc), err)
 		}
-		keyMsg := "SSH public key"
+		keyMsg := setupMsgSSHPublicKey
 		if sc.Purpose == PurposeEncryption {
-			keyMsg = "encryption public key [not usable for SSH login]"
+			keyMsg = setupMsgEncryptionPublicKey
 		}
-		if _, err := fmt.Fprintf(out, "\n🔑 Slot %s %s (kept):\n%s", slotDisplayName(sc), keyMsg, ssh.MarshalAuthorizedKey(key)); err != nil {
+		if _, err := fmt.Fprintf(out, setupMsgKeptPublicKey, slotDisplayName(sc), keyMsg, ssh.MarshalAuthorizedKey(key)); err != nil {
 			return err
 		}
 		if attestation && yk != nil {

@@ -30,37 +30,37 @@ func printIdentityAttestation(out io.Writer, yk attestationSource, sc slotConfig
 	name := slotDisplayName(sc)
 	leaf, err := yk.Attest(sc.Slot)
 	if err != nil {
-		return fmt.Errorf("attesting slot %s: %w", sc.Slot, err)
+		return fmt.Errorf(msgAttestSlot, sc.Slot, err)
 	}
 	var classical *x509.Certificate
 	if sc.isPaired() {
 		classical, err = yk.Attest(sc.PairedSlot)
 		if err != nil {
-			return fmt.Errorf("attesting slot %s: %w", sc.PairedSlot, err)
+			return fmt.Errorf(msgAttestSlot, sc.PairedSlot, err)
 		}
 	}
 	issuer, err := yk.AttestationCertificate()
 	if err != nil {
-		return fmt.Errorf("reading device attestation certificate: %w", err)
+		return fmt.Errorf(msgAttestReadDeviceCertificate, err)
 	}
 	if leaf == nil || len(leaf.Raw) == 0 || issuer == nil || len(issuer.Raw) == 0 ||
 		(sc.isPaired() && (classical == nil || len(classical.Raw) == 0)) {
-		return fmt.Errorf("incomplete attestation for %s", name)
+		return fmt.Errorf(msgAttestIncomplete, name)
 	}
 	encoding := base64.StdEncoding
 	size := encoding.EncodedLen(len(leaf.Raw)) + 1 + encoding.EncodedLen(len(issuer.Raw))
 	if classical != nil {
-		name += "; both hardware components"
+		name += msgAttestBothHardwareComponents
 		size += 1 + encoding.EncodedLen(len(classical.Raw))
 	} else if sc.isSplit() {
-		name += "; classical component only"
+		name += msgAttestClassicalComponentOnly
 	}
 	bundle := encoding.AppendEncode(make([]byte, 0, size), leaf.Raw)
 	if classical != nil {
 		bundle = encoding.AppendEncode(append(bundle, '|'), classical.Raw)
 	}
 	bundle = encoding.AppendEncode(append(bundle, '|'), issuer.Raw)
-	_, err = fmt.Fprintf(out, "\nAttestation (%s): %s\n", name, bundle)
+	_, err = fmt.Fprintf(out, msgAttestReport, name, bundle)
 	return err
 }
 
@@ -78,7 +78,7 @@ func splitKeyInfo(yk runtimeToken, serial uint32) func(piv.Slot) (piv.KeyInfo, e
 		attester, ok := yk.(attestationSource)
 		version := yk.Version()
 		if !ok || !supportsSlotAttestation(version) {
-			return piv.KeyInfo{}, errors.New("split PIV keys require slot metadata or attestation")
+			return piv.KeyInfo{}, errors.New(msgAttestMetadataRequired)
 		}
 		slotCert, err := attester.Attest(slot)
 		if err != nil {
@@ -87,15 +87,15 @@ func splitKeyInfo(yk runtimeToken, serial uint32) func(piv.Slot) (piv.KeyInfo, e
 		deviceCert, err := attester.AttestationCertificate()
 		if err != nil {
 			if errors.Is(err, piv.ErrNotFound) {
-				return piv.KeyInfo{}, errors.New("device attestation certificate (slot f9) is missing")
+				return piv.KeyInfo{}, errors.New(msgAttestDeviceCertificateMissing)
 			}
-			return piv.KeyInfo{}, fmt.Errorf("reading device attestation certificate: %w", err)
+			return piv.KeyInfo{}, fmt.Errorf(msgAttestReadDeviceCertificate, err)
 		}
 		// Some YubiKey 4 device certificates lack Basic Constraints; piv-go
 		// accounts for that below. Require a signature from this device key.
 		if slotCert == nil || deviceCert == nil ||
 			deviceCert.CheckSignature(slotCert.SignatureAlgorithm, slotCert.RawTBSCertificate, slotCert.Signature) != nil {
-			return piv.KeyInfo{}, errors.New("slot certificate was not signed by the card attestation key")
+			return piv.KeyInfo{}, errors.New(msgAttestBadSignature)
 		}
 		proof, err := piv.Verify(deviceCert, slotCert)
 		if err != nil {
@@ -114,7 +114,7 @@ func splitKeyInfo(yk runtimeToken, serial uint32) func(piv.Slot) (piv.KeyInfo, e
 			}
 		}
 		if proof.Slot != slot || !serialMatches {
-			return piv.KeyInfo{}, errors.New("slot attestation does not match this token and slot")
+			return piv.KeyInfo{}, errors.New(msgAttestTokenSlotMismatch)
 		}
 		return piv.KeyInfo{PublicKey: slotCert.PublicKey, PINPolicy: proof.PINPolicy, TouchPolicy: proof.TouchPolicy}, nil
 	}
@@ -131,17 +131,17 @@ func marshalPublicKeyPEM(pub crypto.PublicKey) ([]byte, error) {
 func printConfiguredPublicKey(out io.Writer, yk attestationToken, sc slotConfig, attestation bool) error {
 	key, err := configuredPublicKey(yk, sc)
 	if sc.isPaired() && errors.Is(err, piv.ErrNotFound) {
-		_, err := fmt.Fprintf(out, "Slot %s provisioned; pair %s/%s is incomplete: %v\n", sc.Slot, sc.Slot, sc.PairedSlot, err)
+		_, err := fmt.Fprintf(out, msgKeyIncompletePair, sc.Slot, sc.Slot, sc.PairedSlot, err)
 		return err
 	}
 	if err != nil {
-		return fmt.Errorf("slot %s was provisioned but its public identity is unavailable: %w", sc.Slot, err)
+		return fmt.Errorf(msgKeyPublicIdentityUnavailable, sc.Slot, err)
 	}
 	identitySlot := sc.Slot
 	if sc.componentOnly() {
 		identitySlot = sc.PairedSlot
 	}
-	if _, err := fmt.Fprintf(out, "\n🔑 PIV identity for slot %s:\n%s", identitySlot, ssh.MarshalAuthorizedKey(key)); err != nil {
+	if _, err := fmt.Fprintf(out, msgKeyPIVIdentity, identitySlot, ssh.MarshalAuthorizedKey(key)); err != nil {
 		return err
 	}
 	if attestation {
@@ -157,9 +157,9 @@ func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAt
 		}
 		name := slotDisplayName(sc)
 		fmt.Fprintln(out, "------------------------------")
-		label, separator := "Key", " "
+		label, separator := msgKeyLabel, " "
 		if sc.Purpose == PurposeEncryption {
-			label = "Encryption public key [not usable for SSH login]"
+			label = msgKeyEncryptionLabel
 		}
 		var encoded []byte
 		var key ssh.PublicKey
@@ -178,7 +178,7 @@ func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAt
 			pub, err = getCryptoPublicKey(yk, sc.Slot)
 			if err == nil {
 				if _, ok := pub.(*mldsa.PublicKey); ok && sc.PostQuantum == "" {
-					label, separator = "Key [ML-DSA PIV public key, SPKI PEM]", "\n"
+					label, separator = msgKeyMLDSALabel, "\n"
 					encoded, err = marshalPublicKeyPEM(pub)
 				} else {
 					key, err = unpairedPublicKey(sc, pub)
@@ -194,14 +194,14 @@ func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAt
 				_, certErr := yk.Certificate(sc.Slot)
 				switch {
 				case certErr == nil:
-					fmt.Fprintf(out, "Key (%s): NO KEY (certificate object present)\n", name)
+					fmt.Fprintf(out, msgKeyNoKey, name)
 				case errors.Is(certErr, piv.ErrNotFound):
-					fmt.Fprintf(out, "Key (%s): UNUSED\n", name)
+					fmt.Fprintf(out, msgKeyUnused, name)
 				default:
-					fmt.Fprintf(out, "Key (%s): ERROR: %v\n", name, certErr)
+					fmt.Fprintf(out, msgKeyError, name, certErr)
 				}
 			} else {
-				fmt.Fprintf(out, "Key (%s): ERROR: %v\n", name, err)
+				fmt.Fprintf(out, msgKeyError, name, err)
 			}
 			continue
 		}

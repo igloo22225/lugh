@@ -26,9 +26,9 @@ func getPIN(serial uint32, retries int) (string, error) {
 	client, err := pinentry.NewClient(
 		pinentry.WithBinaryNameFromGnuPGAgentConf(),
 		pinentry.WithGPGTTY(),
-		pinentry.WithTitle("🔢 YubiKey PIN"),
-		pinentry.WithDesc(fmt.Sprintf("🔢 Unlock YubiKey %d (%d tries remaining).", serial, retries)),
-		pinentry.WithPrompt("YubiKey PIN:"),
+		pinentry.WithTitle(promptPINTitle),
+		pinentry.WithDesc(fmt.Sprintf(promptPinentryDescription, serial, retries)),
+		pinentry.WithPrompt(promptPinentryPrompt),
 		// Enable opt-in external PIN caching (in the OS keychain).
 		// https://gist.github.com/mdeguzis/05d1f284f931223624834788da045c65#file-info-pinentry-L324
 		pinentry.WithOption(pinentry.OptionAllowExternalPasswordCache),
@@ -48,7 +48,7 @@ func getPINWSL(powershell string, serial uint32, retries int) (string, error) {
 Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = '🔢 YubiKey PIN'
+$form.Text = '` + promptPINTitle + `'
 $form.Size = New-Object System.Drawing.Size(340,180)
 $form.StartPosition = 'CenterScreen'
 $form.MaximizeBox = 0;
@@ -58,7 +58,7 @@ $form.TopMost = 1
 $okButton = New-Object System.Windows.Forms.Button
 $okButton.Location = New-Object System.Drawing.Point(80,100)
 $okButton.Size = New-Object System.Drawing.Size(80,23)
-$okButton.Text = 'OK'
+$okButton.Text = '` + promptPINOK + `'
 $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
 $form.AcceptButton = $okButton
 $form.Controls.Add($okButton)
@@ -66,7 +66,7 @@ $form.Controls.Add($okButton)
 $cancelButton = New-Object System.Windows.Forms.Button
 $cancelButton.Location = New-Object System.Drawing.Point(160,100)
 $cancelButton.Size = New-Object System.Drawing.Size(80,23)
-$cancelButton.Text = 'Cancel'
+$cancelButton.Text = '` + promptPINCancel + `'
 $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 $form.CancelButton = $cancelButton
 $form.Controls.Add($cancelButton)
@@ -74,13 +74,13 @@ $form.Controls.Add($cancelButton)
 $label = New-Object System.Windows.Forms.Label
 $label.Location = New-Object System.Drawing.Point(10,20)
 $label.Size = New-Object System.Drawing.Size(300,20)
-$label.Text = 'YubiKey serial number: %d (%d tries remaining)'
+$label.Text = '` + promptWSLPINSerial + `'
 $form.Controls.Add($label)
 
 $label = New-Object System.Windows.Forms.Label
 $label.Location = New-Object System.Drawing.Point(10,40)
 $label.Size = New-Object System.Drawing.Size(300,20)
-$label.Text = '🔢 Enter the PIN that unlocks your YubiKey:'
+$label.Text = '` + promptPINEnter + `'
 $form.Controls.Add($label)
 
 $textBox = New-Object System.Windows.Forms.TextBox

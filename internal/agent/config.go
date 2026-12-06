@@ -111,11 +111,11 @@ type parsedConfig struct {
 
 func (id identityConfig) slots() ([]slotConfig, error) {
 	if len(id.Emoji) > 32 {
-		return nil, errors.New("emoji must be at most 32 bytes")
+		return nil, errors.New(msgConfigEmojiTooLong)
 	}
 	for _, r := range id.Emoji {
 		if r < 0x20 || r == 0x7f {
-			return nil, errors.New("emoji must not contain ASCII control characters")
+			return nil, errors.New(msgConfigEmojiControl)
 		}
 	}
 	sc := slotConfig{Purpose: PurposeSignature, Provider: "legacy", SkipTouch: id.SkipTouch}
@@ -123,18 +123,18 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		var err error
 		sc.pinPolicy, err = parsePINPolicy(id.PINPolicy)
 		if err != nil {
-			return nil, fmt.Errorf("invalid pin-policy: %w", err)
+			return nil, fmt.Errorf(msgConfigInvalidPINPolicy, err)
 		}
 	}
 	if id.TouchPolicy != "" {
 		var err error
 		sc.touchPolicy, err = parseTouchPolicy(id.TouchPolicy)
 		if err != nil {
-			return nil, fmt.Errorf("invalid touch-policy: %w", err)
+			return nil, fmt.Errorf(msgConfigInvalidTouchPolicy, err)
 		}
 	}
 	if sc.SkipTouch && sc.touchPolicy != 0 && sc.touchPolicy != piv.TouchPolicyNever {
-		return nil, errors.New("skip-touch conflicts with touch-policy other than never")
+		return nil, errors.New(msgConfigSkipTouchConflict)
 	}
 	if sc.touchPolicy == piv.TouchPolicyNever {
 		sc.SkipTouch = true
@@ -143,7 +143,7 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		var ok bool
 		sc.Slot, ok = lookupSlot(id.PIVSlot)
 		if !ok {
-			return nil, fmt.Errorf("invalid piv-slot %q (use 9a/9c/9d/9e or a retired slot 82–95)", id.PIVSlot)
+			return nil, fmt.Errorf(msgConfigInvalidPIVSlot, id.PIVSlot)
 		}
 	}
 	var pqSlot piv.Slot
@@ -151,11 +151,11 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		var ok bool
 		pqSlot, ok = lookupSlot(id.PQSlot)
 		if !ok {
-			return nil, fmt.Errorf("invalid pq-slot %q (use 9a/9c/9d/9e or a retired slot 82–95)", id.PQSlot)
+			return nil, fmt.Errorf(msgConfigInvalidPQSlot, id.PQSlot)
 		}
 	}
 	if pqSlot.Key != 0 && pqSlot == sc.Slot {
-		return nil, fmt.Errorf("piv-slot and pq-slot must refer to different slots")
+		return nil, fmt.Errorf(msgConfigSamePairSlots)
 	}
 	switch id.Algorithm {
 	case "ssh-classical", "ecdh-classical":
@@ -163,11 +163,11 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 			sc.Purpose = PurposeEncryption
 		}
 		if sc.Slot.Key == 0 || pqSlot.Key != 0 {
-			return nil, fmt.Errorf("%s requires a piv-slot and no PQ key", id.Algorithm)
+			return nil, fmt.Errorf(msgConfigClassicalSlotRequired, id.Algorithm)
 		}
 	case pqwire.KeyAlgoMLDSA44ED25519, pqwire.KeyAlgoMLDSA87P384, pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P384:
 		if sc.Slot.Key == 0 {
-			return nil, fmt.Errorf("%s requires a classical piv-slot", id.Algorithm)
+			return nil, fmt.Errorf(msgConfigHybridSlotRequired, id.Algorithm)
 		}
 		switch id.Algorithm {
 		case pqwire.KeyAlgoMLDSA44ED25519:
@@ -182,7 +182,7 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		}
 		sc.Provider = "split"
 	default:
-		return nil, fmt.Errorf("unknown identity algorithm %q", id.Algorithm)
+		return nil, fmt.Errorf(msgConfigUnknownAlgorithm, id.Algorithm)
 	}
 	switch {
 	case id.Name != nil:
@@ -204,17 +204,17 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 func loadConfig(path string) (parsedConfig, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return parsedConfig{}, fmt.Errorf("failed to read config file: %w", err)
+		return parsedConfig{}, fmt.Errorf(msgConfigReadFile, err)
 	}
 	defer f.Close()
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
 	var cfg configFile
 	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
-		return parsedConfig{}, fmt.Errorf("failed to parse config file: use a YAML mapping with an identities list: %w", err)
+		return parsedConfig{}, fmt.Errorf(msgConfigParseFile, err)
 	}
 	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
-		return parsedConfig{}, fmt.Errorf("expected a single YAML configuration document")
+		return parsedConfig{}, fmt.Errorf(msgConfigSingleDocument)
 	}
 	out := parsedConfig{Attestation: cfg.Attestation}
 	if len(cfg.Identities) == 0 {
@@ -227,7 +227,7 @@ func loadConfig(path string) (parsedConfig, error) {
 		case "pre57", "ed25519", "x25519", "fips", "native-pq":
 			out.conditional = cfg.Identities
 		default:
-			return parsedConfig{}, fmt.Errorf("unknown identity requirement %q", id.Requires)
+			return parsedConfig{}, fmt.Errorf(msgConfigUnknownRequirement, id.Requires)
 		}
 	}
 	out.ExplicitSlots = true
@@ -244,11 +244,11 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 			continue
 		}
 		if id.PQSlot != "" && !hardwarePQEnabled {
-			return parsedConfig{}, fmt.Errorf("identity %d: %w", i+1, errHardwareBuildRequired)
+			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, errHardwareBuildRequired)
 		}
 		slots, err := id.slots()
 		if err != nil {
-			return parsedConfig{}, fmt.Errorf("identity %d: %w", i+1, err)
+			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, err)
 		}
 		if hardwarePQEnabled && id.PQSlot == "" && supportsAutomaticPQPlacement(id.Algorithm) {
 			cfg.AutoPQ = append(cfg.AutoPQ, len(cfg.Slots))
@@ -256,10 +256,10 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 		cfg.Slots = append(cfg.Slots, slots...)
 	}
 	if len(cfg.Slots) == 0 {
-		return parsedConfig{}, fmt.Errorf("no configured identities match the connected YubiKey")
+		return parsedConfig{}, fmt.Errorf(msgConfigNoMatchingIdentities)
 	}
 	if err := checkSetupLayout(cfg.Slots); err != nil {
-		return parsedConfig{}, fmt.Errorf("identities: %w", err)
+		return parsedConfig{}, fmt.Errorf(msgConfigIdentitiesError, err)
 	}
 	return cfg, nil
 }
@@ -271,9 +271,9 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 	v := yk.Version()
 	if v == (piv.Version{Patch: 1}) {
 		if !hardwarePQEnabled {
-			return parsedConfig{}, fmt.Errorf("YubiKey reported the development firmware placeholder 0.0.1; see the README for hardware build instructions")
+			return parsedConfig{}, fmt.Errorf(msgConfigDevelopmentFirmwareBuild)
 		}
-		return parsedConfig{}, fmt.Errorf("YubiKey reported unresolved development firmware version 0.0.1")
+		return parsedConfig{}, fmt.Errorf(msgConfigDevelopmentFirmwareUnresolved)
 	}
 	modern := supportsEd25519(v)
 	var fips bool
@@ -285,14 +285,14 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 			AttestationCertificate() (*x509.Certificate, error)
 		})
 		if !ok {
-			return parsedConfig{}, fmt.Errorf("conditional identities require device model information")
+			return parsedConfig{}, fmt.Errorf(msgConfigDeviceModelRequired)
 		}
 		cert, err := token.AttestationCertificate()
 		if err != nil {
-			return parsedConfig{}, fmt.Errorf("checking device model for conditional identities: %w", err)
+			return parsedConfig{}, fmt.Errorf(msgConfigCheckDeviceModel, err)
 		}
 		if cert == nil {
-			return parsedConfig{}, fmt.Errorf("conditional identities require the device attestation certificate")
+			return parsedConfig{}, fmt.Errorf(msgConfigDeviceCertificateRequired)
 		}
 		fips = hasFIPSAttestation(cert)
 	}
@@ -395,15 +395,15 @@ func slotDisplayName(sc slotConfig) string {
 	}
 	hex := sc.Slot.String()
 	if sc.Name != "" {
-		return fmt.Sprintf("Retired(%s) / %s", hex, sc.Name)
+		return fmt.Sprintf(msgConfigNamedRetiredSlot, hex, sc.Name)
 	}
-	return fmt.Sprintf("Retired(%s)", hex)
+	return fmt.Sprintf(msgConfigRetiredSlotName, hex)
 }
 
 func slotForSetup(name string, slots []slotConfig) (slotConfig, error) {
 	slot, ok := lookupSlot(name)
 	if !ok {
-		return slotConfig{}, fmt.Errorf("unknown slot name %q (use a named slot, standard hex ID 9a/9c/9d/9e, or retired slot hex ID 82-95)", name)
+		return slotConfig{}, fmt.Errorf(msgConfigUnknownSlot, name)
 	}
 	for _, sc := range slots {
 		if sc.Slot == slot {

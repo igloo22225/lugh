@@ -47,12 +47,12 @@ func runPIVStorage() error {
 	}
 	err = printPIVStorage(os.Stdout, yk, func() error {
 		protectPQMemory()
-		fmt.Fprint(os.Stderr, "PIV PIN: ")
+		fmt.Fprint(os.Stderr, msgPIVStoragePINPrompt)
 		pin, err := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Fprintln(os.Stderr)
 		defer clear(pin)
 		if err != nil {
-			return fmt.Errorf("reading PIV PIN: %w", err)
+			return fmt.Errorf(msgPIVStorageReadPIN, err)
 		}
 		return yk.VerifyPIN(string(pin))
 	})
@@ -62,11 +62,11 @@ func runPIVStorage() error {
 func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageReport, error) {
 	v := yk.Version()
 	if v.Major == 0 || v.Major >= 6 {
-		return nil, fmt.Errorf("PIV storage reporting requires known firmware below 6; card reports %d.%d.%d", v.Major, v.Minor, v.Patch)
+		return nil, fmt.Errorf(msgPIVStorageFirmwareRequired, v.Major, v.Minor, v.Patch)
 	}
 	card, ok := yk.(pqObjectReader)
 	if !ok {
-		return nil, errors.New("PIV storage reporting requires PIV object support; see the README for build instructions")
+		return nil, errors.New(msgPIVStorageObjectSupportRequired)
 	}
 	r := &pivStorageReport{version: v}
 	var unlock func() error
@@ -75,7 +75,7 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		if unlock != nil && cardPQPINRequired(err) {
 			clear(data)
 			if err := unlock(); err != nil {
-				return nil, fmt.Errorf("unlocking PIV storage: %w", err)
+				return nil, fmt.Errorf(msgPIVStorageUnlock, err)
 			}
 			unlock = nil
 			data, err = card.ReadObject(tag)
@@ -91,7 +91,7 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 			r.unreadable = append(r.unreadable, tag)
 			return nil, nil
 		default:
-			return nil, fmt.Errorf("reading storage object %#06x: %w", tag, err)
+			return nil, fmt.Errorf(msgPIVStorageReadObject, tag, err)
 		}
 	}
 	slots := pivIdentitySlots()
@@ -112,7 +112,7 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 				entry.key = info.PublicKey != nil
 			case errors.Is(err, piv.ErrNotFound), metadataCommandUnsupported(err):
 			default:
-				return nil, fmt.Errorf("reading storage slot %s: %w", slot, err)
+				return nil, fmt.Errorf(msgPIVStorageReadSlot, slot, err)
 			}
 		}
 	}
@@ -156,13 +156,13 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 	if len(root) != 0 {
 		serial, err := yk.Serial()
 		if err != nil {
-			return nil, fmt.Errorf("reading YubiKey serial: %w", err)
+			return nil, fmt.Errorf(msgPIVStorageReadSerial, err)
 		}
 		manifest, err = parseCardManifest(root, serial)
 		if err != nil {
-			r.warnings = append(r.warnings, "Enrollment manifest not recognized; its objects are counted as shared storage.")
+			r.warnings = append(r.warnings, msgPIVStorageUnrecognizedManifest)
 		} else if manifest.pins.Pending {
-			r.warnings = append(r.warnings, "Enrollment is pending; labels and public bytes describe the saved layout.")
+			r.warnings = append(r.warnings, msgPIVStoragePendingEnrollment)
 		}
 	}
 	var active [][]byte
@@ -188,7 +188,7 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 			}
 		}
 		if !r.attributePublic(manifest, active) {
-			r.warnings = append(r.warnings, "Active public data could not be attributed to individual keys; measured bytes are counted as shared.")
+			r.warnings = append(r.warnings, msgPIVStorageUnattributedPublicData)
 		}
 	}
 	// Serial() can reselect PIV on older cards and clear PIN authorization.
@@ -283,9 +283,9 @@ func printPIVStorage(out io.Writer, yk pivStorageToken, verifyPIN func() error) 
 	}
 	var report strings.Builder
 	v := r.version
-	fmt.Fprintf(&report, "PIV storage (firmware %d.%d.%d; bytes of stored object contents)\n", v.Major, v.Minor, v.Patch)
+	fmt.Fprintf(&report, msgPIVStorageHeading, v.Major, v.Minor, v.Patch)
 	table := tabwriter.NewWriter(&report, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(table, "SLOT\tIDENTITY\tCERTIFICATE\tSLOT DATA\tPUBLIC SHARD DATA\tTOTAL")
+	fmt.Fprintln(table, msgPIVStorageTableHeader)
 	var keys int
 	row := func(id uint32, slot, label string) {
 		s := r.slots[id]
@@ -297,7 +297,7 @@ func printPIVStorage(out io.Writer, yk pivStorageToken, verifyPIN func() error) 
 			label += " / " + strconv.QuoteToGraphic(s.name)
 		}
 		if !s.key {
-			label += " (key not verified)"
+			label += msgPIVStorageUnverifiedKey
 		}
 		keys += n
 		fmt.Fprintf(table, "%s\t%s\t%d\t%d\t%d\t%d\n", slot, label, s.cert, s.data, s.public, n)
@@ -305,21 +305,21 @@ func printPIVStorage(out io.Writer, yk pivStorageToken, verifyPIN func() error) 
 	for _, slot := range pivIdentitySlots() {
 		label := slotName(slot)
 		if slot.Key >= 0x82 && slot.Key <= 0x95 {
-			label = "Retired"
+			label = msgPIVStorageRetiredSlot
 		}
 		row(slot.Key, fmt.Sprintf("%02x", slot.Key), label)
 	}
 	table.Flush()
-	fmt.Fprintf(&report, "\nPer-key data: %d bytes\nShared enrollment objects: %d bytes\nOther scanned PIV objects: %d bytes\n", keys, r.enrollment, r.other)
+	fmt.Fprintf(&report, msgPIVStorageUsageTotals, keys, r.enrollment, r.other)
 	if r.protected != 0 {
-		fmt.Fprintf(&report, "Protected PIV objects read: %d bytes\n", r.protected)
+		fmt.Fprintf(&report, msgPIVStorageProtectedObjects, r.protected)
 	}
-	fmt.Fprintf(&report, "Measured PIV data: %d bytes (lower bound)\n", keys+r.enrollment+r.other+r.protected)
+	fmt.Fprintf(&report, msgPIVStorageMeasured, keys+r.enrollment+r.other+r.protected)
 	if v.Major == 4 || v.Major == 5 {
-		fmt.Fprintf(&report, "Nominal PIV data capacity: %d bytes\n", pivStorageCapacity)
+		fmt.Fprintf(&report, msgPIVStorageCapacity, pivStorageCapacity)
 	}
 	if len(r.unreadable) != 0 {
-		fmt.Fprint(&report, "Unreadable objects not counted:")
+		fmt.Fprint(&report, msgPIVStorageUnreadable)
 		for _, tag := range r.unreadable {
 			fmt.Fprintf(&report, " %#06x", tag)
 		}
@@ -329,10 +329,10 @@ func printPIVStorage(out io.Writer, yk pivStorageToken, verifyPIN func() error) 
 		fmt.Fprintln(&report, warning)
 	}
 	if !supportsKeyInfo(yk) {
-		fmt.Fprintln(&report, "Firmware lacks slot metadata; keys without readable data may not be listed.")
+		fmt.Fprintln(&report, msgPIVStorageMissingMetadata)
 	}
-	fmt.Fprintln(&report, "Hardware private keys use none of the shared PIV data byte budget. The number of key slots is a separate limit.")
-	fmt.Fprintln(&report, "Unscanned objects and card overhead are excluded; exact free space is unknown.")
+	fmt.Fprintln(&report, msgPIVStorageSeparateKeyBudget)
+	fmt.Fprintln(&report, msgPIVStorageUnknownFreeSpace)
 	_, err = io.WriteString(out, report.String())
 	return err
 }
