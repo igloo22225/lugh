@@ -7,13 +7,14 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
-	"encoding/binary"
+	"encoding/asn1"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/go-piv/piv-go/v2/piv"
+	"golang.org/x/crypto/cryptobyte"
 )
 
 // These optional interfaces are provided by the PIV object overlay. In
@@ -45,115 +46,69 @@ func cardPQPINRequired(err error) bool {
 	return errors.As(err, &status) && status.Status() == 0x6982
 }
 
-// cardPQTLVs parses definite-length BER while retaining the original encoding
-// of every field, so unknown Iris fields survive an update unchanged.
-type cardPQTLV struct {
-	tag   string
-	raw   []byte
-	value []byte
-}
-
-func cardPQTLVs(data []byte) ([]cardPQTLV, error) {
-	var fields []cardPQTLV
-	seen := make(map[string]bool)
+// cardPQTLVs parses definite-length BER. FullBytes retains the original
+// encoding of every field, so unknown Iris fields survive an update unchanged.
+func cardPQTLVs(data []byte) ([]asn1.RawValue, error) {
+	type tag struct {
+		class, number int
+		compound      bool
+	}
+	seen := make(map[tag]bool)
+	var fields []asn1.RawValue
 	for len(data) != 0 {
-		start := data
-		if data[0] == 0 {
+		var field asn1.RawValue
+		rest, err := asn1.Unmarshal(data, &field)
+		if err != nil {
+			return nil, fmt.Errorf("invalid BER in Iris object: %w", err)
+		}
+		// asn1 accepts a 0x00 tag byte, which is never a valid Iris field.
+		if field.Class == asn1.ClassUniversal && field.Tag == 0 && !field.IsCompound {
 			return nil, errors.New("invalid BER tag in Iris object")
 		}
-		i := 1
-		if data[0]&0x1f == 0x1f {
-			if i >= len(data) || data[i]&0x7f == 0 {
-				return nil, errors.New("invalid BER tag in Iris object")
-			}
-			for {
-				if i >= len(data) {
-					return nil, errors.New("truncated BER tag in Iris object")
-				}
-				b := data[i]
-				i++
-				if b&0x80 == 0 {
-					break
-				}
-			}
-			if i == 2 && data[1] < 31 {
-				return nil, errors.New("noncanonical BER tag in Iris object")
-			}
-		}
-		tag := string(data[:i])
-		if seen[tag] {
+		t := tag{field.Class, field.Tag, field.IsCompound}
+		if seen[t] {
 			return nil, errors.New("duplicate BER tag in Iris object")
 		}
-		seen[tag] = true
-		if i >= len(data) {
-			return nil, errors.New("missing BER length in Iris object")
-		}
-		length := int(data[i])
-		i++
-		if length&0x80 != 0 {
-			n := length & 0x7f
-			if n == 0 || n > 2 || n > len(data)-i || data[i] == 0 {
-				return nil, errors.New("invalid BER length in Iris object")
-			}
-			length = 0
-			for j := range n {
-				length = length<<8 | int(data[i+j])
-			}
-			i += n
-			if length < 128 {
-				return nil, errors.New("noncanonical BER length in Iris object")
-			}
-		}
-		if length > len(data)-i {
-			return nil, errors.New("truncated BER value in Iris object")
-		}
-		end := i + length
-		fields = append(fields, cardPQTLV{tag: tag, raw: start[:end], value: start[i:end]})
-		data = data[end:]
+		seen[t] = true
+		fields = append(fields, field)
+		data = rest
 	}
 	return fields, nil
 }
 
-func cardPQAppendTLV(dst []byte, tag byte, value []byte) ([]byte, error) {
-	n := len(value)
-	if n > 0xffff {
-		return nil, errors.New("Iris field is too large")
-	}
-	dst = append(dst, tag)
-	switch {
-	case n < 128:
-		dst = append(dst, byte(n))
-	case n < 256:
-		dst = append(dst, 0x81, byte(n))
-	default:
-		dst = append(dst, 0x82, byte(n>>8), byte(n))
-	}
-	return append(dst, value...), nil
+// Iris uses private-class tag 1 both for the constructed E1 container and,
+// inside it, for the primitive C1 sealing key.
+func cardPQIsE1(field asn1.RawValue) bool {
+	return field.Class == asn1.ClassPrivate && field.Tag == 1 && field.IsCompound
+}
+
+func cardPQIsC1(field asn1.RawValue) bool {
+	return field.Class == asn1.ClassPrivate && field.Tag == 1 && !field.IsCompound
 }
 
 // An existing Iris object without E1 is foreign and must not be rewritten.
 // An E1 without C1 is a valid container in which a key may be created.
-func cardPQParseIris(data []byte) (outer []cardPQTLV, inner []cardPQTLV, key []byte, err error) {
+func cardPQParseIris(data []byte) (outer []asn1.RawValue, inner []asn1.RawValue, key []byte, err error) {
 	outer, err = cardPQTLVs(data)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	var found bool
 	for _, field := range outer {
-		if field.tag != "\xe1" {
+		if !cardPQIsE1(field) {
 			continue
 		}
 		found = true
-		inner, err = cardPQTLVs(field.value)
+		inner, err = cardPQTLVs(field.Bytes)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		for _, sub := range inner {
-			if sub.tag == "\xc1" {
-				if len(sub.value) != pqKeySize {
+			if cardPQIsC1(sub) {
+				if len(sub.Bytes) != pqKeySize {
 					return nil, nil, nil, errors.New("invalid Iris sealing key length")
 				}
-				key = sub.value
+				key = sub.Bytes
 			}
 		}
 	}
@@ -188,7 +143,7 @@ func ensureCardPQKey(card pqObjectCard, managementKey []byte) ([]byte, error) {
 		return nil, fmt.Errorf("reading PIN-protected Iris sealing key: %w", err)
 	}
 	defer clear(data)
-	var outer, inner []cardPQTLV
+	var outer, inner []asn1.RawValue
 	if !missing {
 		var key []byte
 		outer, inner, key, err = cardPQParseIris(data)
@@ -205,33 +160,33 @@ func ensureCardPQKey(card pqObjectCard, managementKey []byte) ([]byte, error) {
 		return nil, fmt.Errorf("generating Iris sealing key: %w", err)
 	}
 	defer clear(key)
+	c1, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassPrivate, Tag: 1, Bytes: key})
+	if err != nil {
+		return nil, err
+	}
+	defer clear(c1)
 	var value []byte
 	for _, field := range inner {
-		value = append(value, field.raw...)
+		value = append(value, field.FullBytes...)
 	}
-	value, err = cardPQAppendTLV(value, 0xc1, key)
+	value = append(value, c1...)
+	defer clear(value)
+	e1, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassPrivate, Tag: 1, IsCompound: true, Bytes: value})
 	if err != nil {
 		return nil, err
 	}
-	defer clear(value)
+	defer clear(e1)
 	var encoded []byte
 	if missing {
-		encoded, err = cardPQAppendTLV(encoded, 0xe1, value)
+		encoded = e1
 	} else {
 		for _, field := range outer {
-			if field.tag == "\xe1" {
-				encoded, err = cardPQAppendTLV(encoded, 0xe1, value)
-				if err != nil {
-					break
-				}
+			if cardPQIsE1(field) {
+				encoded = append(encoded, e1...)
 			} else {
-				encoded = append(encoded, field.raw...)
+				encoded = append(encoded, field.FullBytes...)
 			}
 		}
-	}
-	if err != nil {
-		clear(encoded)
-		return nil, err
 	}
 	defer clear(encoded)
 	if err := card.WriteObject(managementKey, cardPQIrisObject, encoded); err != nil {
@@ -307,25 +262,25 @@ func parseCardPQObject(slot byte, data []byte) (*cardPQObject, error) {
 	if !bytes.HasPrefix(data, []byte(cardPQDataMagic)) {
 		return nil, errForeignCardPQObject
 	}
-	data = data[len(cardPQDataMagic):]
+	s := cryptobyte.String(data[len(cardPQDataMagic):])
 	obj := &cardPQObject{owned: -1, hybrid: -1, owner: -1}
 	if slot != 0 {
 		if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
 			return nil, errors.New("invalid associated PQ slot")
 		}
-		if len(data) < sha256.Size {
+		if !s.ReadBytes(&obj.binding, sha256.Size) {
 			return nil, errors.New("truncated PIV data binding")
 		}
-		obj.binding, data = data[:sha256.Size], data[sha256.Size:]
 	}
 	seen := make(map[string]bool)
-	for len(data) != 0 {
-		start := data
-		n := int(data[0])
-		if n == 0 || len(data) < 1+n+3 {
+	for !s.Empty() {
+		start := s
+		var nameBytes, value cryptobyte.String
+		var typ uint8
+		if !s.ReadUint8LengthPrefixed(&nameBytes) || nameBytes.Empty() ||
+			!s.ReadUint8(&typ) || !s.ReadUint16LengthPrefixed(&value) {
 			return nil, errors.New("malformed PIV data entry")
 		}
-		nameBytes := data[1 : 1+n]
 		for _, b := range nameBytes {
 			if b < 0x21 || b > 0x7e {
 				return nil, errors.New("invalid PIV data entry name")
@@ -336,13 +291,8 @@ func parseCardPQObject(slot byte, data []byte) (*cardPQObject, error) {
 			return nil, errors.New("duplicate PIV data entry")
 		}
 		seen[name] = true
-		typ := data[1+n]
-		size := int(binary.BigEndian.Uint16(data[2+n : 4+n]))
-		if size > len(data)-(4+n) {
-			return nil, errors.New("truncated PIV data entry")
-		}
-		end := 4 + n + size
-		entry := cardPQEntry{name: name, typ: typ, value: data[4+n : end], raw: start[:end]}
+		// raw is the whole entry: everything consumed since start.
+		entry := cardPQEntry{name: name, typ: typ, value: value, raw: start[:len(start)-len(s)]}
 		if name == cardPQHybrid {
 			obj.hybrid = len(obj.entries)
 		} else if name == cardPQHybridOwner {
@@ -368,11 +318,11 @@ func parseCardPQObject(slot byte, data []byte) (*cardPQObject, error) {
 				var identity [sha256.Size]byte
 				_, e1 := hex.Decode(serial[:], []byte(suffix[:8]))
 				_, e2 := hex.Decode(identity[:], []byte(suffix[9:]))
-				if e1 != nil || e2 != nil || binary.BigEndian.Uint32(serial[:]) == 0 ||
+				if e1 != nil || e2 != nil || serial == [4]byte{} ||
 					strings.ToLower(suffix) != suffix {
 					return nil, errors.New("invalid PQ entry identity")
 				}
-				if typ != 1 || size != pqNonceSize+pqTagSize+mlkem.SeedSize {
+				if typ != 1 || len(value) != pqNonceSize+pqTagSize+mlkem.SeedSize {
 					return nil, errors.New("invalid or unsealed PQ data entry")
 				}
 			default:
@@ -381,7 +331,6 @@ func parseCardPQObject(slot byte, data []byte) (*cardPQObject, error) {
 			obj.owned = len(obj.entries)
 		}
 		obj.entries = append(obj.entries, entry)
-		data = data[end:]
 	}
 	if len(obj.entries) == 0 {
 		return nil, errors.New("PIV data object has no entries")
@@ -542,11 +491,11 @@ func preflightCardPQRecord(card pqObjectReader, slot byte, previous *pqRecord) e
 }
 
 func cardPQAAD(slot byte, binding []byte, name string) []byte {
-	tag := cardPQDataBase | uint32(slot)
-	aad := make([]byte, 0, 3+len(binding)+len(name))
-	aad = append(aad, byte(tag>>16), byte(tag>>8), byte(tag))
-	aad = append(aad, binding...)
-	return append(aad, name...)
+	b := cryptobyte.NewBuilder(make([]byte, 0, 3+len(binding)+len(name)))
+	b.AddUint24(cardPQDataBase | uint32(slot))
+	b.AddBytes(binding)
+	b.AddBytes([]byte(name))
+	return b.BytesOrPanic()
 }
 
 func cardPQOpenEntry(obj *cardPQObject, key []byte, serial uint32, r *pqRecord) ([]byte, error) {
@@ -624,15 +573,18 @@ func openCardPQRecord(card pqObjectReader, key []byte, serial uint32, r *pqRecor
 }
 
 func cardPQEncodeEntry(name string, typ byte, value []byte) ([]byte, error) {
-	if len(name) == 0 || len(name) > 255 || len(value) > 65535 {
+	if len(name) == 0 {
 		return nil, errors.New("invalid PIV data entry size")
 	}
-	out := make([]byte, 0, 4+len(name)+len(value))
-	out = append(out, byte(len(name)))
-	out = append(out, name...)
-	out = append(out, typ)
-	out = binary.BigEndian.AppendUint16(out, uint16(len(value)))
-	return append(out, value...), nil
+	b := cryptobyte.NewBuilder(make([]byte, 0, 4+len(name)+len(value)))
+	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes([]byte(name)) })
+	b.AddUint8(typ)
+	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(value) })
+	out, err := b.Bytes()
+	if err != nil {
+		return nil, errors.New("invalid PIV data entry size")
+	}
+	return out, nil
 }
 
 func cardPQWriteVerified(card pqObjectCard, managementKey []byte, slot byte, data []byte) error {

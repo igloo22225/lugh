@@ -1,17 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/sha512"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 
 	"golang.org/x/crypto/cryptobyte"
 	cryptobyte_asn1 "golang.org/x/crypto/cryptobyte/asn1"
@@ -26,13 +27,22 @@ const (
 // The SSH composite encodings and message representatives are specified in
 // draft-ietf-sshm-composite-sigs-01, sections 4.1 and 4.2.
 const (
-	compositePrefix       = "CompositeAlgorithmSignatures2025"
-	compositeContext      = "COMPSIG-MLDSA44-Ed25519-SHA512"
-	compositeP384Context  = "COMPSIG-MLDSA87-ECDSA-P384-SHA512"
-	compositeMessageSize  = len(compositePrefix) + len(compositeP384Context) + 1 + sha512.Size
-	compositeSigSize      = mldsa.MLDSA44SignatureSize + ed25519.SignatureSize
-	compositeP384MPIntMax = 49
+	compositePrefix      = "CompositeAlgorithmSignatures2025"
+	compositeContext     = "COMPSIG-MLDSA44-Ed25519-SHA512"
+	compositeP384Context = "COMPSIG-MLDSA87-ECDSA-P384-SHA512"
+	// compositeP384Context is the longer context (33 bytes vs. 30 for Ed25519);
+	// compositeMessage returns the actual length for slicing the array.
+	compositeMessageSize = len(compositePrefix) + len(compositeP384Context) + 1 + sha512.Size
+	// compositeSigSize is only used for ssh-mldsa44-ed25519's fixed-size
+	// signature; ssh-mldsa87-p384 uses variable-length SSH mpints for ECDSA R and S.
+	compositeSigSize     = mldsa.MLDSA44SignatureSize + ed25519.SignatureSize
 )
+
+// compositeP384Point is the SSH string holding the uncompressed P-384 point.
+type compositeP384Point struct{ Q []byte }
+
+// compositeP384Scalars are the two SSH mpints following the ML-DSA-87 signature.
+type compositeP384Scalars struct{ R, S *big.Int }
 
 type compositePublicKey struct {
 	pq        *mldsa.PublicKey
@@ -78,15 +88,16 @@ func parseCompositePublicKey(typ string, packed []byte) (*compositePublicKey, er
 		}
 		return newCompositePublicKey(pq, ed25519.PublicKey(packed[mldsa.MLDSA44PublicKeySize:]))
 	case KeyAlgoMLDSA87P384:
-		if len(packed) != mldsa.MLDSA87PublicKeySize+4+p384PublicKeySize ||
-			binary.BigEndian.Uint32(packed[mldsa.MLDSA87PublicKeySize:]) != p384PublicKeySize {
+		var point compositeP384Point
+		if len(packed) < mldsa.MLDSA87PublicKeySize ||
+			ssh.Unmarshal(packed[mldsa.MLDSA87PublicKeySize:], &point) != nil || len(point.Q) != p384PublicKeySize {
 			return nil, errors.New("invalid composite P-384 public key length")
 		}
 		pq, err := mldsa.NewPublicKey(mldsa.MLDSA87(), packed[:mldsa.MLDSA87PublicKeySize])
 		if err != nil {
 			return nil, fmt.Errorf("invalid ML-DSA-87 public key: %w", err)
 		}
-		classical, err := ecdsa.ParseUncompressedPublicKey(elliptic.P384(), packed[mldsa.MLDSA87PublicKeySize+4:])
+		classical, err := ecdsa.ParseUncompressedPublicKey(elliptic.P384(), point.Q)
 		if err != nil {
 			return nil, fmt.Errorf("invalid composite P-384 public point: %w", err)
 		}
@@ -108,12 +119,11 @@ func (k *compositePublicKey) Marshal() []byte {
 	case ed25519.PublicKey:
 		return marshalPQPublicKey(k.Type(), k.pq.Bytes(), p)
 	case *ecdsa.PublicKey:
-		var classical [4 + p384PublicKeySize]byte
-		binary.BigEndian.PutUint32(classical[:4], p384PublicKeySize)
-		classical[4] = 4
-		p.X.FillBytes(classical[5:53])
-		p.Y.FillBytes(classical[53:])
-		return marshalPQPublicKey(k.Type(), k.pq.Bytes(), classical[:])
+		point, err := p.Bytes()
+		if err != nil {
+			panic("invalid composite public key")
+		}
+		return marshalPQPublicKey(k.Type(), k.pq.Bytes(), ssh.Marshal(compositeP384Point{point}))
 	default:
 		panic("invalid composite public key")
 	}
@@ -129,36 +139,19 @@ func compositeMessage(data []byte, context string) (message [compositeMessageSiz
 	return message, length
 }
 
-// parseCompositeMPInt accepts only the canonical positive SSH mpint encoding
-// of a P-384 scalar in [1, N-1].
-func parseCompositeMPInt(b []byte) (*big.Int, []byte, error) {
-	if len(b) < 4 {
-		return nil, nil, errors.New("truncated composite ECDSA mpint")
+// parseCompositeECDSASSH accepts only two canonical positive SSH mpints, each
+// a P-384 scalar in [1, N-1].
+func parseCompositeECDSASSH(b []byte) (*big.Int, *big.Int, error) {
+	var scalars compositeP384Scalars
+	// Re-marshaling must reproduce the input, which rejects non-minimal mpints.
+	if err := ssh.Unmarshal(b, &scalars); err != nil || !bytes.Equal(ssh.Marshal(scalars), b) {
+		return nil, nil, errors.New("non-canonical composite ECDSA signature encoding")
 	}
-	size := binary.BigEndian.Uint32(b[:4])
-	if size == 0 || size > compositeP384MPIntMax || uint64(size) > uint64(len(b)-4) {
-		return nil, nil, errors.New("invalid composite ECDSA mpint length")
-	}
-	encoded := b[4 : 4+int(size)]
-	if encoded[0]&0x80 != 0 || (encoded[0] == 0 && (len(encoded) == 1 || encoded[1]&0x80 == 0)) {
-		return nil, nil, errors.New("non-canonical composite ECDSA mpint")
-	}
-	n := new(big.Int).SetBytes(encoded)
-	if n.Sign() <= 0 || n.Cmp(elliptic.P384().Params().N) >= 0 {
+	r, s, order := scalars.R, scalars.S, elliptic.P384().Params().N
+	if r.Sign() <= 0 || s.Sign() <= 0 || r.Cmp(order) >= 0 || s.Cmp(order) >= 0 {
 		return nil, nil, errors.New("composite ECDSA scalar out of range")
 	}
-	return n, b[4+int(size):], nil
-}
-
-func appendCompositeMPInt(b []byte, n *big.Int) []byte {
-	size := (n.BitLen() + 7) / 8
-	if n.BitLen()%8 == 0 {
-		size++
-	}
-	b = binary.BigEndian.AppendUint32(b, uint32(size))
-	var encoded [compositeP384MPIntMax]byte
-	n.FillBytes(encoded[:size])
-	return append(b, encoded[:size]...)
+	return r, s, nil
 }
 
 // parseCompositeECDSADER requires an exact DER sequence of positive, in-range
@@ -201,16 +194,9 @@ func (k *compositePublicKey) Verify(data []byte, sig *ssh.Signature) error {
 		if len(sig.Blob) < mldsa.MLDSA87SignatureSize {
 			return errors.New("invalid composite SSH signature format")
 		}
-		r, rest, err := parseCompositeMPInt(sig.Blob[mldsa.MLDSA87SignatureSize:])
+		r, s, err := parseCompositeECDSASSH(sig.Blob[mldsa.MLDSA87SignatureSize:])
 		if err != nil {
 			return err
-		}
-		s, rest, err := parseCompositeMPInt(rest)
-		if err != nil {
-			return err
-		}
-		if len(rest) != 0 {
-			return errors.New("trailing composite ECDSA signature data")
 		}
 		message, length := compositeMessage(data, compositeP384Context)
 		if err := mldsa.Verify(k.pq, message[:length], sig.Blob[:mldsa.MLDSA87SignatureSize], &mldsa.Options{Context: compositeP384Context}); err != nil {
@@ -306,10 +292,7 @@ func (s *compositeSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorit
 		if len(pqSig) != mldsa.MLDSA87SignatureSize {
 			return nil, fmt.Errorf("invalid ML-DSA signature length %d", len(pqSig))
 		}
-		blob := make([]byte, 0, mldsa.MLDSA87SignatureSize+2*(4+compositeP384MPIntMax))
-		blob = append(blob, pqSig...)
-		blob = appendCompositeMPInt(blob, r)
-		blob = appendCompositeMPInt(blob, ecdsaS)
+		blob := slices.Concat(pqSig, ssh.Marshal(compositeP384Scalars{r, ecdsaS}))
 		return &ssh.Signature{Format: KeyAlgoMLDSA87P384, Blob: blob}, nil
 	default:
 		return nil, errors.New("unsupported composite SSH public key algorithm")

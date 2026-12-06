@@ -4,10 +4,10 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/subtle"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
@@ -29,14 +29,15 @@ const (
 	KeyAlgoECDHX25519 = "ecdh-x25519"
 )
 
+// sshPublicKeyWire is a key type followed by a single SSH string of key data.
+type sshPublicKeyWire struct {
+	Type string
+	Key  []byte
+}
+
 // Both PQ wire formats pack the component public keys into a single SSH string.
 func marshalPQPublicKey(typ string, pq, classical []byte) []byte {
-	blob := make([]byte, 0, 4+len(typ)+4+len(pq)+len(classical))
-	blob = binary.BigEndian.AppendUint32(blob, uint32(len(typ)))
-	blob = append(blob, typ...)
-	blob = binary.BigEndian.AppendUint32(blob, uint32(len(pq)+len(classical)))
-	blob = append(blob, pq...)
-	return append(blob, classical...)
+	return ssh.Marshal(sshPublicKeyWire{typ, slices.Concat(pq, classical)})
 }
 
 // agentSigner routes in-process signers through the same locked request path
@@ -128,8 +129,7 @@ func standaloneECDH(agreement ecdhKeyAgreement, peer *ecdh.PublicKey) (*ssh.Sign
 			return nil, errors.New("invalid all-zero X25519 shared secret")
 		}
 	}
-	blob := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(secret)), uint32(len(secret)))
-	blob = append(blob, secret...)
+	blob := ssh.Marshal(struct{ Secret []byte }{secret})
 	return &ssh.Signature{Format: format, Blob: blob}, nil
 }
 
@@ -209,14 +209,7 @@ func newX25519SSHPublicKey(pub *ecdh.PublicKey) *x25519SSHPublicKey {
 func (k *x25519SSHPublicKey) Type() string { return "x25519" }
 
 func (k *x25519SSHPublicKey) Marshal() []byte {
-	keyBytes := k.pub.Bytes()
-	typStr := "x25519"
-	buf := make([]byte, 4+len(typStr)+4+len(keyBytes))
-	binary.BigEndian.PutUint32(buf[0:4], uint32(len(typStr)))
-	copy(buf[4:4+len(typStr)], typStr)
-	binary.BigEndian.PutUint32(buf[4+len(typStr):], uint32(len(keyBytes)))
-	copy(buf[4+len(typStr)+4:], keyBytes)
-	return buf
+	return ssh.Marshal(sshPublicKeyWire{k.Type(), k.pub.Bytes()})
 }
 
 func (k *x25519SSHPublicKey) Verify(data []byte, sig *ssh.Signature) error {

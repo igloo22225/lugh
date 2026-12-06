@@ -251,22 +251,3 @@ func TestCompositeP384RejectsMalformedSignatures(t *testing.T) {
 		t.Fatal("accepted signature with the wrong algorithm")
 	}
 }
-
-func TestCompositeP384CanonicalMPInts(t *testing.T) {
-	highBit := new(big.Int).Lsh(big.NewInt(1), 383)
-	lastScalar := new(big.Int).Sub(elliptic.P384().Params().N, big.NewInt(1))
-	for _, value := range []*big.Int{
-		big.NewInt(1), big.NewInt(127), big.NewInt(128), big.NewInt(255),
-		big.NewInt(256), highBit, lastScalar,
-	} {
-		want := ssh.Marshal(struct{ V *big.Int }{value})
-		if got := appendCompositeMPInt(nil, value); !bytes.Equal(got, want) {
-			t.Fatalf("incorrect mpint encoding for %s: %x, want %x", value, got, want)
-		}
-		withRest := append(bytes.Clone(want), 0xa5)
-		got, rest, err := parseCompositeMPInt(withRest)
-		if err != nil || got.Cmp(value) != 0 || !bytes.Equal(rest, []byte{0xa5}) {
-			t.Fatalf("incorrect mpint parsing for %s: %v", value, err)
-		}
-	}
-}

@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/go-piv/piv-go/v2/piv"
+	"golang.org/x/crypto/cryptobyte"
 )
 
 // The manifest and its two public-data banks are disjoint from the 5fa1xx
@@ -319,7 +319,14 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	if slices.ContainsFunc(q.Slots, nativeSigningPin) {
 		flags |= cardManifestNativeSigning
 	}
-	data := append([]byte(cardManifestMagic), byte(q.Serial>>24), byte(q.Serial>>16), byte(q.Serial>>8), byte(q.Serial), flags, byte(count), byte(len(blobs)), byte(len(q.Slots)), byte(len(q.Records)))
+	b := cryptobyte.NewBuilder(nil)
+	b.AddBytes([]byte(cardManifestMagic))
+	b.AddUint32(q.Serial)
+	b.AddUint8(flags)
+	b.AddUint8(byte(count))
+	b.AddUint8(byte(len(blobs)))
+	b.AddUint8(byte(len(q.Slots)))
+	b.AddUint8(byte(len(q.Records)))
 	for _, blob := range blobs {
 		var descriptor uint16
 		if blob.certificate {
@@ -327,23 +334,27 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 		} else {
 			descriptor = uint16(len(blob.public))
 		}
-		data = binary.BigEndian.AppendUint16(data, descriptor)
+		b.AddUint16(descriptor)
 		digest := sha256.Sum256(blob.public)
-		data = append(data, digest[:]...)
+		b.AddBytes(digest[:])
 	}
 	for i, s := range q.Slots {
 		e, err := cardManifestSlotEnums(s)
 		if err != nil {
 			return nil, nil, err
 		}
-		data = append(data, byte(s.Slot), byte(s.Pair))
-		data = append(data, e[:]...)
-		data = append(data, byte(len(s.Name)), slotRefs[i])
-		data = append(data, s.Name...)
+		b.AddUint8(byte(s.Slot))
+		b.AddUint8(byte(s.Pair))
+		b.AddBytes(e[:])
+		b.AddUint8(byte(len(s.Name)))
+		b.AddUint8(slotRefs[i])
+		b.AddBytes([]byte(s.Name))
 	}
 	for i, r := range q.Records {
-		data = append(data, r.Slot, recordRefs[i])
+		b.AddUint8(r.Slot)
+		b.AddUint8(recordRefs[i])
 	}
+	data := b.BytesOrPanic()
 	digest := sha256.Sum256(data)
 	data = append(data, digest[:]...)
 	if len(data) > cardManifestObjectMax {
@@ -356,25 +367,28 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 			end = len(public)
 		}
 		part := public[start:end]
-		shard := append([]byte(cardManifestShardMagic), byte(q.Serial>>24), byte(q.Serial>>16), byte(q.Serial>>8), byte(q.Serial), bank, byte(i))
-		shard = binary.BigEndian.AppendUint16(shard, uint16(len(part)))
+		shard := cryptobyte.NewBuilder(nil)
+		shard.AddBytes([]byte(cardManifestShardMagic))
+		shard.AddUint32(q.Serial)
+		shard.AddUint8(bank)
+		shard.AddUint8(byte(i))
+		shard.AddUint16(uint16(len(part)))
 		sum := sha256.Sum256(part)
-		shard = append(shard, sum[:]...)
-		shard = append(shard, part...)
-		shards = append(shards, shard)
+		shard.AddBytes(sum[:])
+		shard.AddBytes(part)
+		shards = append(shards, shard.BytesOrPanic())
 	}
 	return data, shards, nil
 }
 
-type cardManifestCursor struct{ data []byte }
-
-func (c *cardManifestCursor) take(n int) ([]byte, error) {
-	if n > len(c.data) {
-		return nil, errors.New("truncated card enrollment manifest")
+// readCardManifestUint8s reads one byte into each of out, in order.
+func readCardManifestUint8s(s *cryptobyte.String, out ...*uint8) bool {
+	for _, v := range out {
+		if !s.ReadUint8(v) {
+			return false
+		}
 	}
-	p := c.data[:n]
-	c.data = c.data[n:]
-	return p, nil
+	return true
 }
 
 func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
@@ -387,21 +401,25 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 	if !bytes.Equal(sum[:], data[len(body):]) {
 		return nil, errors.New("card enrollment manifest digest mismatch")
 	}
-	header := body[len(cardManifestMagic) : len(cardManifestMagic)+9]
-	c := cardManifestCursor{data: body[len(cardManifestMagic)+9:]}
-	flags := header[4]
-	if binary.BigEndian.Uint32(header[:4]) != serial || flags & ^byte(cardManifestPending|cardManifestBank|cardManifestNativeSigning) != 0 || int(header[5]) > cardManifestMaxShards || int(header[6]) > cardManifestMaxBlobs || int(header[7]) > cardManifestMaxSlots || int(header[8]) > cardManifestMaxSlots {
+	s := cryptobyte.String(body[len(cardManifestMagic):])
+	var storedSerial uint32
+	var flags, shards, blobs, slots, records uint8
+	if !s.ReadUint32(&storedSerial) || !readCardManifestUint8s(&s, &flags, &shards, &blobs, &slots, &records) {
 		return nil, errors.New("invalid card enrollment manifest header")
 	}
-	m := &cardManifest{pins: enrollmentPins{Version: 1, Serial: serial, Pending: flags&cardManifestPending != 0}, bank: (flags & cardManifestBank) >> 1, shards: int(header[5]), raw: bytes.Clone(data)}
+	if storedSerial != serial || flags & ^byte(cardManifestPending|cardManifestBank|cardManifestNativeSigning) != 0 ||
+		shards > cardManifestMaxShards || blobs > cardManifestMaxBlobs || slots > cardManifestMaxSlots || records > cardManifestMaxSlots {
+		return nil, errors.New("invalid card enrollment manifest header")
+	}
+	errTruncated := errors.New("truncated card enrollment manifest")
+	m := &cardManifest{pins: enrollmentPins{Version: 1, Serial: serial, Pending: flags&cardManifestPending != 0}, bank: (flags & cardManifestBank) >> 1, shards: int(shards), raw: bytes.Clone(data)}
 	total := 0
-	for range int(header[6]) {
-		b, err := c.take(2 + sha256.Size)
-		if err != nil {
-			return nil, err
-		}
-		descriptor := binary.BigEndian.Uint16(b[:2])
+	for range blobs {
+		var descriptor uint16
 		var blob cardManifestBlob
+		if !s.ReadUint16(&descriptor) || !s.CopyBytes(blob.digest[:]) {
+			return nil, errTruncated
+		}
 		if descriptor&cardManifestCertificate != 0 {
 			blob.slot = byte(descriptor)
 			blob.certificate = true
@@ -418,67 +436,66 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 			}
 			total += blob.length
 		}
-		copy(blob.digest[:], b[2:])
 		m.blobs = append(m.blobs, blob)
 	}
 	if (total+cardManifestShardPayload-1)/cardManifestShardPayload != m.shards &&
 		(total+cardManifestLegacyShardPayload-1)/cardManifestLegacyShardPayload != m.shards {
 		return nil, errors.New("invalid card enrollment shard count")
 	}
-	for range int(header[7]) {
-		b, err := c.take(10)
+	for range slots {
+		var slot, pair, purposeID, providerID, roleID, curveID, algorithmID, skipTouch, nameLength, ref uint8
+		if !readCardManifestUint8s(&s, &slot, &pair, &purposeID, &providerID, &roleID, &curveID, &algorithmID, &skipTouch, &nameLength, &ref) {
+			return nil, errTruncated
+		}
+		purpose, err := cardManifestEnumValue(purposeID, string(PurposeSignature), string(PurposeEncryption))
 		if err != nil {
 			return nil, err
 		}
-		purpose, err := cardManifestEnumValue(b[2], string(PurposeSignature), string(PurposeEncryption))
+		provider, err := cardManifestEnumValue(providerID, "", "legacy", "split", "hardware")
 		if err != nil {
 			return nil, err
 		}
-		provider, err := cardManifestEnumValue(b[3], "", "legacy", "split", "hardware")
+		role, err := cardManifestEnumValue(roleID, "", string(PostQuantumPQ), string(PostQuantumClassical))
 		if err != nil {
 			return nil, err
 		}
-		role, err := cardManifestEnumValue(b[4], "", string(PostQuantumPQ), string(PostQuantumClassical))
+		curve, err := cardManifestEnumValue(curveID, "", "p256", "p384")
 		if err != nil {
 			return nil, err
 		}
-		curve, err := cardManifestEnumValue(b[5], "", "p256", "p384")
+		algorithm, err := cardManifestEnumValue(algorithmID, "", KeyAlgoMLDSA87P384)
 		if err != nil {
 			return nil, err
 		}
-		algorithm, err := cardManifestEnumValue(b[6], "", KeyAlgoMLDSA87P384)
-		if err != nil {
-			return nil, err
-		}
-		if b[7] > 1 || int(b[8]) > cardManifestNameMax || int(b[9]) > len(m.blobs) {
+		if skipTouch > 1 || nameLength > cardManifestNameMax || int(ref) > len(m.blobs) {
 			return nil, errors.New("invalid card enrollment slot encoding")
 		}
-		name, err := c.take(int(b[8]))
-		if err != nil {
-			return nil, err
+		var name []byte
+		if !s.ReadBytes(&name, int(nameLength)) {
+			return nil, errTruncated
 		}
-		m.pins.Slots = append(m.pins.Slots, enrollmentSlot{Slot: uint32(b[0]), Pair: uint32(b[1]), Purpose: SlotPurpose(purpose), Provider: provider, Role: PostQuantumRole(role), KEMCurve: curve, SignatureAlgorithm: algorithm, SkipTouch: b[7] == 1, Name: string(name)})
-		m.slotRefs = append(m.slotRefs, b[9])
+		m.pins.Slots = append(m.pins.Slots, enrollmentSlot{Slot: uint32(slot), Pair: uint32(pair), Purpose: SlotPurpose(purpose), Provider: provider, Role: PostQuantumRole(role), KEMCurve: curve, SignatureAlgorithm: algorithm, SkipTouch: skipTouch == 1, Name: string(name)})
+		m.slotRefs = append(m.slotRefs, ref)
 	}
 	if slices.ContainsFunc(m.pins.Slots, nativeSigningPin) != (flags&cardManifestNativeSigning != 0) {
 		return nil, errors.New("native ML-DSA requires a current on-card enrollment")
 	}
-	for range int(header[8]) {
-		b, err := c.take(2)
-		if err != nil {
-			return nil, err
+	for range records {
+		var slot, ref uint8
+		if !readCardManifestUint8s(&s, &slot, &ref) {
+			return nil, errTruncated
 		}
-		if b[1] == 0 || int(b[1]) > len(m.blobs) {
+		if ref == 0 || int(ref) > len(m.blobs) {
 			return nil, errors.New("invalid card enrollment record reference")
 		}
-		blob := m.blobs[b[1]-1]
-		if blob.certificate && b[0] != blob.slot {
+		blob := m.blobs[ref-1]
+		if blob.certificate && slot != blob.slot {
 			return nil, errors.New("card enrollment certificate record refers to a different slot")
 		}
-		m.pins.Records = append(m.pins.Records, enrollmentRecord{Slot: b[0], Certificate: blob.certificate})
-		m.recordRefs = append(m.recordRefs, b[1])
+		m.pins.Records = append(m.pins.Records, enrollmentRecord{Slot: slot, Certificate: blob.certificate})
+		m.recordRefs = append(m.recordRefs, ref)
 	}
-	if len(c.data) != 0 {
+	if !s.Empty() {
 		return nil, errors.New("trailing card enrollment manifest data")
 	}
 	for i, ref := range m.slotRefs {
@@ -518,17 +535,24 @@ func parseCardManifestShard(data []byte, serial uint32, bank byte, index int) ([
 	if len(data) < cardManifestShardHeader || len(data) > cardManifestReadMax || !bytes.HasPrefix(data, []byte(cardManifestShardMagic)) {
 		return nil, errors.New("foreign or malformed card enrollment public object")
 	}
-	b := data[len(cardManifestShardMagic):]
-	length := int(binary.BigEndian.Uint16(b[6:8]))
-	if binary.BigEndian.Uint32(b[:4]) != serial || b[4] != bank || int(b[5]) != index || length == 0 || length != len(data)-cardManifestShardHeader {
+	s := cryptobyte.String(data[len(cardManifestShardMagic):])
+	var storedSerial uint32
+	var storedBank, storedIndex uint8
+	var length uint16
+	var digest []byte
+	if !s.ReadUint32(&storedSerial) || !readCardManifestUint8s(&s, &storedBank, &storedIndex) ||
+		!s.ReadUint16(&length) || !s.ReadBytes(&digest, sha256.Size) {
 		return nil, errors.New("invalid card enrollment public object header")
 	}
-	payload := data[cardManifestShardHeader:]
-	sum := sha256.Sum256(payload)
-	if !bytes.Equal(sum[:], b[8:8+sha256.Size]) {
+	// s now holds only the payload.
+	if storedSerial != serial || storedBank != bank || int(storedIndex) != index || length == 0 || int(length) != len(s) {
+		return nil, errors.New("invalid card enrollment public object header")
+	}
+	sum := sha256.Sum256(s)
+	if !bytes.Equal(sum[:], digest) {
 		return nil, errors.New("card enrollment public object digest mismatch")
 	}
-	return payload, nil
+	return []byte(s), nil
 }
 
 // A missing referenced certificate is corruption, not an absent enrollment.

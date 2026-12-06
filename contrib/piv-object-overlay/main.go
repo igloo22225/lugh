@@ -5,6 +5,8 @@
 
 // piv-object-overlay stages the pinned piv-go dependency and adds the agent's
 // PIV object methods. The optional beta build also patches in native PQ.
+// This temporary workaround avoids maintaining a fork until upstream
+// go-piv/piv-go supports arbitrary PIV data objects and native PQ.
 package main
 
 import (

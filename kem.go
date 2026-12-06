@@ -7,7 +7,6 @@ import (
 	"crypto/elliptic"
 	"crypto/mlkem"
 	"crypto/subtle"
-	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -211,12 +210,11 @@ func decapsulateKEM(pub *kemPublicKey, pq interface{ Decapsulate([]byte) ([]byte
 		return nil, fmt.Errorf("invalid ML-KEM-768 shared secret length %d", len(pqSecret))
 	}
 
-	blob := make([]byte, 0, 4+mlkem.SharedKeySize+4+len(classicalSecret))
-	blob = binary.BigEndian.AppendUint32(blob, mlkem.SharedKeySize)
-	blob = append(blob, pqSecret...)
+	var blob []byte
 	if classicalSecret != nil {
-		blob = binary.BigEndian.AppendUint32(blob, uint32(len(classicalSecret)))
-		blob = append(blob, classicalSecret...)
+		blob = ssh.Marshal(struct{ PQ, Classical []byte }{pqSecret, classicalSecret})
+	} else {
+		blob = ssh.Marshal(struct{ PQ []byte }{pqSecret})
 	}
 	return &ssh.Signature{Format: pub.Type(), Blob: blob}, nil
 }

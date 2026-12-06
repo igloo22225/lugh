@@ -75,10 +75,11 @@ func encodeHybridSeed(r *pqRecord, seed []byte) ([]byte, error) {
 	if len(seed) != want {
 		return nil, errors.New("invalid hybrid seed length")
 	}
-	inner := make([]byte, 2+len(seed))
+	inner, err := asn1.MarshalWithParams(seed, "tag:0")
+	if err != nil {
+		return nil, err
+	}
 	defer clear(inner)
-	inner[0], inner[1] = 0x80, byte(len(seed))
-	copy(inner[2:], seed)
 	return asn1.Marshal(hybridPrivateKey{Version: 0, Algorithm: pkix.AlgorithmIdentifier{Algorithm: oid}, PrivateKey: inner})
 }
 
@@ -105,10 +106,13 @@ func decodeHybridSeed(der []byte) ([]byte, asn1.ObjectIdentifier, error) {
 	default:
 		return nil, nil, errors.New("unsupported hybrid private key algorithm")
 	}
-	if len(key.PrivateKey) != 2+want || key.PrivateKey[0] != 0x80 || int(key.PrivateKey[1]) != want {
+	var seed []byte
+	rest, err = asn1.UnmarshalWithParams(key.PrivateKey, &seed, "tag:0")
+	if err != nil || len(rest) != 0 || len(seed) != want {
+		clear(seed)
 		return nil, nil, errors.New("hybrid private key must use the seed-only form")
 	}
-	return bytes.Clone(key.PrivateKey[2:]), key.Algorithm.Algorithm, nil
+	return seed, key.Algorithm.Algorithm, nil
 }
 
 // Recovery authenticates the standard entry without a certificate. The

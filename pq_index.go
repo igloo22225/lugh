@@ -19,6 +19,9 @@ const (
 	pqNonceSize  = 12
 	pqTagSize    = 16
 	pqKeySize    = 32
+	// A Slot has 256 possible byte values, matching validatePQIndex's [256]bool.
+	// This bounds parsing and allocation for malformed metadata while covering
+	// all 24 physical PIV slots (4 standard and 20 retired).
 	maxPQRecords = 256
 )
 

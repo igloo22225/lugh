@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -112,6 +113,11 @@ func verifyAttestationPair(text string) (*x509.Certificate, error) {
 		return nil, fmt.Errorf("leaf and intermediate certificates are identical")
 	}
 	roots := x509.NewCertPool()
+	if !intermediate.BasicConstraintsValid {
+		// Some YubiKey 4 device certificates omit Basic Constraints (see piv-go Verifier.Verify).
+		intermediate.BasicConstraintsValid = true
+		intermediate.IsCA = true
+	}
 	roots.AddCert(intermediate)
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
 		return nil, fmt.Errorf("leaf does not verify against the supplied intermediate: %w", err)
@@ -146,7 +152,7 @@ func describeAttestationLeaf(leaf *x509.Certificate) string {
 		switch ext.Id.String() {
 		case "1.3.6.1.4.1.41482.3.7": // Yubico serial number
 			var decoded int64
-			if rest, err := asn1.Unmarshal(ext.Value, &decoded); err == nil && len(rest) == 0 && decoded>>32 == 0 {
+			if rest, err := asn1.Unmarshal(ext.Value, &decoded); err == nil && len(rest) == 0 && decoded >= 0 && decoded <= math.MaxUint32 {
 				serial = strconv.FormatInt(decoded, 10)
 			}
 		case "1.3.6.1.4.1.41482.3.9": // Yubico form factor
