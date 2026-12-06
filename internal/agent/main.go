@@ -232,7 +232,7 @@ func runAgent(socketPath string, cfg parsedConfig) {
 			log.Printf(daemonPQUpgradeSuggestion, socketPath)
 		}
 		if err == nil {
-			err = yks.setToken(yk)
+			err = yks.setToken(yk, true)
 		}
 		if err != nil {
 			yk.Close()
@@ -378,7 +378,7 @@ type agentToken interface {
 	Close() error
 }
 
-func (s *ykSession) setToken(token agentToken) error {
+func (s *ykSession) setToken(token agentToken, validate bool) error {
 	serial, err := token.Serial()
 	if err != nil {
 		return fmt.Errorf(daemonIdentifyFailed, err)
@@ -387,8 +387,10 @@ func (s *ykSession) setToken(token agentToken) error {
 		return errors.New(msgNoUsableSerial)
 	}
 	s.serial = serial
-	if err := validateSlotPurposes(token, s.slots); err != nil {
-		return err
+	if validate {
+		if err := validateSlotPurposes(token, s.slots); err != nil {
+			return err
+		}
 	}
 	s.token = token
 	return nil
@@ -454,23 +456,26 @@ func (s *ykSession) reconnect() error {
 	if isYKPINBlocked(yk) {
 		logPINLockout()
 	}
-	if s.offline {
+	adopted := s.offline
+	if adopted {
 		err = s.adopt(yk)
 	}
 	if err == nil {
-		err = s.setToken(yk)
+		err = s.setToken(yk, !adopted)
 	}
 	if err != nil {
 		yk.Close()
 		return err
 	}
-	slots, err := resolveRuntimeSlots(yk, s.cfg)
-	if err == nil && !slices.Equal(slots, s.slots) {
-		err = errors.New(daemonEnrollmentMismatch)
-	}
-	if err != nil {
-		s.closeToken()
-		return err
+	if !adopted {
+		slots, err := resolveRuntimeSlots(yk, s.cfg)
+		if err == nil && !slices.Equal(slots, s.slots) {
+			err = errors.New(daemonEnrollmentMismatch)
+		}
+		if err != nil {
+			s.closeToken()
+			return err
+		}
 	}
 	return nil
 }
@@ -633,12 +638,9 @@ func supportsKeyInfo(yk interface{ Version() piv.Version }) bool {
 }
 
 func metadataCommandUnsupported(err error) bool {
-	var status interface{ Status() uint16 }
-	if !errors.As(err, &status) {
-		return false
-	}
+	status, ok := apduStatus(err)
 	// Function or instruction not supported, not a missing slot or other error.
-	return status.Status() == 0x6a81 || status.Status() == 0x6d00
+	return ok && (status == 0x6a81 || status == 0x6d00)
 }
 
 func (a *Agent) Signers() ([]ssh.Signer, error) {

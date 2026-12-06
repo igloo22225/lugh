@@ -8,7 +8,6 @@ import (
 	"os"
 	"slices"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
 )
@@ -157,7 +156,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		done = append(done, change.slot)
 	}
 	for _, sc := range plan.slots {
-		if slices.ContainsFunc(done, func(s setupSlot) bool { return setupIdentityOf(s.slotConfig) == setupIdentityOf(sc) }) {
+		if slices.ContainsFunc(done, func(s setupSlot) bool { return s.Slot.Key == sc.Slot.Key }) {
 			continue
 		}
 		kept := setupSlot{slotConfig: sc}
@@ -266,13 +265,7 @@ func printSetupChanges(out io.Writer, changes []setupChange, pins *enrollmentPin
 					if !sc.componentOnly() {
 						classical, pq = pq, classical
 					}
-					suite := pq.slot.signatureSuite()
-					if pq.slot.Purpose == PurposeEncryption {
-						suite = pqwire.KeyAlgoMLKEM768X25519
-						if pq.slot.KEMCurve == "p384" {
-							suite = pqwire.KeyAlgoMLKEM768P384
-						}
-					}
+					suite := pq.slot.pqSuite()
 					if pq.slot.Name == "" {
 						fmt.Fprintf(out, setupMsgPairedBaseIdentity, suite)
 					} else {

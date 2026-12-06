@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/cryptobyte"
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -232,11 +233,19 @@ func currentSlotBinding(yk runtimeToken, slot piv.Slot) ([]byte, bool, error) {
 }
 
 func cardPQBinding(record *pqRecord) ([]byte, error) {
-	classical, err := setupRecordClassical(record)
+	pub, err := record.publicKey()
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", record.Slot)); !ok || classical == nil {
+	return cardPQBindingForPublicKey(pub)
+}
+
+func cardPQBindingForPublicKey(pub ssh.PublicKey) ([]byte, error) {
+	classical, err := pqPublicClassical(pub)
+	if err != nil {
+		return nil, err
+	}
+	if classical == nil {
 		return nil, errors.New("invalid associated PQ slot")
 	}
 	return cardKeyBinding(classical)
@@ -266,7 +275,7 @@ func parseCardPQObject(slot byte, data []byte) (*cardPQObject, error) {
 	}
 	s := cryptobyte.String(data[len(cardPQDataMagic):])
 	obj := &cardPQObject{hybrid: -1, owner: -1}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
+	if _, ok := lookupSlotID(uint32(slot)); !ok {
 		return nil, errors.New("invalid associated PQ slot")
 	}
 	if !s.ReadBytes(&obj.binding, sha256.Size) {
@@ -313,7 +322,7 @@ func readCardPQObject(card pqObjectReader, slot byte) (*cardPQObject, error) {
 // A stale binding invalidates the entire associated object, including entries
 // that would otherwise fail parsing.
 func readCardPQObjectBound(card pqObjectReader, slot byte, currentBinding []byte, ignoreStale bool) (*cardPQObject, error) {
-	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
+	if _, ok := lookupSlotID(uint32(slot)); !ok {
 		return nil, errors.New("invalid associated PQ slot")
 	}
 	data, err := card.ReadObject(cardPQDataTag(slot))
@@ -350,7 +359,7 @@ func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord,
 	if slot == 0 {
 		return errors.New("hybrid record requires a physical slot")
 	}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
+	if _, ok := lookupSlotID(uint32(slot)); !ok {
 		return errors.New("invalid hybrid slot")
 	}
 	if previous == nil && obj != nil && !bytes.Equal(obj.binding, currentBinding) {
@@ -426,11 +435,11 @@ func cardPQOpenEntry(obj *cardPQObject, key []byte, record *pqRecord, sealed boo
 	if record == nil || obj == nil {
 		return nil, errors.New("missing on-card PQ record")
 	}
-	oid, err := hybridKeyOID(record)
+	pub, oid, err := parseHybridRecord(record)
 	if err != nil {
 		return nil, err
 	}
-	binding, err := cardPQBinding(record)
+	binding, err := cardPQBindingForPublicKey(pub)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +454,7 @@ func cardPQOpenEntry(obj *cardPQObject, key []byte, record *pqRecord, sealed boo
 		clear(seed)
 		return nil, errors.New("hybrid private key algorithm does not match the certificate")
 	}
-	if err := checkPQSeed(record, seed); err != nil {
+	if err := checkPQSeedForPublicKey(pub, seed); err != nil {
 		clear(seed)
 		return nil, err
 	}
@@ -515,14 +524,15 @@ func writeCardPQRecord(card pqObjectCard, managementKey, key []byte, record *pqR
 	if record == nil {
 		return errors.New("missing PQ record")
 	}
-	if _, err := hybridKeyOID(record); err != nil {
-		return err
-	}
-	binding, err := cardPQBinding(record)
+	pub, oid, err := parseHybridRecord(record)
 	if err != nil {
 		return err
 	}
-	if err := checkPQSeed(record, seed); err != nil {
+	binding, err := cardPQBindingForPublicKey(pub)
+	if err != nil {
+		return err
+	}
+	if err := checkPQSeedForPublicKey(pub, seed); err != nil {
 		return err
 	}
 	if sealed || previous != nil && prevSealed {
@@ -547,7 +557,7 @@ func writeCardPQRecord(card pqObjectCard, managementKey, key []byte, record *pqR
 		}
 		clear(oldSeed)
 	}
-	value, err := encodeHybridSeed(record, seed)
+	value, err := encodeHybridSeedForOID(oid, seed)
 	if err != nil {
 		return err
 	}

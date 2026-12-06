@@ -161,13 +161,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 }
 
 func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, verify func(slotConfig, []byte) error) (slotConfig, error) {
-	want := base.signatureSuite()
-	if base.Purpose == PurposeEncryption {
-		want = pqwire.KeyAlgoMLKEM768X25519
-		if base.KEMCurve == "p384" {
-			want = pqwire.KeyAlgoMLKEM768P384
-		}
-	}
+	want := base.pqSuite()
 	for i, sc := range saved {
 		if sc.isSplit() || sc.PostQuantum != PostQuantumPQ || sc.Purpose != base.Purpose || sc.PairedSlot != base.Slot {
 			continue

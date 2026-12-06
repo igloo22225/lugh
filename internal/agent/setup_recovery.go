@@ -25,7 +25,7 @@ func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState
 		clear(data)
 		return nil, errForeignCardPQObject
 	}
-	pivSlot, _ := lookupSlot(fmt.Sprintf("%x", slot))
+	pivSlot, _ := lookupSlotID(uint32(slot))
 	binding, hasKey, err := currentSlotBinding(yk, pivSlot)
 	if err != nil {
 		clear(data)
@@ -88,7 +88,7 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 			continue
 		}
 		for _, old := range oldSlots {
-			if setupIdentityOf(old) == setupIdentityOf(change.slot.slotConfig) {
+			if old.Slot.Key == change.slot.Slot.Key {
 				return fmt.Errorf(setupMsgInterruptedIdentityReplacement, slotDisplayName(old))
 			}
 		}

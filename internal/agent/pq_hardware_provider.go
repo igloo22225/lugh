@@ -143,12 +143,8 @@ func (a *Agent) hardwareDecapsulate(public *pqwire.KEMPublicKey, req pqwire.KEMR
 	if !validPQPINPolicy(info.PINPolicy) || !validPQTouchPolicy(info.TouchPolicy) {
 		return nil, fmt.Errorf(hardwareUnsupportedSlotPolicy, a.slotConfig.Slot)
 	}
-	var prompt func() (string, error)
-	if info.PINPolicy == piv.PINPolicyAlways {
-		var cleanup func()
-		prompt, cleanup = hardwarePairPrompt(a, info.PINPolicy)
-		defer cleanup()
-	}
+	prompt, cleanup := hardwarePairPrompt(a, info.PINPolicy)
+	defer cleanup()
 	pq, err := a.privateKeyWithPolicy(a.slotConfig.Slot, public.PQ(), info.PINPolicy, prompt)
 	if err != nil {
 		return nil, err

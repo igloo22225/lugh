@@ -15,7 +15,15 @@ type pqObjectCard interface {
 	WriteObject([]byte, uint32, []byte) error
 }
 
-func cardPQPINRequired(err error) bool {
+func apduStatus(err error) (uint16, bool) {
 	var status interface{ Status() uint16 }
-	return errors.As(err, &status) && status.Status() == 0x6982
+	if !errors.As(err, &status) {
+		return 0, false
+	}
+	return status.Status(), true
+}
+
+func cardPQPINRequired(err error) bool {
+	status, ok := apduStatus(err)
+	return ok && status == 0x6982
 }

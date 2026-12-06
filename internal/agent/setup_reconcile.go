@@ -37,24 +37,15 @@ type setupReconciliation struct {
 	pendingChecked bool
 }
 
-type setupIdentity uint32
-
-func setupIdentityOf(sc slotConfig) setupIdentity {
-	return setupIdentity(sc.Slot.Key)
-}
-
 // checkSetupLayout checks the merged layout, not just each input layout: a
 // selected slot can otherwise strand an old pair or claim an existing socket.
 func checkSetupLayout(slots []slotConfig) error {
-	ids := make(map[setupIdentity]bool, len(slots))
 	sockets := make(map[string]bool, len(slots))
 	physical := make(map[uint32]slotConfig, len(slots))
 	for _, sc := range slots {
-		id := setupIdentityOf(sc)
-		if ids[id] {
+		if _, dup := physical[sc.Slot.Key]; dup {
 			return fmt.Errorf(setupMsgDuplicateIdentity, slotDisplayName(sc))
 		}
-		ids[id] = true
 		physical[sc.Slot.Key] = sc
 		if !sc.componentOnly() {
 			if sockets[sc.Name] {
@@ -101,10 +92,7 @@ func inspectSetupSlot(yk runtimeToken, serial uint32, slot piv.Slot) (setupCardS
 			return setupCardSlot{}, fmt.Errorf(setupMsgReadSlotMetadata, slot, err)
 		}
 	} else if supportsSlotAttestation(yk.Version()) {
-		if _, ok := yk.(interface {
-			Attest(piv.Slot) (*x509.Certificate, error)
-			AttestationCertificate() (*x509.Certificate, error)
-		}); ok {
+		if _, ok := yk.(attestationSource); ok {
 			info, err = splitKeyInfo(yk, serial)(slot)
 			if errors.Is(err, piv.ErrNotFound) {
 				canProveEmpty = true
@@ -213,11 +201,7 @@ func setupPublicEqual(a, b crypto.PublicKey) bool {
 	}
 }
 
-func setupRecordClassical(record *pqRecord) (crypto.PublicKey, error) {
-	pub, err := record.publicKey()
-	if err != nil {
-		return nil, err
-	}
+func pqPublicClassical(pub ssh.PublicKey) (crypto.PublicKey, error) {
 	switch p := pub.(type) {
 	case *pqwire.CompositePublicKey:
 		return p.Classical(), nil
@@ -226,6 +210,14 @@ func setupRecordClassical(record *pqRecord) (crypto.PublicKey, error) {
 	default:
 		return nil, errors.New(setupMsgUnsupportedPQRecord)
 	}
+}
+
+func setupRecordClassical(record *pqRecord) (crypto.PublicKey, error) {
+	pub, err := record.publicKey()
+	if err != nil {
+		return nil, err
+	}
+	return pqPublicClassical(pub)
 }
 
 // A certificate declaring a hybrid must not be used as a classical key.
@@ -339,46 +331,116 @@ func pendingOwnedPQSeed(yk runtimeToken, states map[uint32]setupCardSlot, slot b
 	return obj.ownsHybrid(), nil
 }
 
+type setupPlanner struct {
+	yk             runtimeToken
+	serial         uint32
+	pending        bool
+	old            *enrollmentPins
+	oldSlots       []slotConfig
+	store          *pqIndex
+	selectedSlots  map[uint32]bool
+	states         map[uint32]setupCardSlot
+	changedBinding map[uint32]bool
+	records        map[byte]*pqRecord
+	plan           setupReconciliation
+}
+
 func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlot, old *enrollmentPins, store *pqIndex) (setupReconciliation, error) {
-	plan := setupReconciliation{dropPQ: make(map[byte]bool)}
-	pending := old != nil && old.Pending
-	selectedIDs := make(map[setupIdentity]bool, len(selected))
-	selectedPhysical := make(map[uint32]bool, len(selected))
-	for _, s := range selected {
-		id := setupIdentityOf(s.slotConfig)
-		if selectedIDs[id] {
-			return plan, fmt.Errorf(setupMsgSelectedSlotTwice, slotDisplayName(s.slotConfig))
-		}
-		selectedIDs[id] = true
-		selectedPhysical[uint32(id)] = true
+	p := setupPlanner{
+		yk:             yk,
+		serial:         serial,
+		pending:        old != nil && old.Pending,
+		old:            old,
+		store:          store,
+		selectedSlots:  make(map[uint32]bool, len(selected)),
+		states:         make(map[uint32]setupCardSlot),
+		changedBinding: make(map[uint32]bool),
+		records:        make(map[byte]*pqRecord),
+		plan:           setupReconciliation{dropPQ: make(map[byte]bool)},
 	}
-	if old != nil && old.Pending && len(old.Slots) == 0 && len(old.Records) == 0 && len(old.NativeReplacements) == 0 {
-		if old.Serial != serial || old.Version != 1 {
-			return plan, errors.New(setupMsgInvalidPendingPins)
+	p.plan.cardSlots = p.states
+	if err := p.validateInputs(selected); err != nil {
+		return p.plan, err
+	}
+	if err := p.verifyExistingBindings(); err != nil {
+		return p.plan, err
+	}
+	if err := p.preserveUnselectedSlots(); err != nil {
+		return p.plan, err
+	}
+	for _, s := range selected {
+		if err := p.planSelectedSlot(s); err != nil {
+			return p.plan, err
 		}
-		old = nil
+	}
+	p.propagatePairedRegeneration()
+	if err := p.checkGeneratedSlots(); err != nil {
+		return p.plan, err
+	}
+	if err := checkSetupLayout(p.plan.slots); err != nil {
+		return p.plan, err
+	}
+	if err := rejectSplitOnNative(yk.Version(), p.plan.slots); err != nil {
+		return p.plan, err
+	}
+	return p.plan, nil
+}
+
+func (p *setupPlanner) stateFor(slot piv.Slot) (setupCardSlot, error) {
+	if state, ok := p.states[slot.Key]; ok {
+		return state, nil
+	}
+	state, err := inspectSetupSlot(p.yk, p.serial, slot)
+	if err == nil {
+		p.states[slot.Key] = state
+	}
+	return state, err
+}
+
+func (p *setupPlanner) checkBinding(slot piv.Slot, match bool) error {
+	if match {
+		return nil
+	}
+	if p.selectedSlots[slot.Key] {
+		p.changedBinding[slot.Key] = true
+		return nil
+	}
+	return fmt.Errorf(setupMsgUnselectedKeyChanged, slot)
+}
+
+func (p *setupPlanner) validateInputs(selected []setupSlot) error {
+	for _, s := range selected {
+		if p.selectedSlots[s.Slot.Key] {
+			return fmt.Errorf(setupMsgSelectedSlotTwice, slotDisplayName(s.slotConfig))
+		}
+		p.selectedSlots[s.Slot.Key] = true
+	}
+	if p.old != nil && p.old.Pending && len(p.old.Slots) == 0 && len(p.old.Records) == 0 && len(p.old.NativeReplacements) == 0 {
+		if p.old.Serial != p.serial || p.old.Version != 1 {
+			return errors.New(setupMsgInvalidPendingPins)
+		}
+		p.old = nil
 	}
 
-	var oldSlots []slotConfig
-	if old != nil {
-		if old.Serial != serial {
-			return plan, errors.New(setupMsgWrongPinsSerial)
+	if p.old != nil {
+		if p.old.Serial != p.serial {
+			return errors.New(setupMsgWrongPinsSerial)
 		}
-		if len(old.Slots) != 0 {
+		if len(p.old.Slots) != 0 {
 			var err error
-			oldSlots, err = old.configs()
+			p.oldSlots, err = p.old.configs()
 			if err != nil {
-				return plan, err
+				return err
 			}
-		} else if !old.Pending || old.Version != 1 {
-			return plan, errors.New(setupMsgInvalidPendingPins)
+		} else if !p.old.Pending || p.old.Version != 1 {
+			return errors.New(setupMsgInvalidPendingPins)
 		}
-		if err := checkSetupLayout(oldSlots); err != nil {
-			return plan, fmt.Errorf(setupMsgInvalidPinnedLayout, err)
+		if err := checkSetupLayout(p.oldSlots); err != nil {
+			return fmt.Errorf(setupMsgInvalidPinnedLayout, err)
 		}
 	}
-	if pending && old != nil {
-		for _, r := range old.NativeReplacements {
+	if p.pending && p.old != nil {
+		for _, r := range p.old.NativeReplacements {
 			var pqMatch, classicalMatch bool
 			for _, s := range selected {
 				switch s.PostQuantum {
@@ -389,7 +451,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 				}
 			}
 			if !pqMatch || !classicalMatch {
-				return plan, fmt.Errorf(setupMsgInterruptedNativePair, r.Classical, r.PQ)
+				return fmt.Errorf(setupMsgInterruptedNativePair, r.Classical, r.PQ)
 			}
 		}
 	}
@@ -399,415 +461,405 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 		if !s.isPaired() {
 			continue
 		}
-		for _, previous := range oldSlots {
+		for _, previous := range p.oldSlots {
 			if previous.Provider == "hardware" && previous.isPaired() &&
 				previous.Slot == s.Slot && previous.PairedSlot != s.PairedSlot {
-				return plan, fmt.Errorf(setupMsgCannotMovePinnedPair, s.Slot)
+				return fmt.Errorf(setupMsgCannotMovePinnedPair, s.Slot)
 			}
 		}
 	}
-	if store != nil {
-		if old == nil || store.Serial != serial {
-			return plan, errors.New(setupMsgNoMatchingEnrollment)
+	if p.store != nil {
+		if p.old == nil || p.store.Serial != p.serial {
+			return errors.New(setupMsgNoMatchingEnrollment)
 		}
-		if err := validatePQIndex(store); err != nil {
-			return plan, err
+		if err := validatePQIndex(p.store); err != nil {
+			return err
 		}
 	}
-	if old != nil {
+	if p.old != nil {
 		count := 0
-		if store != nil {
-			count = len(store.Keys)
+		if p.store != nil {
+			count = len(p.store.Keys)
 		}
-		if len(old.Records) != count {
-			return plan, errors.New(setupMsgDifferentPQLayout)
+		if len(p.old.Records) != count {
+			return errors.New(setupMsgDifferentPQLayout)
 		}
 		pins := make(map[byte][]byte, count)
-		for _, r := range old.Records {
+		for _, r := range p.old.Records {
 			if _, ok := pins[r.Slot]; ok {
-				return plan, errors.New(setupMsgDuplicatePQRecord)
+				return errors.New(setupMsgDuplicatePQRecord)
 			}
 			pins[r.Slot] = r.Public
 		}
-		if store != nil {
-			for i := range store.Keys {
-				record := &store.Keys[i]
+		if p.store != nil {
+			for i := range p.store.Keys {
+				record := &p.store.Keys[i]
 				if pinned, ok := pins[record.Slot]; !ok || !bytes.Equal(pinned, record.Pub) {
-					return plan, errors.New(setupMsgDifferentPQLayout)
+					return errors.New(setupMsgDifferentPQLayout)
 				}
 			}
 		}
-		for i, sc := range oldSlots {
+		for i, sc := range p.oldSlots {
 			if !sc.isSplit() {
 				continue
 			}
-			record, err := sc.pqRecord(store)
-			if err != nil || !bytes.Equal(old.Slots[i].Public, record.Pub) {
-				return plan, fmt.Errorf(setupMsgDifferentPinnedSplit, slotDisplayName(sc))
+			record, err := sc.pqRecord(p.store)
+			if err != nil || !bytes.Equal(p.old.Slots[i].Public, record.Pub) {
+				return fmt.Errorf(setupMsgDifferentPinnedSplit, slotDisplayName(sc))
 			}
 		}
 	}
+	return nil
+}
 
-	states := make(map[uint32]setupCardSlot)
-	plan.cardSlots = states
-	stateFor := func(slot piv.Slot) (setupCardSlot, error) {
-		if state, ok := states[slot.Key]; ok {
-			return state, nil
-		}
-		state, err := inspectSetupSlot(yk, serial, slot)
-		if err == nil {
-			states[slot.Key] = state
-		}
-		return state, err
-	}
-	changedBinding := make(map[uint32]bool)
-	checkBinding := func(slot piv.Slot, match bool) error {
-		if match {
-			return nil
-		}
-		if selectedPhysical[slot.Key] {
-			changedBinding[slot.Key] = true
-			return nil
-		}
-		return fmt.Errorf(setupMsgUnselectedKeyChanged, slot)
-	}
-	for i, sc := range oldSlots {
+func (p *setupPlanner) verifyExistingBindings() error {
+	for i, sc := range p.oldSlots {
 		if sc.isSplit() || sc.componentOnly() {
 			continue
 		}
 		if sc.isPaired() {
-			pq, classical, err := setupPairPublics(sc, old.Slots[i].Public)
+			pq, classical, err := setupPairPublics(sc, p.old.Slots[i].Public)
 			if err != nil {
-				return plan, fmt.Errorf(setupMsgPinnedPair, sc.Slot, err)
+				return fmt.Errorf(setupMsgPinnedPair, sc.Slot, err)
 			}
-			pqState, err := stateFor(sc.Slot)
+			pqState, err := p.stateFor(sc.Slot)
 			if err != nil {
-				return plan, err
+				return err
 			}
-			classicalState, err := stateFor(sc.PairedSlot)
+			classicalState, err := p.stateFor(sc.PairedSlot)
 			if err != nil {
-				return plan, err
+				return err
 			}
 			matchingPolicy := pqState.knownPolicy && classicalState.knownPolicy &&
 				validPQPINPolicy(pqState.info.PINPolicy) && pqState.info.PINPolicy == classicalState.info.PINPolicy &&
 				validPQTouchPolicy(pqState.info.TouchPolicy) && classicalState.info.TouchPolicy == piv.TouchPolicyNever
-			if err := checkBinding(sc.Slot, matchingPolicy && setupPublicEqual(pqState.info.PublicKey, pq)); err != nil {
-				return plan, err
+			if err := p.checkBinding(sc.Slot, matchingPolicy && setupPublicEqual(pqState.info.PublicKey, pq)); err != nil {
+				return err
 			}
-			if err := checkBinding(sc.PairedSlot, matchingPolicy && setupPublicEqual(classicalState.info.PublicKey, classical)); err != nil {
-				return plan, err
+			if err := p.checkBinding(sc.PairedSlot, matchingPolicy && setupPublicEqual(classicalState.info.PublicKey, classical)); err != nil {
+				return err
 			}
 			continue
 		}
-		if !validSetupStandalonePin(old.Slots[i].Public) {
-			return plan, fmt.Errorf(setupMsgInvalidPinnedPublicKey, sc.Slot)
+		if !validSetupStandalonePin(p.old.Slots[i].Public) {
+			return fmt.Errorf(setupMsgInvalidPinnedPublicKey, sc.Slot)
 		}
-		state, err := stateFor(sc.Slot)
+		state, err := p.stateFor(sc.Slot)
 		if err != nil {
-			return plan, err
+			return err
 		}
 		match := false
 		if state.info.PublicKey != nil {
 			pub, err := unpairedPublicKey(sc, state.info.PublicKey)
-			match = err == nil && bytes.Equal(pub.Marshal(), old.Slots[i].Public)
+			match = err == nil && bytes.Equal(pub.Marshal(), p.old.Slots[i].Public)
 		}
-		if err := checkBinding(sc.Slot, match); err != nil {
-			return plan, err
+		if err := p.checkBinding(sc.Slot, match); err != nil {
+			return err
 		}
 	}
-
-	records := make(map[byte]*pqRecord)
-	if store != nil {
-		for i := range store.Keys {
-			record := &store.Keys[i]
-			records[record.Slot] = record
-			slot, ok := lookupSlot(fmt.Sprintf("%x", record.Slot))
+	if p.store != nil {
+		for i := range p.store.Keys {
+			record := &p.store.Keys[i]
+			p.records[record.Slot] = record
+			slot, ok := lookupSlotID(uint32(record.Slot))
 			if !ok {
-				return plan, fmt.Errorf(setupMsgInvalidPQRecordSlot, record.Slot)
+				return fmt.Errorf(setupMsgInvalidPQRecordSlot, record.Slot)
 			}
 			expected, err := setupRecordClassical(record)
 			if err != nil {
-				return plan, err
+				return err
 			}
-			state, err := stateFor(slot)
+			state, err := p.stateFor(slot)
 			if err != nil {
-				return plan, err
+				return err
 			}
 			match := state.knownPolicy && validPQPINPolicy(state.info.PINPolicy) && validPQTouchPolicy(state.info.TouchPolicy) &&
 				setupPublicEqual(state.info.PublicKey, expected)
-			if err := checkBinding(slot, match); err != nil {
-				return plan, fmt.Errorf(setupMsgPQRecordBinding, err)
+			if err := p.checkBinding(slot, match); err != nil {
+				return fmt.Errorf(setupMsgPQRecordBinding, err)
 			}
 			if !match {
-				plan.dropPQ[record.Slot] = true
+				p.plan.dropPQ[record.Slot] = true
 			}
 		}
 	}
+	return nil
+}
 
+func (p *setupPlanner) preserveUnselectedSlots() error {
 	// Replace configurations by logical identity, preserving unselected slots.
-	for _, sc := range oldSlots {
-		if !selectedIDs[setupIdentityOf(sc)] {
-			plan.slots = append(plan.slots, sc)
+	for _, sc := range p.oldSlots {
+		if !p.selectedSlots[sc.Slot.Key] {
+			p.plan.slots = append(p.plan.slots, sc)
 		}
 	}
-	if old == nil && !selectedPhysical[piv.SlotAuthentication.Key] {
+	if p.old == nil && !p.selectedSlots[piv.SlotAuthentication.Key] {
 		// Match the pre-pins legacy behavior: keep an already served base
 		// Authentication identity when enrolling only an additional slot.
 		sc := defaultSlotConfig()[0]
-		pub, err := getCryptoPublicKey(yk, sc.Slot)
+		pub, err := getCryptoPublicKey(p.yk, sc.Slot)
 		if err == nil {
 			if _, err := unpairedPublicKey(sc, pub); err == nil {
-				plan.slots = append(plan.slots, sc)
-				states[sc.Slot.Key] = setupCardSlot{info: piv.KeyInfo{PublicKey: pub}, occupied: true}
+				p.plan.slots = append(p.plan.slots, sc)
+				p.states[sc.Slot.Key] = setupCardSlot{info: piv.KeyInfo{PublicKey: pub}, occupied: true}
 			}
 		} else if !errors.Is(err, piv.ErrNotFound) {
-			return plan, fmt.Errorf(setupMsgCheckLegacyIdentity, err)
+			return fmt.Errorf(setupMsgCheckLegacyIdentity, err)
 		}
 	}
+	return nil
+}
 
-	for _, s := range selected {
-		change := setupChange{slot: s}
-		var cert *x509.Certificate
-		record := records[byte(s.Slot.Key)]
-		state, err := stateFor(s.Slot)
+func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
+	change := setupChange{slot: s}
+	record := p.records[byte(s.Slot.Key)]
+	state, err := p.stateFor(s.Slot)
+	if err != nil {
+		return err
+	}
+	algorithm := setupPublicAlgorithm(state.info.PublicKey)
+	if (isMLDSAAlgorithm(algorithm) || algorithm == algorithmMLKEM768) && s.PostQuantum == PostQuantumPQ {
+		current := false
+		for _, previous := range p.oldSlots {
+			current = current || (previous.Provider == "hardware" && previous.isPaired() &&
+				previous.Slot == s.Slot && previous.PairedSlot == s.PairedSlot &&
+				previous.PostQuantum == PostQuantumPQ)
+		}
+		if !current && !pendingNativeReplacement(p.old, s.slotConfig) {
+			return fmt.Errorf(setupMsgOlderOrUnpinnedPQKey, s.Slot)
+		}
+	}
+	cert, err := p.yk.Certificate(s.Slot)
+	if err != nil && !errors.Is(err, piv.ErrNotFound) {
+		return fmt.Errorf(setupMsgCheckCertificate, s.Slot, err)
+	}
+	change.certificate = cert
+	if cert != nil && declaresPIVHybrid(cert) && record == nil {
+		var owned bool
+		if p.pending {
+			if card, ok := p.yk.(pqObjectReader); ok {
+				obj, err := readCardPQObjectBound(card, byte(s.Slot.Key), cardSlotBinding(p.states, byte(s.Slot.Key)), true)
+				if err != nil && !errors.Is(err, piv.ErrNotFound) {
+					return err
+				}
+				owned = obj.ownsHybrid()
+				clearCardPQObject(obj)
+			}
+		}
+		if !s.isSplit() && !owned {
+			return fmt.Errorf(setupMsgUnownedHybridCertificate, s.Slot)
+		}
+		change.adopt, err = hybridRecordFromCertificate(cert, s.Slot)
 		if err != nil {
-			return plan, err
+			return fmt.Errorf(setupMsgReadHybrid, s.Slot, err)
 		}
-		algorithm := setupPublicAlgorithm(state.info.PublicKey)
-		if (isMLDSAAlgorithm(algorithm) || algorithm == algorithmMLKEM768) && s.PostQuantum == PostQuantumPQ {
-			current := false
-			for _, previous := range oldSlots {
-				current = current || (previous.Provider == "hardware" && previous.isPaired() &&
-					previous.Slot == s.Slot && previous.PairedSlot == s.PairedSlot &&
-					previous.PostQuantum == PostQuantumPQ)
+		if owned {
+			change.previous = change.adopt
+		}
+	}
+	if !s.isSplit() && !s.isPaired() {
+		return p.planLegacySlot(change, state, algorithm, record, cert)
+	}
+	sc := s.slotConfig
+	sc.pinPolicy, sc.touchPolicy = 0, 0
+	p.plan.slots = append(p.plan.slots, sc)
+	compatibleAlgorithm := algorithm != 0 && algorithm == s.Algorithm
+	if state.info.Algorithm != 0 && state.info.Algorithm != algorithm {
+		compatibleAlgorithm = false
+	}
+	migratingSplit := record != nil && s.isPaired() && tokenSupportsNativePQ(p.yk.Version())
+	if s.keepPolicy && !migratingSplit && !pendingNativeReplacement(p.old, s.slotConfig) && (s.isSplit() || s.isPaired()) && !p.changedBinding[s.Slot.Key] && state.knownPolicy {
+		change.slot.PINPolicy = state.info.PINPolicy
+		change.slot.TouchPolicy = state.info.TouchPolicy
+	}
+	compatible := state.knownPolicy && compatibleAlgorithm && state.info.PINPolicy == change.slot.PINPolicy && state.info.TouchPolicy == change.slot.TouchPolicy && !p.changedBinding[s.Slot.Key]
+	roleChanged := false
+	if record != nil {
+		pub, err := record.publicKey()
+		if err != nil {
+			return err
+		}
+		_, signing := pub.(*pqwire.CompositePublicKey)
+		roleChanged = signing != (s.Purpose == PurposeSignature)
+	}
+	if roleChanged || migratingSplit {
+		compatible = false
+	}
+	compatibleRecord := false
+	if s.isSplit() && record != nil && !p.plan.dropPQ[byte(s.Slot.Key)] {
+		wanted, err := s.slotConfig.pqRecord(p.store)
+		compatibleRecord = err == nil && wanted == record
+	}
+	if change.adopt != nil {
+		index := &pqIndex{Serial: p.serial, Keys: []pqRecord{*change.adopt}}
+		adoptErr := validateSplitEnrollment(index, p.serial, []slotConfig{s.slotConfig}, splitKeyInfo(p.yk, p.serial))
+		if change.previous != nil && (!compatible || !s.isSplit() || adoptErr != nil) {
+			change.adopt = nil
+			p.plan.dropPQ[byte(s.Slot.Key)] = true
+			change.replace = true
+			change.reason = setupMsgIncompatibleEncryptedIdentity
+		} else {
+			change.previous = nil
+			if !compatible || !s.isSplit() || record != nil {
+				return fmt.Errorf(setupMsgHybridMismatch, s.Slot)
 			}
-			if !current && !pendingNativeReplacement(old, s.slotConfig) {
-				return plan, fmt.Errorf(setupMsgOlderOrUnpinnedPQKey, s.Slot)
+			if adoptErr != nil {
+				return fmt.Errorf(setupMsgAdoptHybrid, s.Slot, adoptErr)
 			}
 		}
-		cert, err = yk.Certificate(s.Slot)
-		if err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return plan, fmt.Errorf(setupMsgCheckCertificate, s.Slot, err)
+	}
+	pendingSeed := false
+	if s.isSplit() && p.pending && record == nil && change.adopt == nil && compatible {
+		pendingSeed, err = pendingOwnedPQSeed(p.yk, p.states, byte(s.Slot.Key))
+		if err != nil {
+			return err
 		}
-		change.certificate = cert
-		if cert != nil && declaresPIVHybrid(cert) && record == nil {
-			var owned bool
-			if pending {
-				if card, ok := yk.(pqObjectReader); ok {
-					obj, err := readCardPQObjectBound(card, byte(s.Slot.Key), cardSlotBinding(states, byte(s.Slot.Key)), true)
-					if err != nil && !errors.Is(err, piv.ErrNotFound) {
-						return plan, err
-					}
-					owned = obj.ownsHybrid()
-					clearCardPQObject(obj)
-				}
-			}
-			if !s.isSplit() && !owned {
-				return plan, fmt.Errorf(setupMsgUnownedHybridCertificate, s.Slot)
-			}
-			change.adopt, err = hybridRecordFromCertificate(cert, s.Slot)
-			if err != nil {
-				return plan, fmt.Errorf(setupMsgReadHybrid, s.Slot, err)
-			}
-			if owned {
-				change.previous = change.adopt
+	}
+	canKeep := compatible
+	if s.isSplit() {
+		canKeep = canKeep && (compatibleRecord || change.adopt != nil || pendingSeed)
+		change.newPQ = !compatibleRecord && change.adopt == nil
+	} else if s.isPaired() {
+		canKeep = canKeep && !pendingNativeReplacement(p.old, s.slotConfig) && pinnedHardwarePair(p.oldSlots, s.slotConfig) && !p.changedBinding[s.PairedSlot.Key]
+	}
+	if canKeep {
+		change.public = state.info.PublicKey
+	} else {
+		change.generate = true
+		change.replace = change.replace || state.occupied || p.changedBinding[s.Slot.Key] || record != nil
+		if change.replace && change.reason == "" {
+			switch {
+			case p.changedBinding[s.Slot.Key]:
+				change.reason = setupMsgChangedBindingReason
+			case migratingSplit:
+				change.reason = setupMsgMigrateSplitReason
+			case roleChanged:
+				change.reason = setupMsgChangedRoleReason
+			case !state.knownPolicy:
+				change.reason = setupMsgUnknownPolicyReason
+			case !compatibleAlgorithm:
+				change.reason = setupMsgAlgorithmMismatchReason
+			case compatible && record != nil:
+				change.reason = setupMsgIncompatibleEncryptedIdentity
+			case compatible:
+				change.reason = setupMsgCannotReuseKeyReason
+			default:
+				change.reason = setupMsgPolicyMismatchReason
 			}
 		}
-		if !s.isSplit() && !s.isPaired() {
-			// A selected classical role must never expose a hybrid component.
-			hybrid := record != nil || change.previous != nil || cert != nil && declaresPIVHybrid(cert)
-			for _, old := range oldSlots {
-				if old.Slot == s.Slot && old.isPaired() {
-					hybrid = true
-				}
-			}
-			if card, ok := yk.(pqObjectReader); ok && !hybrid && state.occupied && algorithm == piv.AlgorithmEC256 {
-				obj, err := readCardPQObjectBound(card, byte(s.Slot.Key), cardSlotBinding(states, byte(s.Slot.Key)), true)
-				if errors.Is(err, errForeignCardPQObject) {
-					hybrid = true
-				} else if err != nil && !errors.Is(err, piv.ErrNotFound) {
-					return plan, err
-				}
-				if obj != nil {
-					hybrid = obj.hybrid >= 0
-					clearCardPQObject(obj)
-				}
-			}
-			if !hybrid && state.occupied && algorithm == piv.AlgorithmEC256 &&
-				(state.info.Algorithm == 0 || state.info.Algorithm == algorithm) &&
-				(s.Purpose == PurposeSignature || s.Purpose == PurposeEncryption) {
-				if _, err := unpairedPublicKey(s.slotConfig, state.info.PublicKey); err == nil {
-					change.public = state.info.PublicKey
-					if state.knownPolicy {
-						change.slot.PINPolicy = state.info.PINPolicy
-						change.slot.TouchPolicy = state.info.TouchPolicy
-					}
-				}
-			}
-			if change.public == nil {
-				change.skip = true
-				change.adopt = nil
-				change.previous = nil
-				delete(plan.dropPQ, byte(s.Slot.Key))
-				// Preserve any existing pin rather than reclassifying or
-				// removing it when this selection cannot be provisioned.
-				for _, old := range oldSlots {
-					if old.Slot == s.Slot {
-						plan.slots = append(plan.slots, old)
-					}
-				}
-			} else {
-				sc := s.slotConfig
-				sc.pinPolicy, sc.touchPolicy = 0, 0
-				plan.slots = append(plan.slots, sc)
-			}
-			plan.changes = append(plan.changes, change)
-			continue
+		if record != nil {
+			p.plan.dropPQ[byte(s.Slot.Key)] = true
 		}
+	}
+	if s.isSplit() && change.generate {
+		change.newPQ = true
+	}
+	p.plan.changes = append(p.plan.changes, change)
+	return nil
+}
+
+func (p *setupPlanner) planLegacySlot(change setupChange, state setupCardSlot, algorithm piv.Algorithm, record *pqRecord, cert *x509.Certificate) error {
+	s := change.slot
+	// A selected classical role must never expose a hybrid component.
+	hybrid := record != nil || change.previous != nil || cert != nil && declaresPIVHybrid(cert)
+	for _, old := range p.oldSlots {
+		if old.Slot == s.Slot && old.isPaired() {
+			hybrid = true
+		}
+	}
+	if card, ok := p.yk.(pqObjectReader); ok && !hybrid && state.occupied && algorithm == piv.AlgorithmEC256 {
+		obj, err := readCardPQObjectBound(card, byte(s.Slot.Key), cardSlotBinding(p.states, byte(s.Slot.Key)), true)
+		if errors.Is(err, errForeignCardPQObject) {
+			hybrid = true
+		} else if err != nil && !errors.Is(err, piv.ErrNotFound) {
+			return err
+		}
+		if obj != nil {
+			hybrid = obj.hybrid >= 0
+			clearCardPQObject(obj)
+		}
+	}
+	if !hybrid && state.occupied && algorithm == piv.AlgorithmEC256 &&
+		(state.info.Algorithm == 0 || state.info.Algorithm == algorithm) &&
+		(s.Purpose == PurposeSignature || s.Purpose == PurposeEncryption) {
+		if _, err := unpairedPublicKey(s.slotConfig, state.info.PublicKey); err == nil {
+			change.public = state.info.PublicKey
+			if state.knownPolicy {
+				change.slot.PINPolicy = state.info.PINPolicy
+				change.slot.TouchPolicy = state.info.TouchPolicy
+			}
+		}
+	}
+	if change.public == nil {
+		change.skip = true
+		change.adopt = nil
+		change.previous = nil
+		delete(p.plan.dropPQ, byte(s.Slot.Key))
+		// Preserve any existing pin rather than reclassifying or
+		// removing it when this selection cannot be provisioned.
+		for _, old := range p.oldSlots {
+			if old.Slot == s.Slot {
+				p.plan.slots = append(p.plan.slots, old)
+			}
+		}
+	} else {
 		sc := s.slotConfig
 		sc.pinPolicy, sc.touchPolicy = 0, 0
-		plan.slots = append(plan.slots, sc)
-		compatibleAlgorithm := algorithm != 0 && algorithm == s.Algorithm
-		if state.info.Algorithm != 0 && state.info.Algorithm != algorithm {
-			compatibleAlgorithm = false
-		}
-		migratingSplit := record != nil && s.isPaired() && tokenSupportsNativePQ(yk.Version())
-		if s.keepPolicy && !migratingSplit && !pendingNativeReplacement(old, s.slotConfig) && (s.isSplit() || s.isPaired()) && !changedBinding[s.Slot.Key] && state.knownPolicy {
-			change.slot.PINPolicy = state.info.PINPolicy
-			change.slot.TouchPolicy = state.info.TouchPolicy
-		}
-		compatible := state.knownPolicy && compatibleAlgorithm && state.info.PINPolicy == change.slot.PINPolicy && state.info.TouchPolicy == change.slot.TouchPolicy && !changedBinding[s.Slot.Key]
-		roleChanged := false
-		if record != nil {
-			pub, err := record.publicKey()
-			if err != nil {
-				return plan, err
-			}
-			_, signing := pub.(*pqwire.CompositePublicKey)
-			roleChanged = signing != (s.Purpose == PurposeSignature)
-		}
-		if roleChanged {
-			compatible = false
-		}
-		if migratingSplit {
-			compatible = false
-		}
-		compatibleRecord := false
-		if s.isSplit() && record != nil && !plan.dropPQ[byte(s.Slot.Key)] {
-			wanted, err := s.slotConfig.pqRecord(store)
-			compatibleRecord = err == nil && wanted == record
-		}
-		if change.adopt != nil {
-			index := &pqIndex{Serial: serial, Keys: []pqRecord{*change.adopt}}
-			adoptErr := validateSplitEnrollment(index, serial, []slotConfig{s.slotConfig}, splitKeyInfo(yk, serial))
-			if change.previous != nil && (!compatible || !s.isSplit() || adoptErr != nil) {
-				change.adopt = nil
-				plan.dropPQ[byte(s.Slot.Key)] = true
-				change.replace = true
-				change.reason = setupMsgIncompatibleEncryptedIdentity
-			} else {
-				change.previous = nil
-				if !compatible || !s.isSplit() || record != nil {
-					return plan, fmt.Errorf(setupMsgHybridMismatch, s.Slot)
-				}
-				if adoptErr != nil {
-					return plan, fmt.Errorf(setupMsgAdoptHybrid, s.Slot, adoptErr)
-				}
-			}
-		}
-		pendingSeed := false
-		if s.isSplit() && pending && record == nil && change.adopt == nil && compatible {
-			pendingSeed, err = pendingOwnedPQSeed(yk, states, byte(s.Slot.Key))
-			if err != nil {
-				return plan, err
-			}
-		}
-		canKeep := compatible
-		if s.isSplit() {
-			canKeep = canKeep && (compatibleRecord || change.adopt != nil || pendingSeed)
-			change.newPQ = !compatibleRecord && change.adopt == nil
-		} else if s.isPaired() {
-			canKeep = canKeep && !pendingNativeReplacement(old, s.slotConfig) && pinnedHardwarePair(oldSlots, s.slotConfig) && !changedBinding[s.PairedSlot.Key]
-		}
-		if canKeep {
-			change.public = state.info.PublicKey
-		} else {
-			change.generate = true
-			change.replace = change.replace || state.occupied || changedBinding[s.Slot.Key] || record != nil
-			if change.replace && change.reason == "" {
-				switch {
-				case changedBinding[s.Slot.Key]:
-					change.reason = setupMsgChangedBindingReason
-				case migratingSplit:
-					change.reason = setupMsgMigrateSplitReason
-				case roleChanged:
-					change.reason = setupMsgChangedRoleReason
-				case !state.knownPolicy:
-					change.reason = setupMsgUnknownPolicyReason
-				case !compatibleAlgorithm:
-					change.reason = setupMsgAlgorithmMismatchReason
-				case compatible && record != nil:
-					change.reason = setupMsgIncompatibleEncryptedIdentity
-				case compatible:
-					change.reason = setupMsgCannotReuseKeyReason
-				default:
-					change.reason = setupMsgPolicyMismatchReason
-				}
-			}
-			if record != nil {
-				plan.dropPQ[byte(s.Slot.Key)] = true
-			}
-		}
-		if s.isSplit() && change.generate {
-			change.newPQ = true
-		}
-		plan.changes = append(plan.changes, change)
+		p.plan.slots = append(p.plan.slots, sc)
 	}
-	// A change to either half requires fresh keys for both halves.
-	for i := range plan.changes {
-		change := &plan.changes[i]
+	p.plan.changes = append(p.plan.changes, change)
+	return nil
+}
+
+// A change to either half requires fresh keys for both halves.
+func (p *setupPlanner) propagatePairedRegeneration() {
+	for i := range p.plan.changes {
+		change := &p.plan.changes[i]
 		if !change.slot.isPaired() || !change.generate {
 			continue
 		}
-		for j := range plan.changes {
-			peer := &plan.changes[j]
+		for j := range p.plan.changes {
+			peer := &p.plan.changes[j]
 			if peer.slot.Slot != change.slot.PairedSlot || peer.slot.PairedSlot != change.slot.Slot || peer.generate {
 				continue
 			}
 			peer.generate = true
 			peer.public = nil
 			slot := byte(peer.slot.Slot.Key)
-			if states[peer.slot.Slot.Key].occupied || changedBinding[peer.slot.Slot.Key] || records[slot] != nil {
+			if p.states[peer.slot.Slot.Key].occupied || p.changedBinding[peer.slot.Slot.Key] || p.records[slot] != nil {
 				peer.replace = true
 				peer.reason = setupMsgPairedReplacementReason
 			}
-			if records[slot] != nil {
-				plan.dropPQ[slot] = true
+			if p.records[slot] != nil {
+				p.plan.dropPQ[slot] = true
 			}
 		}
 	}
-	for i := range plan.changes {
-		change := &plan.changes[i]
+}
+
+func (p *setupPlanner) checkGeneratedSlots() error {
+	for i := range p.plan.changes {
+		change := &p.plan.changes[i]
 		if !change.generate {
 			change.certificate = nil
 			continue
 		}
 		slot := change.slot.Slot
-		record := records[byte(slot.Key)]
-		state := states[slot.Key]
-		if card, ok := yk.(pqObjectReader); ok && !change.slot.isSplit() {
+		record := p.records[byte(slot.Key)]
+		state := p.states[slot.Key]
+		if card, ok := p.yk.(pqObjectReader); ok && !change.slot.isSplit() {
 			// Never strand a hybrid owned by another tool.
-			obj, err := readCardPQObjectBound(card, byte(slot.Key), cardSlotBinding(states, byte(slot.Key)), true)
+			obj, err := readCardPQObjectBound(card, byte(slot.Key), cardSlotBinding(p.states, byte(slot.Key)), true)
 			if err != nil && !errors.Is(err, piv.ErrNotFound) {
-				return plan, err
+				return err
 			}
 			if obj != nil {
 				hasHybrid := obj.hybrid >= 0 && record == nil &&
-					!(pending && obj.ownsHybrid() && (change.previous != nil || pendingNativeReplacement(old, change.slot.slotConfig))) &&
+					!(p.pending && obj.ownsHybrid() && (change.previous != nil || pendingNativeReplacement(p.old, change.slot.slotConfig))) &&
 					state.occupied && state.info.PublicKey != nil
 				clearCardPQObject(obj)
 				if hasHybrid {
-					return plan, fmt.Errorf(setupMsgC2SPHybridData, slot)
+					return fmt.Errorf(setupMsgC2SPHybridData, slot)
 				}
 			}
 		}
@@ -815,11 +867,5 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			change.replace = true
 		}
 	}
-	if err := checkSetupLayout(plan.slots); err != nil {
-		return plan, err
-	}
-	if err := rejectSplitOnNative(yk.Version(), plan.slots); err != nil {
-		return plan, err
-	}
-	return plan, nil
+	return nil
 }

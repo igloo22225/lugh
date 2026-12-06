@@ -58,22 +58,18 @@ func configuredSlotAlgorithm(sc slotConfig) piv.Algorithm {
 			return algorithmMLDSA87
 		}
 		return piv.AlgorithmEC384
-	case sc.isSplit() && sc.Purpose == PurposeSignature:
-		return piv.AlgorithmEd25519
-	case sc.isSplit() && sc.KEMCurve == "p384":
-		return piv.AlgorithmEC384
-	case sc.isSplit():
+	case sc.isSplit() || sc.componentOnly():
+		if sc.Purpose == PurposeSignature {
+			return piv.AlgorithmEd25519
+		}
+		if sc.KEMCurve == "p384" {
+			return piv.AlgorithmEC384
+		}
 		return piv.AlgorithmX25519
 	case sc.PostQuantum == PostQuantumPQ && sc.Purpose == PurposeSignature:
 		return algorithmMLDSA44
 	case sc.PostQuantum == PostQuantumPQ:
 		return algorithmMLKEM768
-	case sc.componentOnly() && sc.Purpose == PurposeSignature:
-		return piv.AlgorithmEd25519
-	case sc.componentOnly() && sc.KEMCurve == "p384":
-		return piv.AlgorithmEC384
-	case sc.componentOnly():
-		return piv.AlgorithmX25519
 	default:
 		return 0
 	}
@@ -120,12 +116,6 @@ func setupAlgorithm(version piv.Version, sc slotConfig) (piv.Algorithm, error) {
 	if (algorithm == piv.AlgorithmEd25519 || algorithm == piv.AlgorithmX25519) && !supportsEd25519(version) {
 		return 0, errors.New(setupMsgModernCurveFirmwareRequired)
 	}
-	if (isMLDSAAlgorithm(algorithm) || algorithm == algorithmMLKEM768) && !hardwarePQEnabled {
-		return 0, errors.New(setupMsgHardwarePQUnavailable)
-	}
-	if (isMLDSAAlgorithm(algorithm) || algorithm == algorithmMLKEM768) && version.Major < 6 {
-		return 0, errors.New(experimentalHardwarePQ)
-	}
 	return algorithm, nil
 }
 
@@ -146,7 +136,7 @@ func preflightSetup(version piv.Version, slots []slotConfig) ([]setupSlot, error
 	planned := make([]setupSlot, 0, len(slots))
 	seen := make(map[uint32]bool, len(slots))
 	for _, sc := range slots {
-		if slot, ok := lookupSlot(fmt.Sprintf("%x", sc.Slot.Key)); !ok || slot != sc.Slot {
+		if slot, ok := lookupSlotID(sc.Slot.Key); !ok || slot != sc.Slot {
 			return nil, fmt.Errorf(setupMsgInvalidPIVSlot, slotDisplayName(sc))
 		}
 		if sc.isPaired() && !slices.ContainsFunc(slots, func(peer slotConfig) bool {
@@ -501,9 +491,6 @@ func clearSetupPQInputs(inputs []pqInput) {
 
 func printSetupPQKeys(out io.Writer, yk attestationSource, index *pqIndex, slots []slotConfig, attestation bool) error {
 	for _, sc := range slots {
-		if !sc.isSplit() {
-			continue
-		}
 		record, err := sc.pqRecord(index)
 		if err != nil {
 			return err
@@ -580,8 +567,7 @@ func (p pivCredentialPolicy) validate(pin []byte) error {
 
 func explainPIVCredentialRejection(err error) error {
 	// For CHANGE REFERENCE DATA, 0x6985 is a rejection of the new value.
-	var cardErr interface{ Status() uint16 }
-	if errors.As(err, &cardErr) && cardErr.Status() == 0x6985 {
+	if status, ok := apduStatus(err); ok && status == 0x6985 {
 		return fmt.Errorf(setupMsgCredentialCardRejection, err)
 	}
 	return err

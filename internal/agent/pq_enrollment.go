@@ -30,25 +30,14 @@ func (sc slotConfig) pqRecord(index *pqIndex) (*pqRecord, error) {
 	if !sc.isSplit() {
 		return nil, errors.New(enrollmentNotSplit)
 	}
-	typ := pqwire.KeyAlgoMLDSA44ED25519
 	if sc.Purpose == PurposeSignature {
 		switch normalizeSignatureAlgorithm(sc.SignatureAlgorithm) {
-		case "":
-		case pqwire.KeyAlgoMLDSA87P384:
-			typ = pqwire.KeyAlgoMLDSA87P384
+		case "", pqwire.KeyAlgoMLDSA87P384:
 		default:
 			return nil, errors.New(enrollmentUnsupportedSplitAlgorithm)
 		}
 	}
-	slot := byte(sc.Slot.Key)
-	if sc.Purpose == PurposeEncryption {
-		typ = pqwire.KeyAlgoMLKEM768X25519
-		switch sc.KEMCurve {
-		case "p384":
-			typ = pqwire.KeyAlgoMLKEM768P384
-		}
-	}
-	return index.record(slot, typ)
+	return index.record(byte(sc.Slot.Key), sc.pqSuite())
 }
 
 func validateSplitEnrollment(index *pqIndex, serial uint32, slots []slotConfig, keyInfo func(piv.Slot) (piv.KeyInfo, error)) error {
@@ -77,7 +66,7 @@ func validateSplitEnrollment(index *pqIndex, serial uint32, slots []slotConfig, 
 		if err != nil {
 			return fmt.Errorf(enrollmentRecordError, i, err)
 		}
-		slot, ok := lookupSlot(fmt.Sprintf("%x", record.Slot))
+		slot, ok := lookupSlotID(uint32(record.Slot))
 		if !ok {
 			return fmt.Errorf(enrollmentInvalidClassicalSlot, record.Slot)
 		}
@@ -130,8 +119,8 @@ type nativeReplacement struct {
 }
 
 func (r nativeReplacement) configs() (classical, pq slotConfig) {
-	pqSlot, _ := lookupSlot(fmt.Sprintf("%x", r.PQ))
-	classicalSlot, _ := lookupSlot(fmt.Sprintf("%x", r.Classical))
+	pqSlot, _ := lookupSlotID(uint32(r.PQ))
+	classicalSlot, _ := lookupSlotID(uint32(r.Classical))
 	pq = slotConfig{Slot: pqSlot, PairedSlot: classicalSlot, Name: r.Name, Purpose: r.Purpose,
 		Provider: "hardware", PostQuantum: PostQuantumPQ, KEMCurve: r.KEMCurve,
 		SignatureAlgorithm: r.SignatureAlgorithm, SkipTouch: r.SkipTouch, pinPolicy: r.PINPolicy, touchPolicy: r.TouchPolicy}
@@ -154,6 +143,13 @@ type enrollmentSlot struct {
 	Public             []byte
 }
 
+func (a enrollmentSlot) sameMetadata(b enrollmentSlot) bool {
+	return a.Slot == b.Slot && a.Name == b.Name && a.Purpose == b.Purpose &&
+		a.Provider == b.Provider && a.Role == b.Role && a.Pair == b.Pair &&
+		a.KEMCurve == b.KEMCurve && a.SignatureAlgorithm == b.SignatureAlgorithm &&
+		a.SkipTouch == b.SkipTouch
+}
+
 type enrollmentRecord struct {
 	Slot   byte
 	Public []byte
@@ -168,13 +164,13 @@ func nativeSigningPin(s enrollmentSlot) bool {
 }
 
 func (p *enrollmentPins) configs() ([]slotConfig, error) {
-	if p.Version != 1 || len(p.Slots) == 0 || len(p.Slots) > 25 || len(p.Records) > 25 {
+	if p.Version != 1 || len(p.Slots) == 0 || len(p.Slots) > cardManifestMaxSlots || len(p.Records) > cardManifestMaxSlots {
 		return nil, errors.New(enrollmentInvalidPins)
 	}
 	var slots []slotConfig
 	seenSockets := make(map[string]bool)
 	for _, s := range p.Slots {
-		slot, ok := lookupSlot(fmt.Sprintf("%x", s.Slot))
+		slot, ok := lookupSlotID(s.Slot)
 		sc := slotConfig{Slot: slot, Name: s.Name, Purpose: s.Purpose, Provider: s.Provider, PostQuantum: s.Role, KEMCurve: normalizeKEMCurve(s.KEMCurve), SignatureAlgorithm: normalizeSignatureAlgorithm(s.SignatureAlgorithm), SkipTouch: s.SkipTouch}
 		if !ok || (s.Purpose != PurposeSignature && s.Purpose != PurposeEncryption) ||
 			(s.Provider != "" && s.Provider != "legacy" && s.Provider != "split" && s.Provider != "hardware") {
@@ -195,7 +191,7 @@ func (p *enrollmentPins) configs() ([]slotConfig, error) {
 		}
 		if s.Pair != 0 {
 			var found bool
-			sc.PairedSlot, found = lookupSlot(fmt.Sprintf("%x", s.Pair))
+			sc.PairedSlot, found = lookupSlotID(s.Pair)
 			if !found {
 				return nil, errors.New(enrollmentInvalidPinnedPair)
 			}
@@ -227,11 +223,8 @@ func checkSplitPins(p *enrollmentPins, index *pqIndex, slots []slotConfig) error
 		}
 		want := pinSlot(sc, nil)
 		if !slices.ContainsFunc(p.Slots, func(pin enrollmentSlot) bool {
-			return pin.Slot == want.Slot && pin.Name == want.Name &&
-				pin.Purpose == want.Purpose && pin.Provider == want.Provider &&
-				pin.Role == want.Role && pin.Pair == want.Pair && pin.KEMCurve == want.KEMCurve &&
-				normalizeSignatureAlgorithm(pin.SignatureAlgorithm) == want.SignatureAlgorithm &&
-				pin.SkipTouch == want.SkipTouch && bytes.Equal(pin.Public, record.Pub)
+			pin.SignatureAlgorithm = normalizeSignatureAlgorithm(pin.SignatureAlgorithm)
+			return pin.sameMetadata(want) && bytes.Equal(pin.Public, record.Pub)
 		}) {
 			return fmt.Errorf(enrollmentSplitMetadataMismatch, slotDisplayName(sc))
 		}
@@ -520,14 +513,7 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 					continue
 				}
 			}
-			suite := sc.signatureSuite()
-			if sc.Purpose == PurposeEncryption {
-				suite = pqwire.KeyAlgoMLKEM768X25519
-				if sc.KEMCurve == "p384" {
-					suite = pqwire.KeyAlgoMLKEM768P384
-				}
-			}
-			return nil, fmt.Errorf(enrollmentNativePairNotProvisioned, slotDisplayName(sc), suite, sc.PairedSlot)
+			return nil, fmt.Errorf(enrollmentNativePairNotProvisioned, slotDisplayName(sc), sc.pqSuite(), sc.PairedSlot)
 		}
 		if hasSplitSlots(slots) {
 			if pins == nil {

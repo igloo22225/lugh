@@ -190,7 +190,7 @@ func validateCardManifestPins(p *enrollmentPins) error {
 			if len(r.Public) == 0 || len(r.Public) > cardManifestPublicMax {
 				return errors.New("invalid card enrollment record length")
 			}
-			if _, ok := lookupSlot(fmt.Sprintf("%x", r.Slot)); !ok {
+			if _, ok := lookupSlotID(uint32(r.Slot)); !ok {
 				return errors.New("invalid card enrollment record slot")
 			}
 			f.Keys = append(f.Keys, pqRecord{Slot: r.Slot, Pub: r.Public})
@@ -242,11 +242,7 @@ func cardManifestSamePins(a, b *enrollmentPins) bool {
 		return false
 	}
 	for i := range a.Slots {
-		x, y := a.Slots[i], b.Slots[i]
-		if x.Slot != y.Slot || x.Name != y.Name || x.Purpose != y.Purpose ||
-			x.Provider != y.Provider || x.Role != y.Role || x.Pair != y.Pair ||
-			x.KEMCurve != y.KEMCurve || x.SignatureAlgorithm != y.SignatureAlgorithm ||
-			x.SkipTouch != y.SkipTouch || !bytes.Equal(x.Public, y.Public) {
+		if !a.Slots[i].sameMetadata(b.Slots[i]) || !bytes.Equal(a.Slots[i].Public, b.Slots[i].Public) {
 			return false
 		}
 	}
@@ -441,7 +437,7 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 			if descriptor&0x7f00 != 0 || blob.slot == 0 {
 				return nil, errors.New("invalid card enrollment certificate reference")
 			}
-			if _, ok := lookupSlot(fmt.Sprintf("%x", blob.slot)); !ok {
+			if _, ok := lookupSlotID(uint32(blob.slot)); !ok {
 				return nil, errors.New("invalid card enrollment certificate slot")
 			}
 		} else {
@@ -595,7 +591,7 @@ func cardManifestCertificatePublic(card pqObjectReader, slotID byte, digest [sha
 	if !ok {
 		return nil, errors.New("card enrollment requires a certificate reader")
 	}
-	slot, ok := lookupSlot(fmt.Sprintf("%x", slotID))
+	slot, ok := lookupSlotID(uint32(slotID))
 	if !ok || slotID == 0 {
 		return nil, errors.New("invalid card enrollment certificate slot")
 	}

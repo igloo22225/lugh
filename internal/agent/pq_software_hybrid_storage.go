@@ -39,28 +39,35 @@ type hybridPrivateKey struct {
 	PrivateKey []byte
 }
 
-// hybridKeyOID validates the split identity and returns its algorithm OID.
-func hybridKeyOID(record *pqRecord) (asn1.ObjectIdentifier, error) {
+// parseHybridRecord validates the split identity once and returns its parsed
+// public key and algorithm OID.
+func parseHybridRecord(record *pqRecord) (ssh.PublicKey, asn1.ObjectIdentifier, error) {
 	if record == nil || record.Slot == 0 {
-		return nil, errors.New("hybrid record requires a physical slot")
+		return nil, nil, errors.New("hybrid record requires a physical slot")
 	}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", record.Slot)); !ok {
-		return nil, errors.New("invalid hybrid slot")
+	if _, ok := lookupSlotID(uint32(record.Slot)); !ok {
+		return nil, nil, errors.New("invalid hybrid slot")
 	}
 	pub, err := record.publicKey()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	switch pub.Type() {
 	case pqwire.KeyAlgoMLDSA44ED25519:
-		return hybridMLDSA44OID, nil
+		return pub, hybridMLDSA44OID, nil
 	case pqwire.KeyAlgoMLDSA87P384:
-		return hybridMLDSA87OID, nil
+		return pub, hybridMLDSA87OID, nil
 	case pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P384:
-		return hybridMLKEM768OID, nil
+		return pub, hybridMLKEM768OID, nil
 	default:
-		return nil, errors.New("unsupported hybrid public key")
+		return nil, nil, errors.New("unsupported hybrid public key")
 	}
+}
+
+// hybridKeyOID validates the split identity and returns its algorithm OID.
+func hybridKeyOID(record *pqRecord) (asn1.ObjectIdentifier, error) {
+	_, oid, err := parseHybridRecord(record)
+	return oid, err
 }
 
 // The RFC 5958 v1 value is zero; the inner [0] is IMPLICIT and primitive.
@@ -69,6 +76,10 @@ func encodeHybridSeed(record *pqRecord, seed []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return encodeHybridSeedForOID(oid, seed)
+}
+
+func encodeHybridSeedForOID(oid asn1.ObjectIdentifier, seed []byte) ([]byte, error) {
 	want := mldsa.PrivateKeySize
 	if oid.Equal(hybridMLKEM768OID) {
 		want = mlkem.SeedSize
@@ -123,7 +134,7 @@ func openHybridSeed(obj *cardPQObject, key []byte, slot byte, sealed bool) ([]by
 	if slot == 0 {
 		return nil, nil, errors.New("hybrid seed requires a physical slot")
 	}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", slot)); !ok {
+	if _, ok := lookupSlotID(uint32(slot)); !ok {
 		return nil, nil, errors.New("invalid hybrid slot")
 	}
 	if obj == nil || len(obj.binding) != 32 || obj.hybrid < 0 || obj.hybrid >= len(obj.entries) {
@@ -158,11 +169,7 @@ func openHybridSeed(obj *cardPQObject, key []byte, slot byte, sealed bool) ([]by
 }
 
 func hybridPublicSPKI(record *pqRecord) ([]byte, crypto.PublicKey, error) {
-	oid, err := hybridKeyOID(record)
-	if err != nil {
-		return nil, nil, err
-	}
-	pub, err := record.publicKey()
+	pub, oid, err := parseHybridRecord(record)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -259,7 +266,7 @@ func checkHybridCertificateDER(der []byte) error {
 }
 
 func hybridRecordFromCertificate(cert *x509.Certificate, slot piv.Slot) (*pqRecord, error) {
-	known, ok := lookupSlot(fmt.Sprintf("%x", slot.Key))
+	known, ok := lookupSlotID(slot.Key)
 	if !ok || known != slot {
 		return nil, errors.New("invalid hybrid slot")
 	}
@@ -395,7 +402,7 @@ func writeHybridCertificate(card interface {
 	if err != nil {
 		return err
 	}
-	slot, _ := lookupSlot(fmt.Sprintf("%x", record.Slot))
+	slot, _ := lookupSlotID(uint32(record.Slot))
 	previous, err := card.Certificate(slot)
 	if err == nil {
 		if previous != nil && bytes.Equal(previous.Raw, cert.Raw) {

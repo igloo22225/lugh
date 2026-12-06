@@ -35,6 +35,15 @@ var slotNames = map[string]piv.Slot{
 	"CardAuthentication": piv.SlotCardAuthentication,
 }
 
+func lookupSlotID(id uint32) (piv.Slot, bool) {
+	for _, slot := range slotNames {
+		if slot.Key == id {
+			return slot, true
+		}
+	}
+	return piv.RetiredKeyManagementSlot(id)
+}
+
 func lookupSlot(name string) (piv.Slot, bool) {
 	if slot, ok := slotNames[name]; ok {
 		return slot, true
@@ -43,12 +52,7 @@ func lookupSlot(name string) (piv.Slot, bool) {
 	if err != nil {
 		return piv.Slot{}, false
 	}
-	for _, slot := range slotNames {
-		if slot.Key == uint32(id) {
-			return slot, true
-		}
-	}
-	return piv.RetiredKeyManagementSlot(uint32(id))
+	return lookupSlotID(uint32(id))
 }
 
 type slotConfig struct {
@@ -175,8 +179,7 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 			sc.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
 		default:
 			sc.Purpose = PurposeEncryption
-			switch id.Algorithm {
-			case pqwire.KeyAlgoMLKEM768P384:
+			if id.Algorithm == pqwire.KeyAlgoMLKEM768P384 {
 				sc.KEMCurve = "p384"
 			}
 		}
@@ -184,14 +187,13 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 	default:
 		return nil, fmt.Errorf(msgConfigUnknownAlgorithm, id.Algorithm)
 	}
-	switch {
-	case id.Name != nil:
+	if id.Name != nil {
 		sc.Name = *id.Name
-	default:
+	} else {
 		sc.Name = slotName(sc.Slot)
 	}
 	sc.Emoji = id.Emoji
-	if pqSlot.Key != 0 && pqSlot != sc.Slot {
+	if pqSlot.Key != 0 {
 		classical := slotConfig{Slot: sc.Slot, Purpose: sc.Purpose, Provider: "hardware", PostQuantum: PostQuantumClassical,
 			PairedSlot: pqSlot, KEMCurve: sc.KEMCurve, SignatureAlgorithm: sc.SignatureAlgorithm, pinPolicy: sc.pinPolicy}
 		sc.Slot, sc.PairedSlot = pqSlot, classical.Slot
@@ -366,6 +368,16 @@ func (sc slotConfig) signatureSuite() string {
 		return pqwire.KeyAlgoMLDSA44ED25519
 	}
 	return sc.SignatureAlgorithm
+}
+
+func (sc slotConfig) pqSuite() string {
+	if sc.Purpose == PurposeEncryption {
+		if sc.KEMCurve == "p384" {
+			return pqwire.KeyAlgoMLKEM768P384
+		}
+		return pqwire.KeyAlgoMLKEM768X25519
+	}
+	return sc.signatureSuite()
 }
 
 func socketPathForSlot(basePath string, sc slotConfig) string {

@@ -47,7 +47,7 @@ func (r *pqRecord) publicKey() (ssh.PublicKey, error) {
 	if r == nil {
 		return nil, errors.New("missing PQ record")
 	}
-	if _, ok := lookupSlot(fmt.Sprintf("%x", r.Slot)); !ok {
+	if _, ok := lookupSlotID(uint32(r.Slot)); !ok {
 		return nil, errors.New("PQ record requires a physical slot")
 	}
 	return pqwire.ParsePublicKey(r.Pub)
@@ -107,6 +107,10 @@ func checkPQSeed(record *pqRecord, seed []byte) error {
 	if err != nil {
 		return err
 	}
+	return checkPQSeedForPublicKey(pub, seed)
+}
+
+func checkPQSeedForPublicKey(pub ssh.PublicKey, seed []byte) error {
 	switch pub := pub.(type) {
 	case *pqwire.CompositePublicKey:
 		key, err := mldsa.NewPrivateKey(pub.PQ().Parameters(), seed)

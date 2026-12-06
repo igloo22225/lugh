@@ -15,6 +15,10 @@ type hybridCertificateCard interface {
 	SetCertificate([]byte, piv.Slot, *x509.Certificate) error
 }
 
+type certificateDeleter interface {
+	DeleteCertificate([]byte, piv.Slot) error
+}
+
 func cardSlotBinding(states map[uint32]setupCardSlot, slot byte) []byte {
 	state := states[uint32(slot)]
 	if !state.occupied || state.info.PublicKey == nil {
@@ -71,16 +75,7 @@ func planNeedsExistingIrisKey(card pqObjectReader, s setupState, plan setupRecon
 		record, ok := previous[slot]
 		if !ok {
 			var err error
-			record = setupPQRecord(s.store, slot)
-			if record == nil {
-				for _, change := range plan.changes {
-					if change.previous != nil && change.previous.Slot == slot {
-						record = change.previous
-						break
-					}
-				}
-			}
-			record, err = setupPreviousPQRecord(card, plan.cardSlots, record)
+			record, err = setupPreviousPQRecord(card, plan.cardSlots, setupDropPQRecord(s, plan, slot))
 			if err != nil {
 				return true
 			}
@@ -203,6 +198,18 @@ func setupPQRecord(index *pqIndex, slot byte) *pqRecord {
 	return nil
 }
 
+func setupDropPQRecord(s setupState, plan setupReconciliation, slot byte) *pqRecord {
+	if record := setupPQRecord(s.store, slot); record != nil {
+		return record
+	}
+	for _, change := range plan.changes {
+		if change.previous != nil && change.previous.Slot == slot {
+			return change.previous
+		}
+	}
+	return nil
+}
+
 // Pending seeds may temporarily have newPQ set until recovery authenticates
 // them. Every other new PQ key must have a freshly generated classical half.
 func checkSetupNonWrapping(plan setupReconciliation, allowRecovery bool) error {
@@ -239,55 +246,13 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 	if !ok {
 		return nil, errors.New(setupMsgEnrollmentObjectSupportRequired)
 	}
-	if s.pins != nil && s.pins.Pending && !plan.pendingChecked {
-		return nil, errors.New(setupMsgPendingNotChecked)
-	}
-	if len(plan.slots) == 0 && len(plan.dropPQ) != 0 {
-		return nil, errors.New(setupMsgNoPublishableEnrollment)
-	}
-	if err := checkSetupNonWrapping(plan, s.pins != nil && s.pins.Pending && plan.pendingChecked); err != nil {
+	certCard, deleter, err := preflightApplySetup(yk, s, plan)
+	if err != nil {
 		return nil, err
 	}
-	certCard, canWriteCert := yk.(hybridCertificateCard)
-	deleter, canDeleteCert := yk.(interface {
-		DeleteCertificate([]byte, piv.Slot) error
-	})
-	for _, change := range plan.changes {
-		if change.newPQ && !canWriteCert {
-			return nil, errors.New(setupMsgWritableCertificateRequired)
-		}
-		if change.certificate != nil {
-			slot := change.slot.Slot
-			current, err := yk.Certificate(slot)
-			if err != nil || current == nil || !bytes.Equal(current.Raw, change.certificate.Raw) {
-				return nil, fmt.Errorf(setupMsgCertificateChanged, slot)
-			}
-			if change.generate && !canDeleteCert {
-				return nil, errors.New(setupMsgCertificateRemovalSupportRequired)
-			}
-		}
-	}
-	if len(plan.slots) != 0 {
-		if err := preflightEnrollmentPins(yk, s.serial, plan.slots, s.pins); err != nil {
-			return nil, err
-		}
-	}
-	previous := make(map[byte]*pqRecord, len(plan.dropPQ))
-	for slot := range plan.dropPQ {
-		record := setupPQRecord(s.store, slot)
-		if record == nil {
-			for _, change := range plan.changes {
-				if change.previous != nil && change.previous.Slot == slot {
-					record = change.previous
-					break
-				}
-			}
-		}
-		record, err := setupPreviousPQRecord(card, plan.cardSlots, record)
-		if err != nil {
-			return nil, err
-		}
-		previous[slot] = record
+	previous, err := resolveDroppedPQRecords(card, s, plan)
+	if err != nil {
+		return nil, err
 	}
 	needsExistingIrisKey := planNeedsExistingIrisKey(card, s, plan, previous)
 	needsIrisKey := needsExistingIrisKey || planNeedsNewIrisKey(plan)
@@ -297,7 +262,6 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 	}
 	index := s.store
 	if needsExistingIrisKey {
-		var err error
 		key, err = readCardPQKey(card)
 		if err != nil {
 			return nil, err
@@ -305,7 +269,6 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 		defer clear(key)
 	}
 	if len(plan.recoverPQ) != 0 {
-		var err error
 		index, err = recoverPendingSetupRecords(yk, card, s, &plan, key, previous)
 		if err != nil {
 			return nil, err
@@ -314,6 +277,126 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 	if err := checkSetupNonWrapping(plan, false); err != nil {
 		return nil, err
 	}
+	// A failed authentication must not publish a pending marker and
+	// leave unrelated identities unavailable.
+	index, err = authenticateSetupPQRecords(card, s, plan, key, index, previous)
+	if err != nil {
+		return nil, err
+	}
+	var newSlots []slotConfig
+	newSealed := make(map[byte]bool)
+	hasHardwareWrites := false
+	for _, change := range plan.changes {
+		if change.newPQ {
+			newSlots = append(newSlots, change.slot.slotConfig)
+			newSealed[byte(change.slot.Slot.Key)] = change.slot.PINPolicy != piv.PINPolicyNever
+		}
+		hasHardwareWrites = hasHardwareWrites || change.generate
+	}
+	storeChanged := len(newSlots) != 0 || len(plan.dropPQ) != 0
+	pending := len(plan.slots) != 0 && (hasHardwareWrites || storeChanged)
+	if pending {
+		marker, err := buildPendingEnrollmentMarker(s, plan)
+		if err != nil {
+			return nil, err
+		}
+		if !cardManifestSamePins(s.pins, marker) {
+			if err := writeEnrollmentPins(card, managementKey, marker, s.pins != nil); err != nil {
+				return nil, fmt.Errorf(setupMsgReserveEnrollment, err)
+			}
+		}
+	}
+	if storeChanged && key == nil && needsIrisKey {
+		key, err = ensureCardPQKey(card, managementKey)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(key)
+	}
+	classical, err := generateSetupKeys(yk, deleter, plan, authorize, generate, len(newSlots))
+	if err != nil {
+		return nil, err
+	}
+	var inputs []pqInput
+	if storeChanged {
+		inputs, err = makeSetupPQInputs(newSlots, classical)
+		if err != nil {
+			return nil, err
+		}
+		defer clearSetupPQInputs(inputs)
+		index, err = buildSetupPQIndex(s, plan, index, inputs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if index != nil {
+		if err := validateSplitEnrollment(index, s.serial, plan.slots, splitKeyInfo(yk, s.serial)); err != nil {
+			return nil, err
+		}
+	}
+	pins, err := makeEnrollmentPins(yk, s.serial, plan.slots, index)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeSetupPQRecords(card, certCard, managementKey, key, plan, index, inputs, previous, newSealed, storeChanged); err != nil {
+		return nil, err
+	}
+	if len(plan.slots) != 0 {
+		if err := writeEnrollmentPins(card, managementKey, pins, s.pins != nil || pending); err != nil {
+			return nil, fmt.Errorf(setupMsgPublishEnrollment, err)
+		}
+	}
+	return index, nil
+}
+
+func preflightApplySetup(yk runtimeToken, s setupState, plan setupReconciliation) (hybridCertificateCard, certificateDeleter, error) {
+	if s.pins != nil && s.pins.Pending && !plan.pendingChecked {
+		return nil, nil, errors.New(setupMsgPendingNotChecked)
+	}
+	if len(plan.slots) == 0 && len(plan.dropPQ) != 0 {
+		return nil, nil, errors.New(setupMsgNoPublishableEnrollment)
+	}
+	if err := checkSetupNonWrapping(plan, s.pins != nil && s.pins.Pending && plan.pendingChecked); err != nil {
+		return nil, nil, err
+	}
+	certCard, canWriteCert := yk.(hybridCertificateCard)
+	deleter, canDeleteCert := yk.(certificateDeleter)
+	for _, change := range plan.changes {
+		if change.newPQ && !canWriteCert {
+			return nil, nil, errors.New(setupMsgWritableCertificateRequired)
+		}
+		if change.certificate != nil {
+			slot := change.slot.Slot
+			current, err := yk.Certificate(slot)
+			if err != nil || current == nil || !bytes.Equal(current.Raw, change.certificate.Raw) {
+				return nil, nil, fmt.Errorf(setupMsgCertificateChanged, slot)
+			}
+			if change.generate && !canDeleteCert {
+				return nil, nil, errors.New(setupMsgCertificateRemovalSupportRequired)
+			}
+		}
+	}
+	if len(plan.slots) != 0 {
+		if err := preflightEnrollmentPins(yk, s.serial, plan.slots, s.pins); err != nil {
+			return nil, nil, err
+		}
+	}
+	return certCard, deleter, nil
+}
+
+func resolveDroppedPQRecords(card pqObjectReader, s setupState, plan setupReconciliation) (map[byte]*pqRecord, error) {
+	previous := make(map[byte]*pqRecord, len(plan.dropPQ))
+	for slot := range plan.dropPQ {
+		record, err := setupPreviousPQRecord(card, plan.cardSlots, setupDropPQRecord(s, plan, slot))
+		if err != nil {
+			return nil, err
+		}
+		previous[slot] = record
+	}
+	return previous, nil
+}
+
+func authenticateSetupPQRecords(card pqObjectReader, s setupState, plan setupReconciliation, key []byte, index *pqIndex, previous map[byte]*pqRecord) (*pqIndex, error) {
 	for _, change := range plan.changes {
 		if change.adopt == nil {
 			continue
@@ -331,8 +414,6 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 		}
 		index.Keys = append(index.Keys, *change.adopt)
 	}
-	// A failed authentication must not publish a pending marker and
-	// leave unrelated identities unavailable.
 	for slot, record := range previous {
 		if record == nil {
 			continue
@@ -343,72 +424,52 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 			return nil, err
 		}
 	}
-	var newSlots []slotConfig
-	newSealed := make(map[byte]bool)
-	hasHardwareWrites := false
+	return index, nil
+}
+
+func buildPendingEnrollmentMarker(s setupState, plan setupReconciliation) (*enrollmentPins, error) {
+	marker := &enrollmentPins{Version: 1, Serial: s.serial, Pending: true}
 	for _, change := range plan.changes {
-		if change.newPQ {
-			newSlots = append(newSlots, change.slot.slotConfig)
-			slot := byte(change.slot.Slot.Key)
-			newSealed[slot] = change.slot.PINPolicy != piv.PINPolicyNever
+		sc := change.slot
+		if change.generate && sc.isPaired() && !sc.componentOnly() {
+			marker.NativeReplacements = append(marker.NativeReplacements, nativeReplacement{
+				PQ: byte(sc.Slot.Key), Classical: byte(sc.PairedSlot.Key), Name: sc.Name, Purpose: sc.Purpose,
+				KEMCurve: sc.KEMCurve, SignatureAlgorithm: sc.SignatureAlgorithm, SkipTouch: sc.SkipTouch,
+				PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy,
+			})
 		}
-		hasHardwareWrites = hasHardwareWrites || change.generate
 	}
-	storeChanged := len(newSlots) != 0 || len(plan.dropPQ) != 0
-	pending := len(plan.slots) != 0 && (hasHardwareWrites || storeChanged)
-	if pending {
-		marker := enrollmentPins{Version: 1, Serial: s.serial, Pending: true}
-		for _, change := range plan.changes {
-			sc := change.slot
-			if change.generate && sc.isPaired() && !sc.componentOnly() {
-				marker.NativeReplacements = append(marker.NativeReplacements, nativeReplacement{
-					PQ: byte(sc.Slot.Key), Classical: byte(sc.PairedSlot.Key), Name: sc.Name, Purpose: sc.Purpose,
-					KEMCurve: sc.KEMCurve, SignatureAlgorithm: sc.SignatureAlgorithm, SkipTouch: sc.SkipTouch,
-					PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy,
-				})
+	if s.pins != nil {
+		if len(s.pins.Slots) != 0 {
+			oldSlots, err := s.pins.configs()
+			if err != nil {
+				return nil, err
 			}
-		}
-		if s.pins != nil {
-			if len(s.pins.Slots) != 0 {
-				oldSlots, err := s.pins.configs()
-				if err != nil {
-					return nil, err
-				}
-				for i, sc := range oldSlots {
-					replaced := false
-					for _, change := range plan.changes {
-						if change.generate && (sc.Slot == change.slot.Slot ||
-							sc.isPaired() && sc.PairedSlot == change.slot.Slot) {
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						marker.Slots = append(marker.Slots, s.pins.Slots[i])
+			for i, sc := range oldSlots {
+				replaced := false
+				for _, change := range plan.changes {
+					if change.generate && (sc.Slot == change.slot.Slot ||
+						sc.isPaired() && sc.PairedSlot == change.slot.Slot) {
+						replaced = true
+						break
 					}
 				}
-			}
-			for _, r := range s.pins.Records {
-				if !plan.dropPQ[r.Slot] {
-					marker.Records = append(marker.Records, r)
+				if !replaced {
+					marker.Slots = append(marker.Slots, s.pins.Slots[i])
 				}
 			}
 		}
-		if !cardManifestSamePins(s.pins, &marker) {
-			if err := writeEnrollmentPins(card, managementKey, &marker, s.pins != nil); err != nil {
-				return nil, fmt.Errorf(setupMsgReserveEnrollment, err)
+		for _, r := range s.pins.Records {
+			if !plan.dropPQ[r.Slot] {
+				marker.Records = append(marker.Records, r)
 			}
 		}
 	}
-	if storeChanged && key == nil && needsIrisKey {
-		var err error
-		key, err = ensureCardPQKey(card, managementKey)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(key)
-	}
-	classical := make(map[piv.Slot]crypto.PublicKey, len(newSlots))
+	return marker, nil
+}
+
+func generateSetupKeys(yk runtimeToken, deleter certificateDeleter, plan setupReconciliation, authorize func() []byte, generate func(setupSlot) crypto.PublicKey, newSlotCount int) (map[piv.Slot]crypto.PublicKey, error) {
+	classical := make(map[piv.Slot]crypto.PublicKey, newSlotCount)
 	for _, change := range plan.changes {
 		pub := change.public
 		if change.generate {
@@ -427,74 +488,58 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 			classical[change.slot.Slot] = pub
 		}
 	}
-	var inputs []pqInput
-	if storeChanged {
-		var err error
-		inputs, err = makeSetupPQInputs(newSlots, classical)
-		if err != nil {
+	return classical, nil
+}
+
+func buildSetupPQIndex(s setupState, plan setupReconciliation, existing *pqIndex, inputs []pqInput) (*pqIndex, error) {
+	index := &pqIndex{Serial: s.serial}
+	if existing != nil {
+		for _, record := range existing.Keys {
+			if !plan.dropPQ[record.Slot] {
+				index.Keys = append(index.Keys, record)
+			}
+		}
+	}
+	for _, input := range inputs {
+		record := pqRecord{Slot: input.Slot, Pub: input.Pub}
+		if _, err := hybridCertificate(&record); err != nil {
 			return nil, err
 		}
-		defer clearSetupPQInputs(inputs)
-		existing := index
-		index = &pqIndex{Serial: s.serial}
-		if existing != nil {
-			for _, record := range existing.Keys {
-				if !plan.dropPQ[record.Slot] {
-					index.Keys = append(index.Keys, record)
-				}
-			}
-		}
-		for _, input := range inputs {
-			record := pqRecord{Slot: input.Slot, Pub: input.Pub}
-			if _, err := hybridCertificate(&record); err != nil {
-				return nil, err
-			}
-			index.Keys = append(index.Keys, record)
-		}
-		if len(index.Keys) == 0 {
-			index = nil
-		}
+		index.Keys = append(index.Keys, record)
 	}
-	if index != nil {
-		if err := validateSplitEnrollment(index, s.serial, plan.slots, splitKeyInfo(yk, s.serial)); err != nil {
-			return nil, err
-		}
-	}
-	pins, err := makeEnrollmentPins(yk, s.serial, plan.slots, index)
-	if err != nil {
-		return nil, err
-	}
-	for slot := range plan.recoverPQ {
-		record := setupPQRecord(index, slot)
-		if record != nil {
-			if err := writeHybridCertificate(certCard, managementKey, record); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if storeChanged {
-		for _, input := range inputs {
-			record := setupPQRecord(index, input.Slot)
-			if err := writeCardPQRecord(card, managementKey, key, record, input.Seed, previous[input.Slot],
-				newSealed[input.Slot], cardSlotSealed(plan.cardSlots, input.Slot), cardSlotBinding(plan.cardSlots, input.Slot)); err != nil {
-				return nil, err
-			}
-			if err := writeHybridCertificate(certCard, managementKey, record); err != nil {
-				return nil, err
-			}
-		}
-		for slot := range plan.dropPQ {
-			if setupPQRecord(index, slot) == nil && previous[slot] != nil {
-				if err := discardCardPQRecord(card, managementKey, key, previous[slot], cardSlotSealed(plan.cardSlots, slot)); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-	if len(plan.slots) != 0 {
-		if err := writeEnrollmentPins(card, managementKey, pins, s.pins != nil || pending); err != nil {
-			return nil, fmt.Errorf(setupMsgPublishEnrollment, err)
-		}
+	if len(index.Keys) == 0 {
+		return nil, nil
 	}
 	return index, nil
+}
+
+func writeSetupPQRecords(card pqObjectCard, certCard hybridCertificateCard, managementKey, key []byte, plan setupReconciliation, index *pqIndex, inputs []pqInput, previous map[byte]*pqRecord, newSealed map[byte]bool, storeChanged bool) error {
+	for slot := range plan.recoverPQ {
+		if record := setupPQRecord(index, slot); record != nil {
+			if err := writeHybridCertificate(certCard, managementKey, record); err != nil {
+				return err
+			}
+		}
+	}
+	if !storeChanged {
+		return nil
+	}
+	for _, input := range inputs {
+		record := setupPQRecord(index, input.Slot)
+		if err := writeCardPQRecord(card, managementKey, key, record, input.Seed, previous[input.Slot],
+			newSealed[input.Slot], cardSlotSealed(plan.cardSlots, input.Slot), cardSlotBinding(plan.cardSlots, input.Slot)); err != nil {
+			return err
+		}
+		if err := writeHybridCertificate(certCard, managementKey, record); err != nil {
+			return err
+		}
+	}
+	for slot := range plan.dropPQ {
+		if setupPQRecord(index, slot) == nil && previous[slot] != nil {
+			if err := discardCardPQRecord(card, managementKey, key, previous[slot], cardSlotSealed(plan.cardSlots, slot)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
