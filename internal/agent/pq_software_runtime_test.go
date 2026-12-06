@@ -310,7 +310,7 @@ func TestOfflineStartAdoptsCardEnrollment(t *testing.T) {
 	})
 
 	// Started without the card: only the default socket exists.
-	base := filepath.Join(t.TempDir(), "agent")
+	base := filepath.Join(shortSocketDir(t), "agent")
 	s := &ykSession{socketPath: base, offline: true, connect: func() (agentToken, error) { return card, nil }}
 	s.slots, err = offlineRuntimeSlots(parsedConfig{})
 	if err != nil {

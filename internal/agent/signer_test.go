@@ -153,7 +153,7 @@ func TestSigningNotifiesWithIdentity(t *testing.T) {
 }
 
 func TestListenSocketPermissions(t *testing.T) {
-	parent := filepath.Join(t.TempDir(), "private")
+	parent := filepath.Join(shortSocketDir(t), "private")
 	socket := filepath.Join(parent, "agent.sock")
 	s := &ykSession{socketPath: socket}
 	var err error
@@ -185,6 +185,19 @@ func TestListenSocketPermissions(t *testing.T) {
 			t.Errorf("%s permissions = %04o, want %04o", tc.path, info.Mode().Perm(), tc.mode)
 		}
 	}
+}
+
+// shortSocketDir returns a temporary directory short enough to hold UNIX
+// sockets. t.TempDir() is too long on macOS, where socket paths are limited
+// to 103 bytes and $TMPDIR alone is ~49.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "yka")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
 }
 
 func TestStandaloneECDHAgent(t *testing.T) {
