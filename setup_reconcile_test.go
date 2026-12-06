@@ -185,6 +185,25 @@ func TestReconcileNativeReplacementDropsCompatibleSplitRecord(t *testing.T) {
 	}
 }
 
+func TestReconcileCannotLeaveUnselectedSplitOnNativeFirmware(t *testing.T) {
+	if !hardwarePQEnabled {
+		t.Skip("hardware provider is not enabled")
+	}
+	card, pins, store := reconcileSignFixture(t)
+	card.version = piv.Version{Major: 6}
+	slots, err := (identityConfig{Algorithm: KeyAlgoMLKEM768X25519, PIVSlot: "9d", PQSlot: "9c"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planSetupReconciliation(card, card.serial, selected, pins, store); err == nil || !strings.Contains(err.Error(), "-setup") {
+		t.Fatalf("setup left an old split identity enabled: %v", err)
+	}
+}
+
 func TestReconcileExplicitReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

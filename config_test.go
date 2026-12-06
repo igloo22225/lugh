@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -187,6 +192,12 @@ func TestUnifiedProvisioningProfile(t *testing.T) {
 			}
 			token := &profileTestToken{enrollmentTestToken: enrollmentTestToken{serial: 3010, version: tc.version}, attestation: cert}
 			slots, err := selectSetupForToken(token, cfg, func(piv.Slot) (bool, error) { return false, nil })
+			if tc.version.Major >= 6 && !hardwarePQEnabled {
+				if err == nil || !strings.Contains(err.Error(), "make hardware") {
+					t.Fatalf("stock build accepted firmware 6 software identities: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +219,12 @@ func TestUnifiedProvisioningProfile(t *testing.T) {
 							t.Fatalf("wrong agreement curve: %+v", sc)
 						}
 					}
-					if !sc.isSplit() {
+					if hardwarePQCapable(tc.version) {
+						wantAlgorithm = algorithmMLKEM768
+						if !sc.isPaired() {
+							t.Fatalf("agreement is not a hardware pair: %+v", sc)
+						}
+					} else if !sc.isSplit() {
 						t.Fatalf("agreement is not split: %+v", sc)
 					}
 					if sc.Algorithm != wantAlgorithm {
@@ -260,6 +276,376 @@ func TestUnifiedProvisioningProfile(t *testing.T) {
 	}
 }
 
+func TestAutomaticPQPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		algorithm string
+		pivSlot   string
+		slot      piv.Slot
+		purpose   SlotPurpose
+		signature string
+		curve     string
+	}{
+		{"ssh-mldsa44-ed25519", "9a", piv.SlotAuthentication, PurposeSignature, "", ""},
+		{"ssh-mldsa87-p384", "9a", piv.SlotAuthentication, PurposeSignature, KeyAlgoMLDSA87P384, ""},
+		{"mlkem768x25519", "9d", piv.SlotKeyManagement, PurposeEncryption, "", ""},
+		{"mlkem768p384", "9d", piv.SlotKeyManagement, PurposeEncryption, "", "p384"},
+	} {
+		for _, version := range []piv.Version{{Major: 5, Minor: 7}, {Major: 6}} {
+			name := tc.algorithm + "/5.7"
+			if version.Major == 6 {
+				name = tc.algorithm + "/6.0"
+			}
+			t.Run(name, func(t *testing.T) {
+				enrollmentTestEnv(t)
+				yaml := "identities:\n  - name: selected\n    algorithm: " + tc.algorithm + "\n    pin-policy: never\n    skip-touch: true\n"
+				if tc.pivSlot != "" {
+					yaml += "    piv-slot: \"" + tc.pivSlot + "\"\n"
+				}
+				cfg := loadPlacementConfig(t, yaml)
+				token := &enrollmentTestToken{serial: 3030, version: version, infos: map[piv.Slot]piv.KeyInfo{}}
+				slots, err := selectSetupForToken(token, cfg, func(piv.Slot) (bool, error) { return false, nil })
+				if version.Major >= 6 && !hardwarePQEnabled {
+					if err == nil || !strings.Contains(err.Error(), "make hardware") {
+						t.Fatalf("stock build accepted software PQ on firmware 6: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, sc := range slots {
+					if sc.pinPolicy != piv.PINPolicyNever || sc.PostQuantum != PostQuantumClassical && !sc.SkipTouch {
+						t.Fatalf("placement lost PIN or touch policy: %+v", slots)
+					}
+				}
+				plan, err := preflightSetup(version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, sc := range plan {
+					if sc.PINPolicy != piv.PINPolicyNever || sc.TouchPolicy != piv.TouchPolicyNever {
+						t.Fatalf("planned PIN or touch policy lost: %+v", plan)
+					}
+				}
+				wantHardware := hardwarePQCapable(version)
+				if !wantHardware {
+					if len(slots) != 1 {
+						t.Fatalf("expected one software identity: %+v", slots)
+					}
+					sc := slots[0]
+					if !sc.isSplit() || sc.Slot != tc.slot || sc.Name != "selected" || sc.Purpose != tc.purpose ||
+						sc.SignatureAlgorithm != tc.signature || sc.KEMCurve != tc.curve {
+						t.Fatalf("software identity changed: %+v", sc)
+					}
+					return
+				}
+				var pq, classical slotConfig
+				for _, sc := range slots {
+					if sc.PostQuantum == PostQuantumPQ {
+						pq = sc
+					} else if sc.PostQuantum == PostQuantumClassical {
+						classical = sc
+					}
+				}
+				if pq.Provider != "hardware" || pq.Name != "selected" || pq.Purpose != tc.purpose {
+					t.Fatalf("missing hardware PQ identity: %+v", slots)
+				}
+				if tc.purpose == PurposeSignature {
+					if pq.Slot != piv.SlotSignature {
+						t.Fatalf("fresh signing must prefer 9c: %+v", slots)
+					}
+				} else {
+					if pq.Slot != piv.SlotCardAuthentication {
+						t.Fatalf("KEM selected wrong non-retired slot: %+v", slots)
+					}
+				}
+				if len(slots) != 2 || classical.Provider != "hardware" || classical.Slot != tc.slot ||
+					classical.PairedSlot != pq.Slot || pq.PairedSlot != classical.Slot ||
+					classical.SignatureAlgorithm != tc.signature || pq.SignatureAlgorithm != tc.signature ||
+					classical.KEMCurve != tc.curve || pq.KEMCurve != tc.curve {
+					t.Fatalf("incorrect hardware pair: %+v", slots)
+				}
+			})
+		}
+	}
+}
+
+func TestAutomaticPQPlacementRespectsReservations(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		extraIdentity string
+		occupied      []uint32
+		want          piv.Slot
+	}{
+		{"configured 9c", "  - name: other\n    algorithm: ssh-classical\n    piv-slot: \"9c\"\n", nil, piv.SlotKeyManagement},
+		{"occupied 9c and 9d", "", []uint32{0x9c, 0x9d}, piv.SlotCardAuthentication},
+		{"occupied classical component", "", []uint32{0x9a}, piv.Slot{}},
+		{"retired fallback", "", []uint32{0x9c, 0x9d, 0x9e}, reconcileRetired(t, 0x95)},
+		{"occupied retired fallback", "", []uint32{0x9c, 0x9d, 0x9e, 0x95, 0x94}, reconcileRetired(t, 0x93)},
+		{"reserved retired fallback", "  - name: other\n    algorithm: ssh-classical\n    piv-slot: \"95\"\n", []uint32{0x9c, 0x9d, 0x9e}, reconcileRetired(t, 0x94)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enrollmentTestEnv(t)
+			yaml := "identities:\n  - name: selected\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n"
+			cfg := loadPlacementConfig(t, yaml+tc.extraIdentity)
+			occupied := make(map[uint32]bool)
+			for _, slot := range tc.occupied {
+				occupied[slot] = true
+			}
+			token := &enrollmentTestToken{serial: 3031, version: piv.Version{Major: 6}, infos: map[piv.Slot]piv.KeyInfo{}}
+			slots, err := selectSetupForToken(token, cfg, func(slot piv.Slot) (bool, error) { return occupied[slot.Key], nil })
+			if !hardwarePQEnabled || tc.want == (piv.Slot{}) {
+				if err == nil {
+					t.Fatalf("accepted unavailable hardware placement: %+v", slots)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var selected slotConfig
+			for _, sc := range slots {
+				if sc.Name == "selected" && !sc.componentOnly() {
+					selected = sc
+				}
+			}
+			if selected.Provider != "hardware" || selected.Slot != tc.want ||
+				occupied[selected.Slot.Key] || selected.PairedSlot != piv.SlotAuthentication {
+				t.Fatalf("used a reserved or unexpected PQ slot: %+v", slots)
+			}
+			if strings.Contains(tc.extraIdentity, `"9c"`) {
+				found := false
+				for _, sc := range slots {
+					found = found || sc.Name == "other" && sc.Slot == piv.SlotSignature && sc.Provider == "legacy"
+				}
+				if !found {
+					t.Fatalf("configured conventional slot was lost: %+v", slots)
+				}
+			}
+		})
+	}
+	t.Run("unreadable slot occupancy", func(t *testing.T) {
+		enrollmentTestEnv(t)
+		cfg := loadPlacementConfig(t, "identities:\n  - name: selected\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n")
+		token := &enrollmentTestToken{serial: 3037, version: piv.Version{Major: 6}, infos: map[piv.Slot]piv.KeyInfo{}}
+		slots, err := selectSetupForToken(token, cfg, func(piv.Slot) (bool, error) {
+			return false, errors.New("cannot determine slot occupancy")
+		})
+		if err == nil {
+			for _, sc := range slots {
+				if sc.Provider == "hardware" {
+					t.Fatalf("selected hardware without proving slots empty: %+v", slots)
+				}
+			}
+		}
+	})
+}
+
+func TestAutomaticPQMigratesSplitEnrollment(t *testing.T) {
+	enrollmentTestEnv(t)
+	token, _, inputs := enrollmentFixture(t, 3033)
+	token.version = piv.Version{Major: 6}
+	yaml := "identities:\n  - name: login\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n"
+	cfg := loadPlacementConfig(t, yaml)
+	publishTestEnrollment(t, token, token.serial, cfg.Slots, inputs[:1])
+	before := token.writes
+	occupied := func(slot piv.Slot) (bool, error) {
+		_, ok := token.infos[slot]
+		return ok, nil
+	}
+	for _, config := range []parsedConfig{cfg, {}} {
+		selected, err := selectSetupForToken(token, config, occupied)
+		if !hardwarePQEnabled {
+			if err == nil || !strings.Contains(err.Error(), "make hardware") {
+				t.Fatalf("stock setup accepted software enrollment: %+v, %v", selected, err)
+			}
+		} else {
+			if err != nil || len(selected) != 2 || hasSplitSlots(selected) {
+				t.Fatalf("setup did not select a hardware replacement: %+v, %v", selected, err)
+			}
+			planned, err := preflightSetup(token.version, selected, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := loadSetupState(token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := planSetupReconciliation(token, state.serial, planned, state.pins, state.store)
+			if err != nil || !plan.dropPQ[0x9a] || !plan.changes[0].replace || !plan.changes[0].generate {
+				t.Fatalf("replacement was not confirmed and dropped: %+v, %v", plan, err)
+			}
+		}
+		if _, err := resolveRuntimeSlots(token, config); err == nil || !strings.Contains(err.Error(), "-setup") {
+			t.Fatalf("runtime accepted software enrollment: %v", err)
+		}
+	}
+	offline, err := offlineRuntimeSlots(cfg)
+	if err != nil || !reflect.DeepEqual(offline, cfg.Slots) {
+		t.Fatalf("offline changed a software enrollment: %+v, %v", offline, err)
+	}
+	if token.writes != before {
+		t.Fatal("resolution changed card objects")
+	}
+}
+
+func TestAutomaticHybridUsesHardwarePins(t *testing.T) {
+	if !hardwarePQEnabled {
+		t.Skip("hardware provider is not enabled")
+	}
+	enrollmentTestEnv(t)
+	yaml := "identities:\n  - name: login\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n"
+	explicit := loadPlacementConfig(t, yaml+"    pq-slot: \"83\"\n")
+	base, _, store := reconcileSignFixture(t)
+	card := &setupObjectTestToken{reconcileTestToken: *base, objects: make(map[uint32][]byte)}
+	card.version = piv.Version{Major: 6}
+	public, err := store.Keys[0].publicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	composite := public.(*compositePublicKey)
+	classical := card.infos[piv.SlotAuthentication]
+	classical.TouchPolicy = piv.TouchPolicyNever
+	card.infos[piv.SlotAuthentication] = classical
+	pq, _ := piv.RetiredKeyManagementSlot(0x83)
+	card.infos[pq] = reconcileInfo(composite.pq, algorithmMLDSA44)
+	pins, err := makeEnrollmentPins(card, card.serial, explicit.Slots, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEnrollmentPins(card, nil, pins, false); err != nil {
+		t.Fatal(err)
+	}
+	before := maps.Clone(card.objects)
+	cfg := loadPlacementConfig(t, yaml)
+	selected, err := selectSetupForToken(card, cfg, func(piv.Slot) (bool, error) { return true, nil })
+	if err != nil || !reflect.DeepEqual(selected, explicit.Slots) {
+		t.Fatalf("setup changed pinned hardware pair: %+v, %v", selected, err)
+	}
+	online, err := resolveRuntimeSlots(card, cfg)
+	if err != nil || !reflect.DeepEqual(online, explicit.Slots) {
+		t.Fatalf("online ignored hardware pair pins: %+v, %v", online, err)
+	}
+	offline, err := offlineRuntimeSlots(cfg)
+	if err != nil || !reflect.DeepEqual(offline, cfg.Slots) {
+		t.Fatalf("offline ignored configured fallback: %+v, %v", offline, err)
+	}
+	changed := bytes.Clone(composite.classical.(ed25519.PublicKey))
+	changed[0]++
+	classical.PublicKey = ed25519.PublicKey(changed)
+	card.infos[piv.SlotAuthentication] = classical
+	if _, err := resolveRuntimeSlots(card, cfg); err == nil {
+		t.Fatal("accepted a hardware pair whose classical key no longer matches its pins")
+	}
+	if !reflect.DeepEqual(card.objects, before) {
+		t.Fatal("resolution changed card objects")
+	}
+}
+
+func TestVacantAutoPQSlot(t *testing.T) {
+	for _, tc := range []struct {
+		purpose SlotPurpose
+		first   piv.Slot
+	}{
+		{PurposeSignature, piv.SlotSignature},
+		{PurposeEncryption, piv.SlotKeyManagement},
+	} {
+		var reserved [256]bool
+		slot, err := vacantAutoPQSlot(tc.purpose, &reserved, func(piv.Slot) (bool, error) { return false, nil })
+		if err != nil || slot != tc.first {
+			t.Fatalf("first %s slot = %s, %v", tc.purpose, slot, err)
+		}
+	}
+
+	var reserved [256]bool
+	reserved[piv.SlotSignature.Key] = true
+	slot, err := vacantAutoPQSlot(PurposeSignature, &reserved, func(slot piv.Slot) (bool, error) {
+		if slot == piv.SlotSignature {
+			t.Fatal("probed a reserved slot")
+		}
+		return false, nil
+	})
+	if err != nil || slot != piv.SlotAuthentication {
+		t.Fatalf("selected reserved or unexpected slot: %s, %v", slot, err)
+	}
+
+	var blocked [256]bool
+	for _, slot := range []piv.Slot{piv.SlotSignature, piv.SlotAuthentication, piv.SlotKeyManagement, piv.SlotCardAuthentication} {
+		blocked[slot.Key] = true
+	}
+	failure := errors.New("unreadable retired slot")
+	_, err = vacantAutoPQSlot(PurposeSignature, &blocked, func(slot piv.Slot) (bool, error) {
+		if slot.Key != 0x95 {
+			t.Fatalf("unexpected first retired slot %s", slot)
+		}
+		return false, failure
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("lost occupancy error: %v", err)
+	}
+}
+
+func TestAutomaticPQRetiredCacheAndExhaustion(t *testing.T) {
+	if !hardwarePQEnabled {
+		t.Skip("hardware provider is not enabled")
+	}
+	cfg := loadPlacementConfig(t, "identities:\n  - name: sign\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n  - name: kem\n    algorithm: mlkem768x25519\n    piv-slot: \"9d\"\n")
+	token := &enrollmentTestToken{serial: 3039, version: piv.Version{Major: 6}}
+	probes := make(map[uint32]int)
+	slots, err := selectSetupForToken(token, cfg, func(slot piv.Slot) (bool, error) {
+		probes[slot.Key]++
+		return slot.Key == 0x9c || slot.Key == 0x9e || slot.Key == 0x95, nil
+	})
+	if err != nil || len(slots) != 4 || slots[1].Slot.Key != 0x94 || slots[3].Slot.Key != 0x93 {
+		t.Fatalf("automatic retired placements: %+v, %v", slots, err)
+	}
+	for _, key := range []uint32{0x9c, 0x9e, 0x95} {
+		if probes[key] != 1 {
+			t.Fatalf("occupied slot %02x probed %d times", key, probes[key])
+		}
+	}
+	_, err = selectSetupForToken(token, cfg, func(slot piv.Slot) (bool, error) {
+		return slot.Key != 0x9a && slot.Key != 0x9d, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "no free PQ slot") || !strings.Contains(err.Error(), "sign") {
+		t.Fatalf("exhausted card did not report an actionable error: %v", err)
+	}
+}
+
+func TestSavedAutoPQMatchesP384Profiles(t *testing.T) {
+	sign := newCompositeP384TestFixture(t).pub
+	kem, err := mlkem.NewDecapsulationKey768(bytes.Repeat([]byte{7}, mlkem.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	classical, err := ecdh.P384().NewPrivateKey(bytes.Repeat([]byte{8}, 48))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agreement, err := newKEMPublicKey(kem.EncapsulationKey(), classical.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		base slotConfig
+		wire []byte
+	}{
+		{slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, SignatureAlgorithm: KeyAlgoMLDSA87P384}, sign.Marshal()},
+		{slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, KEMCurve: "p384"}, agreement.Marshal()},
+	} {
+		pq := slotConfig{Slot: piv.SlotSignature, Purpose: tc.base.Purpose, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: tc.base.Slot}
+		pins := &enrollmentPins{Slots: []enrollmentSlot{{Public: tc.wire}}}
+		if got, err := savedAutoPQ(tc.base, []slotConfig{pq}, pins, nil); err != nil || got.Slot != pq.Slot {
+			t.Fatalf("saved P-384 profile not reused: %+v, %v", got, err)
+		}
+		wrong := tc.base
+		wrong.SignatureAlgorithm, wrong.KEMCurve = "", ""
+		if _, err := savedAutoPQ(wrong, []slotConfig{pq}, pins, nil); err == nil {
+			t.Fatal("accepted a saved P-384 pair for a different requested profile")
+		}
+	}
+}
+
 func TestNativeRequirementDoesNotNeedFIPSAttestation(t *testing.T) {
 	cfg := loadPlacementConfig(t, "identities:\n  - algorithm: ssh-classical\n    piv-slot: \"9a\"\n    requires: native-pq\n")
 	token := &profileTestToken{
@@ -289,7 +675,7 @@ func TestP384SetupOnOlderFirmwareDoesNotReadPins(t *testing.T) {
 	}
 }
 
-func TestHardwareTestConfigExtendsProfile(t *testing.T) {
+func TestHardwareTestConfigExtendsAutomaticProfile(t *testing.T) {
 	if !hardwarePQEnabled {
 		t.Skip("hardware provider is not enabled")
 	}
@@ -320,7 +706,7 @@ func TestHardwareTestConfigExtendsProfile(t *testing.T) {
 		})
 		merged = append(merged, selected...)
 		if err := checkSetupLayout(merged); err != nil {
-			t.Fatalf("FIPS=%v: hardware fixture conflicts with base profile: %v", fips, err)
+			t.Fatalf("FIPS=%v: hardware fixture conflicts with automatic profile: %v", fips, err)
 		}
 	}
 }

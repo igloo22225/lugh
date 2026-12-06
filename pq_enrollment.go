@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/go-piv/piv-go/v2/piv"
 )
@@ -107,11 +108,36 @@ func validateSplitEnrollment(index *pqIndex, serial uint32, slots []slotConfig, 
 // Public enrollment metadata is stored on the card. A pending marker prevents
 // runtime use while setup changes the identity or its sealed seed.
 type enrollmentPins struct {
-	Version int
-	Serial  uint32
-	Pending bool
-	Slots   []enrollmentSlot
-	Records []enrollmentRecord
+	Version            int
+	Serial             uint32
+	Pending            bool
+	Slots              []enrollmentSlot
+	Records            []enrollmentRecord
+	NativeReplacements []nativeReplacement
+}
+
+// A pending native pair is authorized for regeneration, never for reuse.
+type nativeReplacement struct {
+	PQ, Classical      uint8
+	Name               string
+	Purpose            SlotPurpose
+	KEMCurve           string
+	SignatureAlgorithm string
+	SkipTouch          bool
+	PINPolicy          piv.PINPolicy
+	TouchPolicy        piv.TouchPolicy
+}
+
+func (r nativeReplacement) configs() (classical, pq slotConfig) {
+	pqSlot, _ := lookupSlot(fmt.Sprintf("%x", r.PQ))
+	classicalSlot, _ := lookupSlot(fmt.Sprintf("%x", r.Classical))
+	pq = slotConfig{Slot: pqSlot, PairedSlot: classicalSlot, Name: r.Name, Purpose: r.Purpose,
+		Provider: "hardware", PostQuantum: PostQuantumPQ, KEMCurve: r.KEMCurve,
+		SignatureAlgorithm: r.SignatureAlgorithm, SkipTouch: r.SkipTouch, pinPolicy: r.PINPolicy, touchPolicy: r.TouchPolicy}
+	classical = slotConfig{Slot: classicalSlot, PairedSlot: pqSlot, Purpose: r.Purpose,
+		Provider: "hardware", PostQuantum: PostQuantumClassical, KEMCurve: r.KEMCurve,
+		SignatureAlgorithm: r.SignatureAlgorithm, pinPolicy: r.PINPolicy}
+	return classical, pq
 }
 
 type enrollmentSlot struct {
@@ -214,6 +240,22 @@ func checkSplitPins(p *enrollmentPins, index *pqIndex, slots []slotConfig) error
 
 func hasSplitSlots(slots []slotConfig) bool {
 	return slices.ContainsFunc(slots, func(sc slotConfig) bool { return sc.isSplit() })
+}
+
+func rejectSplitOnNative(v piv.Version, slots []slotConfig) error {
+	if !tokenSupportsNativePQ(v) || !hasSplitSlots(slots) {
+		return nil
+	}
+	var names []string
+	for _, sc := range slots {
+		if sc.isSplit() {
+			names = append(names, slotDisplayName(sc))
+		}
+	}
+	if !hardwarePQEnabled {
+		return fmt.Errorf("software PQ identities %s cannot be used: this YubiKey supports native hardware post-quantum keys; rebuild with make hardware and re-run yubikey-agent -setup", strings.Join(names, ", "))
+	}
+	return fmt.Errorf("software PQ identities %s cannot be used on firmware 6 or later; re-run yubikey-agent -setup with free slots or explicit pq-slot values", strings.Join(names, ", "))
 }
 
 // cardPQLayout contains public pins only. Private operations fetch their
@@ -447,6 +489,17 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 		if err != nil && !errors.Is(err, piv.ErrNotFound) {
 			return nil, err
 		}
+		if len(cfg.AutoPQ) != 0 {
+			slots, err = cfg.resolveAutoPQ(pins, nil, func(sc slotConfig, wire []byte) error {
+				return verifyAutoPQPin(yk, sc, wire)
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := rejectSplitOnNative(yk.Version(), slots); err != nil {
+			return nil, err
+		}
 		for _, sc := range cfg.Slots {
 			if sc.Purpose != PurposeSignature || !sc.isPaired() || sc.componentOnly() {
 				continue
@@ -458,7 +511,7 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 						normalizeSignatureAlgorithm(p.SignatureAlgorithm) == sc.SignatureAlgorithm
 				})
 				if i >= 0 {
-					if err := verifyNativePQPin(yk, sc, pins.Slots[i].Public); err != nil {
+					if err := verifyAutoPQPin(yk, sc, pins.Slots[i].Public); err != nil {
 						return nil, err
 					}
 					continue
@@ -485,6 +538,9 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 	if err == nil {
 		slots, err := p.configs()
 		if err != nil {
+			return nil, err
+		}
+		if err := rejectSplitOnNative(yk.Version(), slots); err != nil {
 			return nil, err
 		}
 		if hasSplitSlots(slots) || len(p.Records) != 0 {
@@ -529,20 +585,60 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 	if v == (piv.Version{Patch: 1}) {
 		return nil, errors.New("unresolved development firmware version 0.0.1")
 	}
-	if cfg.ExplicitSlots {
-		return cfg.Slots, nil
+	finish := func(slots []slotConfig, err error) ([]slotConfig, error) {
+		if err != nil {
+			return nil, err
+		}
+		if err := rejectSplitOnNative(v, slots); err != nil {
+			return nil, err
+		}
+		return slots, nil
+	}
+	if len(cfg.AutoPQ) == 0 && cfg.ExplicitSlots {
+		return finish(cfg.Slots, nil)
 	}
 	serial, err := yk.Serial()
 	if err != nil {
 		return nil, fmt.Errorf("reading token serial: %w", err)
 	}
+	if len(cfg.AutoPQ) != 0 {
+		pins, err := autoPQPins(yk, serial)
+		if err != nil {
+			return nil, err
+		}
+		if !hardwarePQCapable(v) {
+			slotOccupied = nil
+		}
+		slots, err := cfg.resolveAutoPQ(pins, slotOccupied, nil)
+		return finish(slots, err)
+	}
 	pins, err := readEnrollmentPinsForSetup(yk, serial, true)
+	if err == nil && len(pins.NativeReplacements) != 0 {
+		if !hardwarePQCapable(v) {
+			return nil, errHardwareBuildRequired
+		}
+		var slots []slotConfig
+		for _, replacement := range pins.NativeReplacements {
+			classical, pq := replacement.configs()
+			slots = append(slots, classical, pq)
+		}
+		return slots, nil
+	}
 	if err == nil && len(pins.Slots) != 0 {
 		slots, err := pins.configs()
 		if err != nil {
 			return nil, err
 		}
-		return slots, nil
+		if hardwarePQCapable(v) && hasSplitSlots(slots) {
+			cfg.Slots = slots
+			for i, sc := range slots {
+				if sc.isSplit() {
+					cfg.AutoPQ = append(cfg.AutoPQ, i)
+				}
+			}
+			slots, err = cfg.resolveAutoPQ(pins, slotOccupied, nil)
+		}
+		return finish(slots, err)
 	}
 	if err != nil && !errors.Is(err, piv.ErrNotFound) {
 		return nil, err
@@ -556,7 +652,7 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 	if pins != nil && pins.Pending {
 		// A pending marker without saved slots may only infer the normal
 		// signing profile. Recovery rejects other unselected seed objects.
-		return freshSigningSlots(v), nil
+		return finish(freshSigningSlots(v), nil)
 	}
 	if err := checkUnpinnedPQState(yk); err != nil {
 		return nil, err
@@ -572,7 +668,7 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 			}
 			return nil, errors.New("Authentication (9a) is occupied; use an explicit YAML config to add ssh-mldsa87-p384 in a free slot without changing the existing key")
 		}
-		return freshSigningSlots(v), nil
+		return finish(freshSigningSlots(v), nil)
 	}
 	occupied, err := slotOccupied(piv.SlotAuthentication)
 	if err != nil {
@@ -592,12 +688,15 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 			return nil, fmt.Errorf("slot %s is occupied; use explicit slot configuration instead of fresh inference", slot)
 		}
 	}
-	return freshSigningSlots(v), nil
+	return finish(freshSigningSlots(v), nil)
 }
 
 func freshSigningSlots(v piv.Version) []slotConfig {
 	if !supportsEd25519(v) {
 		return []slotConfig{{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: KeyAlgoMLDSA87P384}}
+	}
+	if hardwarePQCapable(v) {
+		return freshHardwareSigningSlots()
 	}
 	return defaultSplitSigningSlots()
 }

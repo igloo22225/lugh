@@ -124,26 +124,41 @@ func cardManifestSlotEnums(s enrollmentSlot) ([6]byte, error) {
 // normalizeCardManifestPins preserves the public bytes while applying the same
 // slot and algorithm normalization used by the runtime's enrollment parser.
 func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
-	if p == nil || p.Version != 1 || p.Serial == 0 || len(p.Slots) > cardManifestMaxSlots || len(p.Records) > cardManifestMaxSlots {
+	if p == nil || p.Version != 1 || p.Serial == 0 || len(p.Slots)+len(p.NativeReplacements) > cardManifestMaxSlots || len(p.Records) > cardManifestMaxSlots {
 		return nil, errors.New("invalid card enrollment metadata")
 	}
 	q := &enrollmentPins{Version: p.Version, Serial: p.Serial, Pending: p.Pending}
 	q.Slots = append(q.Slots, p.Slots...)
 	q.Records = append(q.Records, p.Records...)
+	q.NativeReplacements = append(q.NativeReplacements, p.NativeReplacements...)
+	if len(q.NativeReplacements) != 0 && !q.Pending {
+		return nil, errors.New("native replacements require a pending enrollment")
+	}
+	var slots []slotConfig
 	if len(q.Slots) == 0 {
 		if !q.Pending {
 			return nil, errors.New("empty card enrollment")
 		}
-		return q, nil
+	} else {
+		var err error
+		slots, err = q.configs()
+		if err != nil {
+			return nil, err
+		}
 	}
-	slots, err := q.configs()
-	if err != nil {
-		return nil, err
+	for _, replacement := range q.NativeReplacements {
+		classical, pq := replacement.configs()
+		if classical.Slot.Key == 0 || pq.Slot.Key == 0 || len(pq.Name) > cardManifestNameMax ||
+			!pq.validSignatureProfile(pq.SignatureAlgorithm) ||
+			!validPQPINPolicy(replacement.PINPolicy) || !validPQTouchPolicy(replacement.TouchPolicy) {
+			return nil, errors.New("invalid pending native pair")
+		}
+		slots = append(slots, classical, pq)
 	}
 	if err := checkSetupLayout(slots); err != nil {
 		return nil, err
 	}
-	for i, sc := range slots {
+	for i, sc := range slots[:len(q.Slots)] {
 		s := &q.Slots[i]
 		s.Slot, s.Pair = sc.Slot.Key, sc.PairedSlot.Key
 		s.KEMCurve, s.SignatureAlgorithm = sc.KEMCurve, sc.SignatureAlgorithm
@@ -222,7 +237,7 @@ func validateCardManifestPins(p *enrollmentPins) error {
 
 func cardManifestSamePins(a, b *enrollmentPins) bool {
 	if a == nil || b == nil || a.Version != b.Version || a.Serial != b.Serial || a.Pending != b.Pending ||
-		len(a.Slots) != len(b.Slots) || len(a.Records) != len(b.Records) {
+		len(a.Slots) != len(b.Slots) || len(a.Records) != len(b.Records) || !slices.Equal(a.NativeReplacements, b.NativeReplacements) {
 		return false
 	}
 	for i := range a.Slots {
@@ -308,7 +323,7 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	b.AddUint8(flags)
 	b.AddUint8(byte(count))
 	b.AddUint8(byte(len(blobs)))
-	b.AddUint8(byte(len(q.Slots)))
+	b.AddUint8(byte(len(q.Slots) + len(q.NativeReplacements)))
 	b.AddUint8(byte(len(q.Records)))
 	for _, blob := range blobs {
 		var descriptor uint16
@@ -321,17 +336,33 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 		digest := sha256.Sum256(blob.public)
 		b.AddBytes(digest[:])
 	}
-	for i, s := range q.Slots {
+	addSlot := func(s enrollmentSlot, ref byte) error {
 		e, err := cardManifestSlotEnums(s)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		b.AddUint8(byte(s.Slot))
 		b.AddUint8(byte(s.Pair))
 		b.AddBytes(e[:])
 		b.AddUint8(byte(len(s.Name)))
-		b.AddUint8(slotRefs[i])
+		b.AddUint8(ref)
 		b.AddBytes([]byte(s.Name))
+		return nil
+	}
+	for i, s := range q.Slots {
+		if err := addSlot(s, slotRefs[i]); err != nil {
+			return nil, nil, err
+		}
+	}
+	// In a pending manifest, a native PQ slot with no public reference
+	// reserves both slots for regeneration. The paired slot is implicit.
+	for _, replacement := range q.NativeReplacements {
+		_, pq := replacement.configs()
+		if err := addSlot(pinSlot(pq, nil), 0); err != nil {
+			return nil, nil, err
+		}
+		b.AddUint8(byte(replacement.PINPolicy))
+		b.AddUint8(byte(replacement.TouchPolicy))
 	}
 	for i, r := range q.Records {
 		b.AddUint8(r.Slot)
@@ -459,6 +490,18 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 		var name []byte
 		if !s.ReadBytes(&name, int(nameLength)) {
 			return nil, errTruncated
+		}
+		if m.pins.Pending && ref == 0 && provider == "hardware" && role == string(PostQuantumPQ) {
+			var pin, touch uint8
+			if !readCardManifestUint8s(&s, &pin, &touch) {
+				return nil, errTruncated
+			}
+			m.pins.NativeReplacements = append(m.pins.NativeReplacements, nativeReplacement{
+				PQ: slot, Classical: pair, Name: string(name), Purpose: SlotPurpose(purpose),
+				KEMCurve: curve, SignatureAlgorithm: algorithm, SkipTouch: skipTouch == 1,
+				PINPolicy: piv.PINPolicy(pin), TouchPolicy: piv.TouchPolicy(touch),
+			})
+			continue
 		}
 		m.pins.Slots = append(m.pins.Slots, enrollmentSlot{Slot: uint32(slot), Pair: uint32(pair), Purpose: SlotPurpose(purpose), Provider: provider, Role: PostQuantumRole(role), KEMCurve: curve, SignatureAlgorithm: algorithm, SkipTouch: skipTouch == 1, Name: string(name)})
 		m.slotRefs = append(m.slotRefs, ref)

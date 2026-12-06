@@ -24,5 +24,6 @@ identities:
     piv-slot: "9d"             # Key Management
 
   # Omit an identity to leave its slot unconfigured.
-  # Software PQ seeds are PIN-sealed on the YubiKey. With the experimental
-  # hardware build, add pq-slot in a free slot to select an on-card component.
+  # Before firmware 6, software PQ seeds are PIN-sealed on the YubiKey.
+  # On firmware 6+, use make hardware: setup places the PQ component on the
+  # YubiKey automatically, or choose its slot explicitly with pq-slot.

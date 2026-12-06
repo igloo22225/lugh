@@ -24,6 +24,13 @@ const (
 
 var errHardwareBuildRequired = errors.New("on-token PQ requires the optional hardware-enabled build")
 
+func freshHardwareSigningSlots() []slotConfig {
+	return []slotConfig{
+		{Slot: piv.SlotSignature, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: piv.SlotAuthentication},
+		{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumClassical, PairedSlot: piv.SlotSignature},
+	}
+}
+
 func hardwarePairedPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) {
 	if sc.componentOnly() {
 		sc.Slot, sc.PairedSlot = sc.PairedSlot, sc.Slot

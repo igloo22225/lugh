@@ -70,7 +70,13 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		replacements = replacements || change.replace
 		sc := change.slot
 		hardwarePQ = hardwarePQ || sc.isPaired()
-		if !cfg.ExplicitSlots && (change.generate || change.newPQ) && sc.Purpose == PurposeEncryption &&
+		migratingSplit := s.pins != nil && sc.isPaired() && slices.ContainsFunc(s.pins.Slots, func(old enrollmentSlot) bool {
+			return old.Provider == "split" && (old.Slot == sc.Slot.Key || old.Slot == sc.PairedSlot.Key)
+		})
+		resumingNative := s.pins != nil && sc.isPaired() && slices.ContainsFunc(s.pins.NativeReplacements, func(pair nativeReplacement) bool {
+			return uint32(pair.PQ) == sc.Slot.Key || uint32(pair.Classical) == sc.Slot.Key
+		})
+		if !cfg.ExplicitSlots && !migratingSplit && !resumingNative && (change.generate || change.newPQ) && sc.Purpose == PurposeEncryption &&
 			(sc.isSplit() || sc.isPaired()) {
 			return fmt.Errorf("generating KEM for %s requires the original or an explicit YAML configuration", slotDisplayName(sc.slotConfig))
 		}

@@ -212,6 +212,333 @@ func TestNativeSetupKeepsOnlyIntactPinnedPairs(t *testing.T) {
 	}
 }
 
+func nativeRetryApply(t *testing.T, card *recoveryTestToken, state setupState, plan setupReconciliation, stopAfter ...int) (*pqIndex, error) {
+	t.Helper()
+	return applySetupReconciliation(card, state, plan, func() []byte {
+		card.verified = true
+		return make([]byte, 24)
+	}, func(sc setupSlot) crypto.PublicKey {
+		if card.failGeneration || len(stopAfter) != 0 && card.generations == stopAfter[0] {
+			panic("generation interrupted")
+		}
+		card.generations++
+		seed := byte(0x40 + card.generations)
+		var public crypto.PublicKey
+		switch sc.Algorithm {
+		case piv.AlgorithmEd25519:
+			public = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize)).Public()
+		case algorithmMLDSA44:
+			key, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{seed}, mldsa.PrivateKeySize))
+			if err != nil {
+				t.Fatal(err)
+			}
+			public = key.PublicKey()
+		default:
+			t.Fatalf("unexpected native algorithm %v", sc.Algorithm)
+		}
+		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: public, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
+		return public
+	})
+}
+
+func nativeRetryKeptIdentity(card *recoveryTestToken) slotConfig {
+	x, y := elliptic.P256().ScalarBaseMult([]byte{1})
+	public := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
+	sc := slotConfig{Slot: piv.SlotKeyManagement, Name: "kept", Purpose: PurposeSignature, Provider: "legacy"}
+	card.infos[sc.Slot] = reconcileInfo(public, piv.AlgorithmEC256)
+	card.certs = map[piv.Slot]*x509.Certificate{sc.Slot: {Raw: []byte("kept certificate"), PublicKey: public}}
+	return sc
+}
+
+func TestNativeRetryAfterPartialGeneration(t *testing.T) {
+	card := newRecoveryTestToken()
+	card.version = piv.Version{Major: 6}
+	pair, err := (identityConfig{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9c"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, plan, err := recoveryTestPlan(t, card, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if got := recover(); got != "generation interrupted" {
+				t.Fatalf("expected interruption after one native key, got %v", got)
+			}
+		}()
+		_, _ = nativeRetryApply(t, card, state, plan, 1)
+	}()
+	if card.generations != 1 || card.infos[pair[0].Slot].PublicKey == nil {
+		t.Fatal("the first native component was not generated")
+	}
+	first := card.infos[pair[0].Slot].PublicKey
+	card.verified = false
+	marker, err := readEnrollmentPinsForSetup(card, card.serial, true)
+	if err != nil || !marker.Pending || len(marker.Slots) != 0 || len(marker.NativeReplacements) != 1 {
+		t.Fatalf("partial native setup did not retain its intent: %+v, %v", marker, err)
+	}
+	state, plan, err = recoveryTestPlan(t, card, pair)
+	if err != nil {
+		t.Fatalf("planning partial native retry: %v", err)
+	}
+	if _, err := nativeRetryApply(t, card, state, plan); err != nil {
+		t.Fatalf("resuming partial native setup: %v", err)
+	}
+	if card.generations != 3 || setupPublicEqual(first, card.infos[pair[0].Slot].PublicKey) ||
+		card.infos[pair[1].Slot].PublicKey == nil {
+		t.Fatal("partial native retry did not regenerate both halves")
+	}
+	card.verified = false
+	if _, err := resolveRuntimeSlots(card, parsedConfig{}); err != nil {
+		t.Fatalf("resumed native pair is unusable: %v", err)
+	}
+}
+
+func TestNativeRetryAfterFailedPublication(t *testing.T) {
+	card := newRecoveryTestToken()
+	card.version = piv.Version{Major: 6}
+	kept := nativeRetryKeptIdentity(card)
+	state, plan, err := recoveryTestPlan(t, card, []slotConfig{kept})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recoveryTestApply(t, card, state, plan, false); err != nil {
+		t.Fatal(err)
+	}
+	keptPublic := card.infos[kept.Slot].PublicKey
+	keptCert := bytes.Clone(card.certs[kept.Slot].Raw)
+	pair, err := (identityConfig{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9c"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.verified = false
+	state, plan, err = recoveryTestPlan(t, card, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeRetryApply(t, card, state, plan); err != nil {
+		t.Fatal(err)
+	}
+	oldClassical := card.infos[pair[0].Slot].PublicKey
+	oldPQ := card.infos[pair[1].Slot].PublicKey
+	replacement := slices.Clone(pair)
+	for i := range replacement {
+		replacement[i].pinPolicy = piv.PINPolicyAlways
+	}
+	card.verified = false
+	state, plan, err = recoveryTestPlan(t, card, replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generations := card.generations
+	card.failPublication = true
+	if _, err := nativeRetryApply(t, card, state, plan); err == nil {
+		t.Fatal("expected final publication to fail")
+	}
+	card.failPublication = false
+	card.verified = false
+	marker, err := readEnrollmentPinsForSetup(card, card.serial, true)
+	if err != nil || !marker.Pending || len(marker.Slots) != 1 || marker.Slots[0].Slot != kept.Slot.Key {
+		t.Fatalf("pending marker did not retain the authorized pair: %+v, %v", marker, err)
+	}
+	if _, err := resolveRuntimeSlots(card, parsedConfig{}); !errors.Is(err, errPendingEnrollment) {
+		t.Fatalf("runtime accepted an interrupted enrollment: %v", err)
+	}
+	configless, err := selectSetupForToken(card, parsedConfig{}, func(piv.Slot) (bool, error) { return false, nil })
+	if err != nil || len(configless) != 2 || configless[0].Slot != pair[0].Slot ||
+		configless[1].Slot != pair[1].Slot || configless[0].pinPolicy != piv.PINPolicyAlways ||
+		configless[1].pinPolicy != piv.PINPolicyAlways {
+		t.Fatalf("configless retry did not restore the pending pair and policy: %+v, %v", configless, err)
+	}
+	interruptedClassical := card.infos[pair[0].Slot].PublicKey
+	interruptedPQ := card.infos[pair[1].Slot].PublicKey
+	if card.generations != generations+2 || setupPublicEqual(interruptedClassical, oldClassical) || setupPublicEqual(interruptedPQ, oldPQ) {
+		t.Fatal("publication failure did not follow actual replacement of both halves")
+	}
+	card.writes = nil
+	generations = card.generations
+	selected, err := preflightSetup(card.version, pair, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected := [][]setupSlot{selected[:1], selected[1:]}
+	for _, config := range []identityConfig{
+		{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9e"},
+		{Algorithm: KeyAlgoMLDSA87P384, PIVSlot: "9a", PQSlot: "9c"},
+		{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9c", PQSlot: "9a"},
+	} {
+		slots, err := config.slots()
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rejected = append(rejected, attempt)
+	}
+	for _, attempt := range rejected {
+		if _, err := planSetupReconciliation(card, card.serial, attempt, marker, nil); err == nil {
+			t.Fatal("partial or wrong pending pair was accepted")
+		}
+	}
+	unrelated, err := (identityConfig{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "82", PQSlot: "9e"}).slots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.infos[unrelated[1].Slot] = reconcileInfo(interruptedPQ, algorithmMLDSA44)
+	unrelatedSelected, err := preflightSetup(card.version, unrelated, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planSetupReconciliation(card, card.serial, append(slices.Clone(selected), unrelatedSelected...), marker, nil); err == nil {
+		t.Fatal("pending intent authorized an unrelated unpinned PQ key")
+	}
+	delete(card.infos, unrelated[1].Slot)
+	if len(card.writes) != 0 || card.generations != generations {
+		t.Fatal("rejected selections mutated the card")
+	}
+
+	cfg := loadPlacementConfig(t, "identities:\n  - name: retry\n    algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n")
+	occupied := func(slot piv.Slot) (bool, error) {
+		_, ok := card.infos[slot]
+		return ok, nil
+	}
+	resolved, err := selectSetupForToken(card, cfg, occupied)
+	if err != nil || len(resolved) != 2 || resolved[0].Slot != pair[0].Slot || resolved[1].Slot != pair[1].Slot {
+		t.Fatalf("automatic retry did not reuse the authorized pair: %+v, %v", resolved, err)
+	}
+	state, err = loadSetupState(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err = preflightSetup(card.version, resolved, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range selected {
+		selected[i].keepPolicy = true
+	}
+	plan, err = planSetupReconciliation(card, card.serial, selected, state.pins, state.store)
+	if err != nil {
+		t.Fatalf("planning native retry: %v", err)
+	}
+	if err := preparePendingSetupRecovery(card, state, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightSetupPQRecords(card, state.store, plan, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeRetryApply(t, card, state, plan); err != nil {
+		t.Fatalf("resuming native enrollment: %v", err)
+	}
+	if card.generations != generations+2 || setupPublicEqual(card.infos[pair[0].Slot].PublicKey, interruptedClassical) ||
+		setupPublicEqual(card.infos[pair[1].Slot].PublicKey, interruptedPQ) {
+		t.Fatal("retry did not regenerate both halves")
+	}
+	for _, sc := range resolved {
+		if info := card.infos[sc.Slot]; info.PINPolicy != piv.PINPolicyOnce {
+			t.Fatalf("retry reused the interrupted PIN policy in %s: %v", sc.Slot, info.PINPolicy)
+		}
+	}
+	if !setupPublicEqual(card.infos[kept.Slot].PublicKey, keptPublic) || !bytes.Equal(card.certs[kept.Slot].Raw, keptCert) {
+		t.Fatal("retry changed the unrelated identity")
+	}
+	card.verified = false
+	pins, err := readEnrollmentPins(card, card.serial)
+	if err != nil || pins.Pending || len(pins.NativeReplacements) != 0 {
+		t.Fatalf("retry did not publish the completed enrollment: %+v, %v", pins, err)
+	}
+	if _, err := resolveRuntimeSlots(card, cfg); err != nil {
+		t.Fatalf("completed native enrollment is unusable: %v", err)
+	}
+}
+
+func TestNativeRetryAfterSplitCertificateRemoval(t *testing.T) {
+	for _, mode := range []string{"valid old seed", "corrupted old seed", "unowned hybrid"} {
+		t.Run(mode, func(t *testing.T) {
+			card := newRecoveryTestToken()
+			split := defaultSplitSigningSlots()[0]
+			state, plan, err := recoveryTestPlan(t, card, []slotConfig{split})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := recoveryTestApply(t, card, state, plan, true); err != nil {
+				t.Fatal(err)
+			}
+			pair, err := (identityConfig{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9c"}).slots()
+			if err != nil {
+				t.Fatal(err)
+			}
+			card.version = piv.Version{Major: 6}
+			card.verified = false
+			state, plan, err = recoveryTestPlan(t, card, pair)
+			if err != nil {
+				t.Fatal(err)
+			}
+			card.failGeneration = true
+			func() {
+				defer func() {
+					if got := recover(); got != "generation interrupted" {
+						t.Fatalf("expected interruption after certificate removal, got %v", got)
+					}
+				}()
+				_, _ = nativeRetryApply(t, card, state, plan)
+			}()
+			card.failGeneration = false
+			if _, err := card.Certificate(split.Slot); !errors.Is(err, piv.ErrNotFound) {
+				t.Fatalf("old certificate was not removed: %v", err)
+			}
+			tag := cardPQDataTag(byte(split.Slot.Key))
+			obj, err := readCardPQObject(card, byte(split.Slot.Key))
+			if err != nil || !obj.ownsHybrid() {
+				t.Fatalf("missing owned old hybrid: %v", err)
+			}
+			if mode == "corrupted old seed" {
+				ciphertext := obj.entries[obj.hybrid].value
+				offset := bytes.Index(card.objects[tag], ciphertext)
+				if offset < 0 {
+					t.Fatal("old ciphertext not found")
+				}
+				card.objects[tag][offset+len(ciphertext)-1]++
+			}
+			if mode == "unowned hybrid" {
+				external := append([]byte(cardPQDataMagic), obj.binding...)
+				card.objects[tag] = append(external, obj.entries[obj.hybrid].raw...)
+			}
+			clearCardPQObject(obj)
+			card.verified = false
+			card.writes = nil
+			generations := card.generations
+			state, plan, err = recoveryTestPlan(t, card, pair)
+			if mode == "unowned hybrid" {
+				if err == nil || len(card.writes) != 0 || card.generations != generations {
+					t.Fatalf("unowned hybrid was not protected: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("planning recovery after certificate removal: %v", err)
+			}
+			_, err = nativeRetryApply(t, card, state, plan)
+			if mode == "corrupted old seed" {
+				if err == nil || len(card.writes) != 0 || card.generations != generations {
+					t.Fatalf("corrupted old hybrid was replaced: %v", err)
+				}
+				return
+			}
+			if err != nil || card.generations != generations+2 {
+				t.Fatalf("native migration did not resume: %v", err)
+			}
+			card.verified = false
+			if _, err := resolveRuntimeSlots(card, parsedConfig{}); err != nil {
+				t.Fatalf("resumed native migration is unusable: %v", err)
+			}
+		})
+	}
+}
+
 func TestMovingNativePQSlotFailsClosedAndRollbackWorks(t *testing.T) {
 	card, original := enrolledHardwareSigningPair(t)
 	manifest := bytes.Clone(card.objects[cardManifestObject])
@@ -326,12 +653,10 @@ func TestHardwareAdapterUsesFrozenWire(t *testing.T) {
 		enrollmentTestToken: enrollmentTestToken{serial: 12345678, version: piv.Version{Major: 6}, infos: make(map[piv.Slot]piv.KeyInfo)},
 		private:             make(map[piv.Slot]crypto.PrivateKey),
 	}
-	slots := []slotConfig{
-		{Slot: piv.SlotSignature, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: piv.SlotAuthentication},
-		{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "hardware", PostQuantum: PostQuantumClassical, PairedSlot: piv.SlotSignature},
-		{Slot: piv.SlotCardAuthentication, PairedSlot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "hardware", PostQuantum: PostQuantumPQ},
-		{Slot: piv.SlotKeyManagement, PairedSlot: piv.SlotCardAuthentication, Purpose: PurposeEncryption, Provider: "hardware", PostQuantum: PostQuantumClassical},
-	}
+	slots := append(freshHardwareSigningSlots(),
+		slotConfig{Slot: piv.SlotCardAuthentication, PairedSlot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "hardware", PostQuantum: PostQuantumPQ},
+		slotConfig{Slot: piv.SlotKeyManagement, PairedSlot: piv.SlotCardAuthentication, Purpose: PurposeEncryption, Provider: "hardware", PostQuantum: PostQuantumClassical},
+	)
 	for _, sc := range slots {
 		pin := piv.PINPolicyAlways
 		if sc.Purpose == PurposeSignature {
@@ -530,6 +855,134 @@ func TestNativeP384Pairs(t *testing.T) {
 		if err != nil || keys[0].Type() != KeyAlgoMLKEM768P384 || sig.Format != KeyAlgoMLKEM768P384 || !bytes.Equal(sig.Blob, want) {
 			t.Fatalf("native P-384 reply differs from the existing wire format: %v", err)
 		}
+	}
+}
+
+func TestAutomaticNativeP384PairsSurviveEnrollment(t *testing.T) {
+	cfg := loadPlacementConfig(t, "identities:\n  - name: sign\n    algorithm: ssh-mldsa87-p384\n    piv-slot: \"9a\"\n  - name: kem\n    algorithm: mlkem768p384\n    piv-slot: \"9d\"\n")
+	card := &fixtureHardwareToken{
+		enrollmentTestToken: enrollmentTestToken{serial: 3042, version: piv.Version{Major: 6}, infos: make(map[piv.Slot]piv.KeyInfo)},
+	}
+	slots, err := selectSetupForToken(card, cfg, func(piv.Slot) (bool, error) { return false, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadSetupState(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planSetupReconciliation(card, state.serial, planned, state.pins, state.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := newCompositeP384TestFixture(t)
+	kem, err := mlkem.NewDecapsulationKey768(bytes.Repeat([]byte{0x42}, mlkem.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	classical, err := ecdh.P384().NewPrivateKey(bytes.Repeat([]byte{0x51}, 48))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y := elliptic.Unmarshal(elliptic.P384(), classical.PublicKey().Bytes())
+	kemPublic := &ecdsa.PublicKey{Curve: elliptic.P384(), X: x, Y: y}
+	_, err = applySetupReconciliation(card, state, plan, func() []byte { return nil }, func(sc setupSlot) crypto.PublicKey {
+		var pub crypto.PublicKey
+		switch {
+		case sc.Algorithm == algorithmMLDSA87:
+			pub = sign.pq.PublicKey()
+		case sc.Algorithm == algorithmMLKEM768:
+			pub = kem.EncapsulationKey()
+		case sc.Purpose == PurposeSignature:
+			pub = sign.card.Public()
+		default:
+			pub = kemPublic
+		}
+		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
+		return pub
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolveRuntimeSlots(card, cfg)
+	if err != nil || !slices.Equal(resolved, slots) {
+		t.Fatalf("automatic P-384 pairs did not survive enrollment: %+v, %v", resolved, err)
+	}
+}
+
+func TestNativeSetupReplacesSoftwareEnrollment(t *testing.T) {
+	oldCard, _, inputs := enrollmentFixture(t, 3043)
+	card := &setupObjectTestToken{
+		reconcileTestToken: reconcileTestToken{
+			serial: oldCard.serial, version: piv.Version{Major: 6},
+			infos: map[piv.Slot]piv.KeyInfo{piv.SlotAuthentication: oldCard.infos[piv.SlotAuthentication]},
+		},
+		objects: make(map[uint32][]byte),
+	}
+	publishTestEnrollment(t, card, card.serial, defaultSplitSigningSlots(), inputs[:1])
+	occupied := func(slot piv.Slot) (bool, error) {
+		_, ok := card.infos[slot]
+		return ok, nil
+	}
+	slots, err := selectSetupForToken(card, parsedConfig{}, occupied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := preflightSetup(card.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range selected {
+		selected[i].keepPolicy = true
+	}
+	state, err := loadSetupState(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planSetupReconciliation(card, card.serial, selected, state.pins, state.store)
+	if err != nil || !plan.changes[0].replace || !plan.dropPQ[0x9a] {
+		t.Fatalf("software replacement was not planned: %+v, %v", plan, err)
+	}
+	if plan.changes[0].slot.TouchPolicy != piv.TouchPolicyNever {
+		t.Fatal("migration retained the old split touch policy on the classical component")
+	}
+	if err := preflightSetupPQRecords(card, state.store, plan, true); err != nil {
+		t.Fatal(err)
+	}
+	pq, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{0x52}, mldsa.PrivateKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	classical := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x53}, ed25519.SeedSize)).Public()
+	store, err := applySetupReconciliation(card, state, plan, func() []byte { return make([]byte, 24) }, func(sc setupSlot) crypto.PublicKey {
+		pub := classical
+		if sc.PostQuantum == PostQuantumPQ {
+			pub = pq.PublicKey()
+		}
+		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
+		return pub
+	})
+	if err != nil || store != nil {
+		t.Fatalf("software record was not removed: %+v, %v", store, err)
+	}
+	if _, err := card.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
+		t.Fatalf("old hybrid certificate remained: %v", err)
+	}
+	obj, err := readCardPQObject(card, byte(piv.SlotAuthentication.Key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clearCardPQObject(obj)
+	if obj.ownsHybrid() {
+		t.Fatal("old software PQ seed remained")
+	}
+	resolved, err := resolveRuntimeSlots(card, parsedConfig{})
+	if err != nil || !slices.Equal(resolved, slots) || hasSplitSlots(resolved) {
+		t.Fatalf("replacement did not bind as a hardware pair: %+v, %v", resolved, err)
 	}
 }
 

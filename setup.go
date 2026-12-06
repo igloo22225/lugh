@@ -139,6 +139,9 @@ func preflightSetup(version piv.Version, slots []slotConfig, touch piv.TouchPoli
 	if version == (piv.Version{Patch: 1}) {
 		return nil, errors.New("unresolved development firmware version 0.0.1")
 	}
+	if err := rejectSplitOnNative(version, slots); err != nil {
+		return nil, err
+	}
 	if pin == 0 {
 		pin = piv.PINPolicyOnce
 	}
@@ -377,11 +380,7 @@ func printSetupProviderWarnings(out io.Writer, version piv.Version, slots []slot
 	softwarePQ := hasSplitSlots(slots)
 	if hardwarePQEnabled && onTokenPQ {
 		fmt.Fprintln(out, "\n🧪 "+experimentalHardwarePQ)
-		if softwarePQ {
-			fmt.Fprintln(out, "🔐 Hardware-backed identities do their post-quantum work on the YubiKey.")
-		} else {
-			fmt.Fprintln(out, "🔐 The PQ private operations run on the YubiKey.")
-		}
+		fmt.Fprintln(out, "🔐 The PQ private operations run on the YubiKey.")
 	}
 	if softwarePQ {
 		fmt.Fprintln(out, "\n⚠️  Post-quantum protection runs on this computer for these identities:")

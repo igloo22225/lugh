@@ -1,7 +1,8 @@
-# Works with both make and make hardware. On a compatible firmware 6+
-# development YubiKey, make hardware can place PQ components on the YubiKey.
-# Uncomment pq-slot after checking that the selected slots are free.
-# Review the setup diff before approving changes.
+# Works with both make and make hardware on firmware below 6. On firmware 6+,
+# use make hardware: setup places the PQ halves on the YubiKey or reports an
+# error. Review the setup diff before approving changes.
+# Automatic placement prefers standard slots, then unused retired slots 95–82.
+# To choose a specific PQ slot, uncomment pq-slot after checking it is free.
 attestation: false
 
 identities:

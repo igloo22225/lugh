@@ -16,6 +16,7 @@ import (
 	"maps"
 	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -97,7 +98,16 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 	for _, v := range []piv.Version{{Major: 5, Minor: 7}, {Major: 6}} {
 		token.version = v
 		slots, err := selectSlots()
+		if v.Major >= 6 && !hardwarePQEnabled {
+			if err == nil || !strings.Contains(err.Error(), "make hardware") {
+				t.Fatalf("stock fresh setup accepted software PQ on firmware 6: %v", err)
+			}
+			continue
+		}
 		want := defaultSplitSigningSlots()
+		if v.Major == 6 && hardwarePQEnabled {
+			want = freshHardwareSigningSlots()
+		}
 		if err != nil || !reflect.DeepEqual(slots, want) {
 			t.Fatalf("fresh selection %v: %+v, %v", v, slots, err)
 		}
@@ -378,17 +388,38 @@ func TestUnpinnedNativeSigningIsNotAdopted(t *testing.T) {
 	hybrid := pub.(*compositePublicKey)
 	token.infos[piv.SlotSignature] = piv.KeyInfo{PublicKey: hybrid.pq, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}
 	token.infos[piv.SlotAuthentication] = piv.KeyInfo{PublicKey: hybrid.classical, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyNever}
-	pair, err := (identityConfig{Algorithm: KeyAlgoMLDSA44ED25519, PIVSlot: "9a", PQSlot: "9c"}).slots()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, cfg := range []parsedConfig{{}, {Slots: pair, ExplicitSlots: true}} {
+	for _, cfg := range []parsedConfig{{}, {Slots: freshHardwareSigningSlots(), ExplicitSlots: true}} {
 		if _, err := resolveRuntimeSlots(token, cfg); err == nil {
 			t.Fatal("unpinned native signing or its classical component was served")
 		}
 	}
 	if token.writes != 0 {
 		t.Fatal("probing older signing keys changed the card")
+	}
+}
+
+func TestNativeFirmwareRejectsSplitSetupAndRuntime(t *testing.T) {
+	slots := defaultSplitSlots()
+	slots[0].Name = "login"
+	cfg := parsedConfig{ExplicitSlots: true, Slots: slots}
+	token := &enrollmentTestToken{serial: 3040, version: piv.Version{Major: 6}}
+	check := func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "login") || !strings.Contains(err.Error(), "kem") || !strings.Contains(err.Error(), "-setup") {
+			t.Fatalf("missing identity names or setup instruction: %v", err)
+		}
+		if !hardwarePQEnabled && !strings.Contains(err.Error(), "make hardware") {
+			t.Fatalf("missing hardware build instruction: %v", err)
+		}
+	}
+	_, err := selectSetupForToken(token, cfg, nil)
+	check(err)
+	_, err = preflightSetup(token.version, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce)
+	check(err)
+	_, err = resolveRuntimeSlots(token, cfg)
+	check(err)
+	if _, err := preflightSetup(piv.Version{Major: 5, Minor: 7}, slots, piv.TouchPolicyAlways, piv.PINPolicyOnce); err != nil {
+		t.Fatalf("older firmware software setup changed: %v", err)
 	}
 }
 

@@ -20,6 +20,8 @@ const (
 
 var errHardwareBuildRequired = errors.New("on-token PQ requires the optional hardware-enabled build")
 
+func freshHardwareSigningSlots() []slotConfig { return nil }
+
 func hardwarePairedPublicKey(runtimeToken, slotConfig) (ssh.PublicKey, error) {
 	return nil, errHardwareBuildRequired
 }

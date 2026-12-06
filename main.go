@@ -229,13 +229,13 @@ func main() {
 		defer yk.Close()
 		conditional := cfg.conditional != nil
 		selected := cfg.Slots
-		if conditional || !visited["slot"] {
+		if conditional || !visited["slot"] || len(cfg.AutoPQ) != 0 {
 			resolved, err := selectSetupSlots(yk, cfg)
 			if err != nil {
 				log.Fatal(err)
 			}
 			if cfg.ExplicitSlots {
-				cfg.Slots = resolved
+				cfg.Slots, cfg.AutoPQ = resolved, nil
 			}
 			selected = resolved
 		}

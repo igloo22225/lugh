@@ -347,6 +347,16 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 	pending := len(plan.slots) != 0 && (hasHardwareWrites || storeChanged)
 	if pending {
 		marker := enrollmentPins{Version: 1, Serial: s.serial, Pending: true}
+		for _, change := range plan.changes {
+			sc := change.slot
+			if change.generate && sc.isPaired() && !sc.componentOnly() {
+				marker.NativeReplacements = append(marker.NativeReplacements, nativeReplacement{
+					PQ: byte(sc.Slot.Key), Classical: byte(sc.PairedSlot.Key), Name: sc.Name, Purpose: sc.Purpose,
+					KEMCurve: sc.KEMCurve, SignatureAlgorithm: sc.SignatureAlgorithm, SkipTouch: sc.SkipTouch,
+					PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy,
+				})
+			}
+		}
 		if s.pins != nil {
 			if len(s.pins.Slots) != 0 {
 				oldSlots, err := s.pins.configs()

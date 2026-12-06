@@ -294,6 +294,33 @@ func pinnedHardwarePair(oldSlots []slotConfig, sc slotConfig) bool {
 	return false
 }
 
+func matchesNativeReplacement(r nativeReplacement, sc slotConfig) bool {
+	if sc.Provider != "hardware" || sc.Purpose != r.Purpose ||
+		normalizeKEMCurve(sc.KEMCurve) != normalizeKEMCurve(r.KEMCurve) ||
+		normalizeSignatureAlgorithm(sc.SignatureAlgorithm) != normalizeSignatureAlgorithm(r.SignatureAlgorithm) {
+		return false
+	}
+	switch sc.PostQuantum {
+	case PostQuantumPQ:
+		return sc.Slot.Key == uint32(r.PQ) && sc.PairedSlot.Key == uint32(r.Classical)
+	case PostQuantumClassical:
+		return sc.Slot.Key == uint32(r.Classical) && sc.PairedSlot.Key == uint32(r.PQ)
+	default:
+		return false
+	}
+}
+
+func pendingNativeReplacement(pins *enrollmentPins, sc slotConfig) bool {
+	if pins != nil && pins.Pending {
+		for _, r := range pins.NativeReplacements {
+			if matchesNativeReplacement(r, sc) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func pendingOwnedPQSeed(yk runtimeToken, states map[uint32]setupCardSlot, slot byte) (bool, error) {
 	card, ok := yk.(pqObjectReader)
 	if !ok {
@@ -323,7 +350,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 		selectedIDs[id] = true
 		selectedPhysical[uint32(id)] = true
 	}
-	if old != nil && old.Pending && len(old.Slots) == 0 && len(old.Records) == 0 {
+	if old != nil && old.Pending && len(old.Slots) == 0 && len(old.Records) == 0 && len(old.NativeReplacements) == 0 {
 		if old.Serial != serial || old.Version != 1 {
 			return plan, errors.New("invalid pending public enrollment pins")
 		}
@@ -346,6 +373,22 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 		}
 		if err := checkSetupLayout(oldSlots); err != nil {
 			return plan, fmt.Errorf("invalid pinned layout: %w", err)
+		}
+	}
+	if pending && old != nil {
+		for _, r := range old.NativeReplacements {
+			var pqMatch, classicalMatch bool
+			for _, s := range selected {
+				switch s.PostQuantum {
+				case PostQuantumPQ:
+					pqMatch = pqMatch || matchesNativeReplacement(r, s.slotConfig)
+				case PostQuantumClassical:
+					classicalMatch = classicalMatch || matchesNativeReplacement(r, s.slotConfig)
+				}
+			}
+			if !pqMatch || !classicalMatch {
+				return plan, fmt.Errorf("interrupted native pair %02x/%02x requires both original slots and the same purpose and algorithm", r.Classical, r.PQ)
+			}
 		}
 	}
 	// Moving one half would leave the old pair pinned but incomplete. Fail
@@ -536,7 +579,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 					previous.Slot == s.Slot && previous.PairedSlot == s.PairedSlot &&
 					previous.PostQuantum == PostQuantumPQ)
 			}
-			if !current {
+			if !current && !pendingNativeReplacement(old, s.slotConfig) {
 				return plan, fmt.Errorf("slot %s contains an older or unpinned PQ key; use a free slot for a new enrollment", s.Slot)
 			}
 		}
@@ -626,7 +669,8 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 		if state.info.Algorithm != 0 && state.info.Algorithm != algorithm {
 			compatibleAlgorithm = false
 		}
-		if s.keepPolicy && (s.isSplit() || s.isPaired()) && !changedBinding[s.Slot.Key] && state.knownPolicy {
+		migratingSplit := record != nil && s.isPaired() && tokenSupportsNativePQ(yk.Version())
+		if s.keepPolicy && !migratingSplit && !pendingNativeReplacement(old, s.slotConfig) && (s.isSplit() || s.isPaired()) && !changedBinding[s.Slot.Key] && state.knownPolicy {
 			change.slot.PINPolicy = state.info.PINPolicy
 			change.slot.TouchPolicy = state.info.TouchPolicy
 		}
@@ -641,6 +685,9 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			roleChanged = signing != (s.Purpose == PurposeSignature)
 		}
 		if roleChanged {
+			compatible = false
+		}
+		if migratingSplit {
 			compatible = false
 		}
 		compatibleRecord := false
@@ -678,7 +725,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			canKeep = canKeep && (compatibleRecord || change.adopt != nil || pendingSeed)
 			change.newPQ = !compatibleRecord && change.adopt == nil
 		} else if s.isPaired() {
-			canKeep = canKeep && pinnedHardwarePair(oldSlots, s.slotConfig) && !changedBinding[s.PairedSlot.Key]
+			canKeep = canKeep && !pendingNativeReplacement(old, s.slotConfig) && pinnedHardwarePair(oldSlots, s.slotConfig) && !changedBinding[s.PairedSlot.Key]
 		}
 		if canKeep {
 			change.public = state.info.PublicKey
@@ -689,6 +736,8 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 				switch {
 				case changedBinding[s.Slot.Key]:
 					change.reason = "the card no longer matches the saved public key or its policy"
+				case migratingSplit:
+					change.reason = "the software PQ identity must be replaced with an on-card pair"
 				case roleChanged:
 					change.reason = "the slot changes between signing and key agreement"
 				case !state.knownPolicy:
@@ -752,7 +801,7 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 			}
 			if obj != nil {
 				hasHybrid := obj.hybrid >= 0 && record == nil &&
-					!(pending && obj.ownsHybrid() && change.previous != nil) &&
+					!(pending && obj.ownsHybrid() && (change.previous != nil || pendingNativeReplacement(old, change.slot.slotConfig))) &&
 					state.occupied && state.info.PublicKey != nil
 				clearCardPQObject(obj)
 				if hasHybrid {
@@ -765,6 +814,9 @@ func planSetupReconciliation(yk runtimeToken, serial uint32, selected []setupSlo
 		}
 	}
 	if err := checkSetupLayout(plan.slots); err != nil {
+		return plan, err
+	}
+	if err := rejectSplitOnNative(yk.Version(), plan.slots); err != nil {
 		return plan, err
 	}
 	return plan, nil

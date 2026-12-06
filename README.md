@@ -108,7 +108,7 @@ Both your SSH client and the server need to support the key type.
 
 Use `yubikey-agent -dump` to print public keys again later. Setup never turns an existing standalone key into a hybrid; it generates fresh keys and asks for confirmation before replacing an occupied slot.
 
-There are two ways to run the post-quantum half: in software, which works with any supported YubiKey, and on the YubiKey itself, which needs beta hardware.
+There are two ways to run the post-quantum half: in software on firmware before 6, and on the YubiKey itself on firmware 6 and later (beta hardware).
 
 ### Software mode
 
@@ -124,11 +124,13 @@ Everything the agent needs is stored on the YubiKey, so to use it on another mac
 make hardware
 ```
 
-This build also applies [beta-piv.patch](contrib/piv-object-overlay/beta-piv.patch) to the temporary `piv-go` copy (it needs Git). It can keep the post-quantum key on the YubiKey, so it can't be copied. This needs compatible development YubiKeys with firmware 6 or later, which are not generally available. Test it with `go run ./contrib/piv-object-overlay -hardware test ./...`.
+This build also applies [beta-piv.patch](contrib/piv-object-overlay/beta-piv.patch) to the temporary `piv-go` copy (it needs Git) and keeps the post-quantum key on the YubiKey, so it can't be copied. It only does that on compatible development YubiKeys with firmware 6 or later, which are not generally available. Test it with `go run ./contrib/piv-object-overlay -hardware test ./...`.
 
-The hardware build also supports software-backed identities. To place a post-quantum component on a compatible YubiKey, specify a second slot with `pq-slot` in the config. See [config_example_hardware.yaml](config_example_hardware.yaml).
+Moving from software to hardware mode should feel like a hardware upgrade. The commands, config files, and socket names are the same. On firmware 6 and later, neither the hardware nor stock build creates or serves software-backed post-quantum identities: stock builds direct you to rebuild with `make hardware`, and existing software enrollments on firmware 6+ must be replaced with `-setup` (yielding a new public key). On a fresh firmware 6 YubiKey, `-setup` puts ML-DSA-44 in the Signature slot (`9c`) and Ed25519 in Authentication (`9a`), still one identity on the base socket.
 
-If software setup is interrupted, rerun it with the same configuration (or without a config if you started that way).
+With a config, setup automatically places the post-quantum half of hybrid identities in a free standard slot, or an unused retired slot (`95` down to `82`) if all standard slots are occupied, and fails instead of falling back to software. Set `pq-slot` on an identity to choose a specific slot. See [config_example_hardware.yaml](config_example_hardware.yaml).
+
+If setup is interrupted, rerun it with the same configuration (or without a config if you started that way). An interrupted hardware pair is regenerated in the same slots before it is published.
 
 Some development YubiKeys report firmware version `0.0.1`. Only the `make hardware` build can resolve the real version, so use that binary with them.
 
@@ -182,7 +184,7 @@ Each identity gets its own socket: with `-l /opt/homebrew/var/run/yubikey-agent`
 
 Setup saves the layout on the YubiKey, so the agent works without the config file after that. To add identities, rerun `yubikey-agent -setup -config ...`: it shows what will change, keeps existing enrolled identities that match the config, and keeps everything not in the config. If a key really has to be replaced, it says so and asks you to type a confirmation. Check your SSH authorized keys and anything encrypted to that key first.
 
-Default setup leaves the retired slots alone, since age-plugin-yubikey uses them.
+Default setup leaves the retired slots alone, since age-plugin-yubikey uses them. Automatic hardware PQ placement prefers standard slots and only uses unused retired slots (from `95` down to `82`) when no standard slot is free.
 
 The old `keyslots` config format is no longer accepted. Use `identities` with supported algorithms instead.
 

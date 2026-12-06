@@ -100,6 +100,7 @@ type identityConfig struct {
 
 type parsedConfig struct {
 	Slots         []slotConfig
+	AutoPQ        []int // Indices in Slots eligible for automatic on-token placement.
 	Attestation   bool
 	ExplicitSlots bool
 	conditional   []identityConfig
@@ -237,6 +238,9 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 		if err != nil {
 			return parsedConfig{}, fmt.Errorf("identity %d: %w", i+1, err)
 		}
+		if hardwarePQEnabled && id.PQSlot == "" && supportsAutomaticPQPlacement(id.Algorithm) {
+			cfg.AutoPQ = append(cfg.AutoPQ, len(cfg.Slots))
+		}
 		cfg.Slots = append(cfg.Slots, slots...)
 	}
 	if len(cfg.Slots) == 0 {
@@ -250,7 +254,7 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 
 func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 	if cfg.conditional == nil {
-		return cfg, nil
+		return cfg.forAutomaticPQVersion(yk.Version()), nil
 	}
 	v := yk.Version()
 	if v == (piv.Version{Patch: 1}) {
@@ -280,7 +284,7 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 		}
 		fips = hasFIPSAttestation(cert)
 	}
-	return cfg.expandIdentities(cfg.conditional, func(requirement string) bool {
+	cfg, err := cfg.expandIdentities(cfg.conditional, func(requirement string) bool {
 		switch requirement {
 		case "":
 			return true
@@ -298,6 +302,10 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 			return false
 		}
 	})
+	if err != nil {
+		return parsedConfig{}, err
+	}
+	return cfg.forAutomaticPQVersion(v), nil
 }
 
 func defaultSlotConfig() []slotConfig {
