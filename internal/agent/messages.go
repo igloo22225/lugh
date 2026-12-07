@@ -288,8 +288,8 @@ const (
 	setupMsgGetCertificate              = "get certificate: %w"
 
 	setupMsgHardwarePQWarningPrefix = "\n🧪 "
-	setupMsgHardwarePQOperations    = "🔐 The PQ private operations run on the YubiKey."
-	setupMsgSoftwarePQWarning       = "\n⚠️  Post-quantum protection runs on this computer for these identities:"
+	setupMsgHardwarePQOperations    = "🔐 Both PQ and classical private operations run on the YubiKey."
+	setupMsgSoftwarePQWarning       = "\n⚠️  Post-quantum signatures are performed off-yubikey for these identities:"
 	setupMsgSoftwarePQSlot          = "    • %s\n"
 	setupMsgSoftwarePQExplanation   = `
     This helps protect against attacks from future quantum computers
@@ -297,13 +297,14 @@ const (
     Your YubiKey keeps the post-quantum part of your key encrypted.
     After you unlock the YubiKey with your PIV PIN, your computer reads
     that part to sign or decrypt.`
-	setupMsgSoftwarePQFirmware = "    YubiKeys with firmware 6 or later can do this themselves,\n    but this one can't."
+	setupMsgSoftwarePQFirmware = "    YubiKeys with firmware 6 or later can do this themselves,\n    but this one is running an earlier firmware.\n"
 	setupMsgSoftwarePQTrust    = `
     Your computer could copy that part of your key. Only enter your PIN
     on a computer you trust.`
 	setupMsgSoftwarePQClassical = `
     For hybrid keys, your YubiKey still handles the classical part of
-    signing or encryption.`
+    signing or encryption.
+	`
 	setupMsgComplete                  = "✅ Done! This YubiKey is ready to go."
 	setupMsgTouchRequired             = "🤏 When the YubiKey blinks, touch it to authorize the operation."
 	setupMsgTouchCachedHint           = "🤏 When the YubiKey blinks, touch it to authorize the operation (cached for 15s)."
@@ -486,7 +487,7 @@ const (
 	promptReplacementNotConfirmed      = "key replacement not confirmed; no keys were changed"
 	promptUnverifiedWarning            = "💥 You've got a YubiKey with firmware below 5.3 that has a management key set. We suspect you've previously used PIV for something other than yubikey-agent!\n" +
 		"If you've previously generated keys and imported them into your YubiKey, it's impossible for us to identify them automatically.\n" +
-		"If you have done so, we may interpret the slot as 'empty' when in fact it contains key material. Keys generated on-YubiKey are identifiable automatically and will be flagged correctly.\n\n"
+		"If you have done so, we may interpret the slot as 'empty' when it's currently in use. Keys generated on-YubiKey are identifiable automatically and will be flagged correctly.\n\n"
 	promptUnverifiedWithConfigQuestion    = "You've given us a config, which will have us generating keys in slots %s. Are you certain these slots are safe? Type yes im sure in all caps with no spaces to confirm: "
 	promptUnverifiedWithoutConfigQuestion = "We're running without a config. Slot %s looks like it's free - are you certain there is no imported key present in the slot? Type yes im sure in all caps with no spaces to confirm: "
 	promptUnverifiedNotConfirmed          = "setup not confirmed; no keys were changed"
