@@ -167,16 +167,20 @@ func TestResumePendingPublicationPreservesSeedsAndPublicIDs(t *testing.T) {
     piv-slot: "9e"
 `)
 	for _, tc := range []struct {
-		name     string
-		additive bool
-		full     bool
+		name         string
+		additive     bool
+		lostManifest bool
 	}{
 		{"fresh inferred signing", false, false},
-		{"additive original YAML", true, true},
+		{"fresh P-384 signing after lost manifest", false, true},
+		{"additive original YAML", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := enrollmentTestEnv(t)
 			token := newRecoveryTestToken()
+			if tc.lostManifest {
+				token.version = piv.Version{Major: 5, Minor: 6} // Same default suite as 5.2.4, with KeyInfo for this fake.
+			}
 			original, err := selectSetupForToken(token, cfg, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -195,8 +199,8 @@ func TestResumePendingPublicationPreservesSeedsAndPublicIDs(t *testing.T) {
 				oldPublic = bytes.Clone(setupPQRecord(index, 0x9a).Pub)
 				token.verified = false
 			}
-			slots := defaultSplitSigningSlots()
-			if tc.full {
+			slots := freshSigningSlots(token.version)
+			if tc.additive {
 				slots = original
 			}
 			state, plan, err := recoveryTestPlan(t, token, slots)
@@ -229,27 +233,39 @@ func TestResumePendingPublicationPreservesSeedsAndPublicIDs(t *testing.T) {
 			iris := bytes.Clone(token.objects[cardPQIrisObject])
 			generations := token.generations
 			token.verified = false
+			version := token.version
+			if tc.lostManifest {
+				delete(token.objects, cardManifestObject)
+				token.version = piv.Version{Major: 5, Minor: 2, Patch: 4}
+			}
 			implicit, err := selectSetupForToken(token, parsedConfig{}, func(slot piv.Slot) (bool, error) {
 				_, ok := token.infos[slot]
 				return ok, nil
 			})
+			token.version = version
 			if err != nil {
 				t.Fatal(err)
 			}
 			_, _, err = recoveryTestPlan(t, token, implicit)
-			if tc.full {
+			if tc.additive {
 				if err == nil {
 					t.Fatal("configless subset was not rejected")
 				}
-			} else if err != nil {
-				t.Fatalf("default signing recovery rejected: %v", err)
-			}
-			if tc.full {
+				marker := token.objects[cardManifestObject]
+				delete(token.objects, cardManifestObject)
+				_, _, err := recoveryTestPlan(t, token, implicit)
+				if err == nil {
+					t.Fatal("missing manifest allowed recovery of only one of several seeds")
+				}
+				token.objects[cardManifestObject] = marker
 				slots, err = selectSetupForToken(token, cfg, nil)
 				if err != nil || !slices.Equal(slots, original) {
 					t.Fatalf("original YAML layout changed: %v", err)
 				}
 			} else {
+				if err != nil {
+					t.Fatalf("default signing recovery rejected: %v", err)
+				}
 				slots = implicit
 			}
 			state, plan, err = recoveryTestPlan(t, token, slots)
@@ -343,8 +359,9 @@ func TestPendingRecoveryRejectsMismatchesWithoutWrites(t *testing.T) {
 			start := bytes.Index(data, ciphertext)
 			data[start+len(ciphertext)-1]++
 		}},
-		{"missing pending marker", func(t *testing.T, token *recoveryTestToken) {
+		{"missing pending marker and hybrid certificate", func(_ *testing.T, token *recoveryTestToken) {
 			delete(token.objects, cardManifestObject)
+			delete(token.certs, piv.SlotAuthentication)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

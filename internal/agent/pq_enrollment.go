@@ -428,6 +428,8 @@ func hasUntrackedCardPQSeed(yk runtimeToken) (bool, error) {
 	return false, nil
 }
 
+var errUnpinnedPQSeed = errors.New(enrollmentSeedWithoutMetadata)
+
 // ownsCardPQSeed reports whether slot holds this agent's PQ seed, bound to the
 // slot's current classical key.
 func ownsCardPQSeed(yk runtimeToken, slot piv.Slot) (bool, error) {
@@ -456,7 +458,7 @@ func checkUnpinnedPQState(yk runtimeToken) error {
 		return fmt.Errorf(enrollmentCheckPQDataFailed, err)
 	}
 	if untracked {
-		return errors.New(enrollmentSeedWithoutMetadata)
+		return errUnpinnedPQSeed
 	}
 	native, err := possibleNativeSigningLayout(yk)
 	if err != nil {
@@ -668,6 +670,16 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 		return finish(freshSigningSlots(v), nil)
 	}
 	if err := checkUnpinnedPQState(yk); err != nil {
+		if errors.Is(err, errUnpinnedPQSeed) && !hardwarePQCapable(v) {
+			// The setup plan must authenticate and keep this hybrid before republishing.
+			owned, err := ownsCardPQSeed(yk, piv.SlotAuthentication)
+			if err != nil {
+				return nil, err
+			}
+			if owned {
+				return finish(freshSigningSlots(v), nil)
+			}
+		}
 		return nil, err
 	}
 	if upstreamUpgradeEligible(yk) {

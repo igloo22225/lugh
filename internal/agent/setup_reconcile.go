@@ -31,12 +31,13 @@ type setupChange struct {
 }
 
 type setupReconciliation struct {
-	slots          []slotConfig
-	changes        []setupChange
-	dropPQ         map[byte]bool
-	cardSlots      map[uint32]setupCardSlot
-	recoverPQ      map[byte]int
-	pendingChecked bool
+	slots              []slotConfig
+	changes            []setupChange
+	dropPQ             map[byte]bool
+	cardSlots          map[uint32]setupCardSlot
+	recoverPQ          map[byte]int
+	recoveringManifest bool
+	pendingChecked     bool
 }
 
 // checkSetupLayout checks the merged layout, not just each input layout: a

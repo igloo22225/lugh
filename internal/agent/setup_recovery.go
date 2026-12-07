@@ -64,15 +64,37 @@ func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState
 	return obj, nil
 }
 
-// Inventory owned seeds before authorization or writes, so unselected seeds
-// cannot be silently omitted from an interrupted enrollment.
+// Inventory owned seeds before authorization. Without a manifest, only
+// republishing a single existing hybrid identity is safe.
 func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupReconciliation) error {
-	if s.pins == nil || !s.pins.Pending {
+	if s.pins != nil && !s.pins.Pending {
 		return nil
 	}
 	card, ok := yk.(pqObjectReader)
 	if !ok {
 		return errCardPQObjectReadRequired
+	}
+	if s.pins == nil {
+		for _, slot := range pivIdentitySlots() {
+			obj, err := readPendingSetupPQObject(yk, card, s, plan, byte(slot.Key))
+			if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			owned := obj.ownsHybrid()
+			clearCardPQObject(obj)
+			if !owned {
+				continue
+			}
+			if len(plan.changes) != 1 || plan.changes[0].adopt == nil ||
+				plan.changes[0].adopt.Slot != byte(slot.Key) {
+				return errors.New(setupMsgUntrackedPQSeeds)
+			}
+			plan.recoveringManifest = true
+		}
+		return nil
 	}
 	for slot := range plan.dropPQ {
 		if setupPQRecord(s.store, slot) != nil {

@@ -31,15 +31,6 @@ func loadSetupState(yk runtimeToken) (setupState, error) {
 	if err != nil && !errors.Is(err, piv.ErrNotFound) {
 		return setupState{}, err
 	}
-	if s.pins == nil {
-		untracked, err := hasUntrackedCardPQSeed(yk)
-		if err != nil {
-			return setupState{}, err
-		}
-		if untracked {
-			return setupState{}, errors.New(setupMsgUntrackedPQSeeds)
-		}
-	}
 	if s.pins != nil && len(s.pins.Records) != 0 {
 		s.store, err = cardPQLayout(s.pins)
 		if err != nil {
@@ -130,9 +121,8 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		if managementKey != nil {
 			return managementKey
 		}
-		// Pending publication must reuse the current credentials, never try
-		// the factory management key or change the PIN on retry.
-		if (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
+		// Resuming publication must reuse the current credentials.
+		if !plan.recoveringManifest && (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
 			managementKey = setupPINAndManagementKey(yk, planNeedsIrisKey(yk, s, plan))
 		} else {
 			fmt.Println(setupMsgExistingDevice)
