@@ -197,7 +197,7 @@ func parseTouchPolicy(s string) (piv.TouchPolicy, error) {
 	}
 }
 
-func retrieveManagementKey(yk *piv.YubiKey) []byte {
+func retrieveManagementKey(yk *setupCard) []byte {
 	fmt.Print(setupMsgPINPrompt)
 	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
 	defer clear(pin)
@@ -215,20 +215,16 @@ func retrieveManagementKey(yk *piv.YubiKey) []byte {
 	if md == nil || md.ManagementKey == nil {
 		log.Fatalln(setupMsgNoStoredManagementKey)
 	}
+	yk.rememberPIN(pin)
 	return *md.ManagementKey
 }
 
-func connectForSetup() *piv.YubiKey {
-	err := wslFindAndAttachYubiKey()
-	if err != nil {
-		log.Fatalln(err)
-	}
-
-	yk, err := openYK()
+func connectForSetup() (*piv.YubiKey, string) {
+	yk, reader, err := openYKReader()
 	if err != nil {
 		log.Fatalln(setupMsgConnectFailed, err)
 	}
-	return yk
+	return yk, reader
 }
 
 func runReset(yk *piv.YubiKey) {
@@ -591,7 +587,7 @@ func readNewPIVCredential(policy pivCredentialPolicy) ([]byte, error) {
 	}
 }
 
-func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool) []byte {
+func setupPINAndManagementKey(yk *setupCard, authorizePIN bool) []byte {
 	policy := newPIVCredentialPolicy(yk.Version(), isKnownFIPSModel(yk))
 	fmt.Printf(setupMsgChooseCredential, policy.lengthDescription())
 	fmt.Println(setupMsgSharedCredential)
@@ -652,6 +648,7 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool) []byte {
 		}
 	}
 
+	yk.rememberPIN(pin)
 	return key
 }
 

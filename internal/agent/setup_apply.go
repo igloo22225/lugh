@@ -40,11 +40,12 @@ func loadSetupState(yk runtimeToken) (setupState, error) {
 	return s, nil
 }
 
-func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig, hasConfigFile bool) error {
+func runSetupReconciliation(yk *setupCard, slots []setupSlot, cfg parsedConfig, hasConfigFile bool) error {
 	s, err := loadSetupState(yk)
 	if err != nil {
 		return err
 	}
+	yk.serial = s.serial
 	plan, err := planSetupReconciliation(yk, s.serial, slots, s.pins, s.store)
 	if err != nil {
 		return err
@@ -106,7 +107,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 	isDefaultMgmtKey := func() bool {
 		if !defaultMgmtKeyChecked {
 			defaultMgmtKeyChecked = true
-			defaultMgmtKey = hasDefaultManagementKey(yk)
+			defaultMgmtKey = hasDefaultManagementKey(yk.YubiKey)
 		}
 		return defaultMgmtKey
 	}
@@ -131,7 +132,7 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 		return managementKey
 	}
 	index, err := applySetupReconciliation(yk, s, plan, authorize, func(sc setupSlot) crypto.PublicKey {
-		return generateAndStoreKey(yk, authorize(), sc)
+		return generateAndStoreKey(yk.YubiKey, authorize(), sc)
 	})
 	if err != nil {
 		return err

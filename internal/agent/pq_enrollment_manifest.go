@@ -19,6 +19,7 @@ import (
 const (
 	cardManifestObject        = uint32(0x5fa200)
 	cardManifestBank0         = uint32(0x5fa201)
+	cardManifestBackup        = uint32(0x5fa23e) // Previous root during replacement on firmware before 5.3.
 	cardManifestBank1         = uint32(0x5fa241)
 	cardManifestObjectMax     = 3052
 	cardManifestNameMax       = 40
@@ -649,8 +650,20 @@ func cardManifestCertificatePublic(card pqObjectReader, slotID byte, digest [sha
 	return record.Pub, nil
 }
 
+func needsManifestBackup(card pqObjectReader) bool {
+	versioned, ok := card.(interface{ Version() piv.Version })
+	if !ok {
+		return false
+	}
+	v := versioned.Version()
+	return v.Major != 0 && (v.Major < 5 || v.Major == 5 && v.Minor < 3)
+}
+
 func readCardManifest(card pqObjectReader, serial uint32, allowPending bool) (*cardManifest, error) {
 	data, err := card.ReadObject(cardManifestObject)
+	if errors.Is(err, piv.ErrNotFound) && needsManifestBackup(card) {
+		data, err = card.ReadObject(cardManifestBackup)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("reading card enrollment manifest: %w", err)
 	}
@@ -842,7 +855,11 @@ func writeCardManifestObject(card pqObjectCard, mgmt []byte, tag uint32, data []
 	if len(data) > cardManifestObjectMax {
 		return fmt.Errorf("card enrollment object %#x contents are %d bytes; maximum is %d", tag, len(data), cardManifestObjectMax)
 	}
-	if err := card.WriteObject(mgmt, tag, data); err != nil {
+	write := card.WriteObject
+	if setup, ok := card.(*setupCard); ok {
+		write = setup.writeManifestObject
+	}
+	if err := write(mgmt, tag, data); err != nil {
 		return fmt.Errorf("writing card enrollment object %#x (%d bytes): %w", tag, len(data), err)
 	}
 	got, err := card.ReadObject(tag)
@@ -853,6 +870,27 @@ func writeCardManifestObject(card pqObjectCard, mgmt []byte, tag uint32, data []
 		return fmt.Errorf("card enrollment object %#x read-back mismatch", tag)
 	}
 	return nil
+}
+
+func writeCardManifestRoot(card pqObjectCard, mgmt []byte, current *cardManifest, data []byte) error {
+	if current != nil && needsManifestBackup(card) {
+		backup, err := card.ReadObject(cardManifestBackup)
+		if err == nil {
+			if _, err := parseCardManifest(backup, current.pins.Serial); err != nil {
+				return fmt.Errorf("reading card enrollment backup: %w", err)
+			}
+		} else if !errors.Is(err, piv.ErrNotFound) {
+			return err
+		}
+		// Keep the old root (including pending state) and its bank usable
+		// throughout the delete/recreate window.
+		if !bytes.Equal(backup, current.raw) {
+			if err := writeCardManifestObject(card, mgmt, cardManifestBackup, current.raw); err != nil {
+				return err
+			}
+		}
+	}
+	return writeCardManifestObject(card, mgmt, cardManifestObject, data)
 }
 
 func writeEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, replace bool) error {
@@ -870,7 +908,7 @@ func writeEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, repl
 	}
 	if p.Pending {
 		if current == nil {
-			return publishEnrollmentPins(card, mgmt, p, 0)
+			return publishEnrollmentPins(card, mgmt, p, 0, current)
 		}
 		// Keep the active bank when the pending marker retains all pins.
 		expected, err := normalizeCardManifestPins(p)
@@ -884,17 +922,17 @@ func writeEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, repl
 			data[len(cardManifestMagic)+4] |= cardManifestPending
 			sum := sha256.Sum256(data[:len(data)-sha256.Size])
 			copy(data[len(data)-sha256.Size:], sum[:])
-			return writeCardManifestObject(card, mgmt, cardManifestObject, data)
+			return writeCardManifestRoot(card, mgmt, current, data)
 		}
 	}
 	bank := byte(1)
 	if current != nil {
 		bank = cardManifestOtherBank(current.bank)
 	}
-	return publishEnrollmentPins(card, mgmt, p, bank)
+	return publishEnrollmentPins(card, mgmt, p, bank, current)
 }
 
-func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, bank byte) error {
+func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, bank byte, current *cardManifest) error {
 	data, shards, err := cardManifestEncode(p, bank)
 	if err != nil {
 		return err
@@ -914,7 +952,7 @@ func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, ba
 			return err
 		}
 	}
-	if err := writeCardManifestObject(card, mgmt, cardManifestObject, data); err != nil {
+	if err := writeCardManifestRoot(card, mgmt, current, data); err != nil {
 		return err
 	}
 	published, err := readCardManifest(card, p.Serial, p.Pending)

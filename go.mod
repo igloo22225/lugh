@@ -18,4 +18,4 @@ require (
 require filippo.io/hpke v0.4.0 // indirect
 
 // Software build (v2cert).
-replace github.com/go-piv/piv-go/v2 => github.com/igloo22225/piv-go/v2 v2.0.0-20261206180703-85544997933b
+replace github.com/go-piv/piv-go/v2 => github.com/igloo22225/piv-go/v2 v2.0.0-20261207073216-b3a57a47031d

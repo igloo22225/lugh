@@ -152,6 +152,16 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		return nil, err
 	}
 	r.enrollment = len(root)
+	if needsManifestBackup(card) {
+		backup, err := read(cardManifestBackup)
+		if err != nil {
+			return nil, err
+		}
+		r.enrollment += len(backup)
+		if len(root) == 0 {
+			root = backup
+		}
+	}
 	var manifest *cardManifest
 	if len(root) != 0 {
 		serial, err := yk.Serial()

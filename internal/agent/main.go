@@ -101,7 +101,7 @@ func Run() {
 	}
 	if *resetFlag {
 		log.SetFlags(0)
-		yk := connectForSetup()
+		yk, _ := connectForSetup()
 		defer yk.Close()
 		runReset(yk)
 		fmt.Println(cliResetComplete)
@@ -131,7 +131,7 @@ func Run() {
 
 	if *dumpFlag {
 		log.SetFlags(0)
-		yk := connectForSetup()
+		yk, _ := connectForSetup()
 		defer yk.Close()
 		slots, err := resolveRuntimeSlots(yk, cfg)
 		if err != nil {
@@ -149,15 +149,16 @@ func Run() {
 		}
 	} else if *setupFlag {
 		log.SetFlags(0)
-		yk := connectForSetup()
-		if isYKPINBlocked(yk) {
+		token, reader := connectForSetup()
+		yk := &setupCard{YubiKey: token, reader: reader}
+		if isYKPINBlocked(token) {
 			printPINLockout(os.Stderr)
 			yk.Close()
 			wslDetachLastConnectedBusID()
 			os.Exit(1)
 		}
 		defer yk.Close()
-		selected, err := selectSetupSlots(yk, cfg)
+		selected, err := selectSetupSlots(token, cfg)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -171,6 +172,7 @@ func Run() {
 			}
 		}
 		if err := runSetupReconciliation(yk, plan, cfg, *configPath != ""); err != nil {
+			yk.Close()
 			log.Fatal(err)
 		}
 	} else {
@@ -480,24 +482,29 @@ func (s *ykSession) reconnect() error {
 	return nil
 }
 
-func openYK() (yk *piv.YubiKey, err error) {
+func openYK() (*piv.YubiKey, error) {
+	yk, _, err := openYKReader()
+	return yk, err
+}
+
+func openYKReader() (yk *piv.YubiKey, reader string, err error) {
 	err = wslFindAndAttachYubiKey()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	cards, err := piv.Cards()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(cards) == 0 {
-		return nil, errors.New(msgNoYubiKey)
+		return nil, "", errors.New(msgNoYubiKey)
 	}
 	// TODO: support multiple YubiKeys. For now, select the first one that opens
 	// successfully, to skip any internal unused smart card readers.
 	for _, card := range cards {
 		yk, err = piv.Open(card)
 		if err == nil {
-			return
+			return yk, card, nil
 		}
 	}
 	return
