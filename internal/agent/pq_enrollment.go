@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -98,12 +99,20 @@ func validateSplitEnrollment(index *pqIndex, serial uint32, slots []slotConfig, 
 // Public enrollment metadata is stored on the card. A pending marker prevents
 // runtime use while setup changes the identity or its sealed seed.
 type enrollmentPins struct {
-	Version            int
-	Serial             uint32
-	Pending            bool
-	Slots              []enrollmentSlot
-	Records            []enrollmentRecord
-	NativeReplacements []nativeReplacement
+	Version              int
+	Serial               uint32
+	Pending              bool
+	Slots                []enrollmentSlot
+	Records              []enrollmentRecord
+	NativeReplacements   []nativeReplacement
+	ExternalReplacements []externalHybridReplacement
+}
+
+// An approved external replacement can resume after removing its certificate,
+// but must not grant permission to replace a different key in the same slot.
+type externalHybridReplacement struct {
+	Slot    byte
+	Binding [sha256.Size]byte
 }
 
 // A pending native pair is authorized for regeneration, never for reuse.

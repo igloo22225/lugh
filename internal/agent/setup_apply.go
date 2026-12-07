@@ -86,6 +86,9 @@ func runSetupReconciliation(yk *piv.YubiKey, slots []setupSlot, cfg parsedConfig
 	}
 	storeChange := len(plan.dropPQ) != 0 || slices.ContainsFunc(plan.changes, func(change setupChange) bool { return change.newPQ })
 	if err := preflightSetupPQRecords(yk, s.store, plan, storeChange); err != nil {
+		if replacements {
+			printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
+		}
 		return err
 	}
 	version := yk.Version()

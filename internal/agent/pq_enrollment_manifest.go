@@ -31,6 +31,7 @@ const (
 	cardManifestPending       = byte(1)
 	cardManifestBank          = byte(2)
 	cardManifestNativeSigning = byte(4)
+	cardManifestExternal      = byte(8)
 	cardManifestCertificate   = uint16(0x8000)
 )
 
@@ -125,7 +126,8 @@ func cardManifestSlotEnums(s enrollmentSlot) ([6]byte, error) {
 // normalizeCardManifestPins preserves the public bytes while applying the same
 // slot and algorithm normalization used by the runtime's enrollment parser.
 func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
-	if p == nil || p.Version != 1 || p.Serial == 0 || len(p.Slots)+len(p.NativeReplacements) > cardManifestMaxSlots || len(p.Records) > cardManifestMaxSlots {
+	if p == nil || p.Version != 1 || p.Serial == 0 ||
+		len(p.Slots)+len(p.NativeReplacements)+len(p.ExternalReplacements) > cardManifestMaxSlots || len(p.Records) > cardManifestMaxSlots {
 		return nil, errors.New("invalid card enrollment metadata")
 	}
 	q := &enrollmentPins{Version: p.Version, Serial: p.Serial, Pending: p.Pending}
@@ -134,6 +136,10 @@ func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
 	q.NativeReplacements = append(q.NativeReplacements, p.NativeReplacements...)
 	if len(q.NativeReplacements) != 0 && !q.Pending {
 		return nil, errors.New("native replacements require a pending enrollment")
+	}
+	q.ExternalReplacements = append(q.ExternalReplacements, p.ExternalReplacements...)
+	if len(q.ExternalReplacements) != 0 && !q.Pending {
+		return nil, errors.New("external replacements require a pending enrollment")
 	}
 	var slots []slotConfig
 	if len(q.Slots) == 0 {
@@ -155,6 +161,15 @@ func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
 			return nil, errors.New("invalid pending native pair")
 		}
 		slots = append(slots, classical, pq)
+	}
+	for i, r := range q.ExternalReplacements {
+		slot, ok := lookupSlotID(uint32(r.Slot))
+		if !ok || r.Binding == ([sha256.Size]byte{}) ||
+			slices.ContainsFunc(q.ExternalReplacements[:i], func(old externalHybridReplacement) bool { return old.Slot == r.Slot }) ||
+			slices.ContainsFunc(slots, func(sc slotConfig) bool { return sc.Slot == slot }) ||
+			slices.ContainsFunc(q.Records, func(old enrollmentRecord) bool { return old.Slot == r.Slot }) {
+			return nil, errors.New("invalid pending external hybrid replacement")
+		}
 	}
 	if err := checkSetupLayout(slots); err != nil {
 		return nil, err
@@ -238,7 +253,8 @@ func validateCardManifestPins(p *enrollmentPins) error {
 
 func cardManifestSamePins(a, b *enrollmentPins) bool {
 	if a == nil || b == nil || a.Version != b.Version || a.Serial != b.Serial || a.Pending != b.Pending ||
-		len(a.Slots) != len(b.Slots) || len(a.Records) != len(b.Records) || !slices.Equal(a.NativeReplacements, b.NativeReplacements) {
+		len(a.Slots) != len(b.Slots) || len(a.Records) != len(b.Records) ||
+		!slices.Equal(a.NativeReplacements, b.NativeReplacements) || !slices.Equal(a.ExternalReplacements, b.ExternalReplacements) {
 		return false
 	}
 	for i := range a.Slots {
@@ -314,6 +330,9 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	if slices.ContainsFunc(q.Slots, nativeSigningPin) {
 		flags |= cardManifestNativeSigning
 	}
+	if len(q.ExternalReplacements) != 0 {
+		flags |= cardManifestExternal
+	}
 	b := cryptobyte.NewBuilder(nil)
 	b.AddBytes([]byte(cardManifestMagic))
 	b.AddUint32(q.Serial)
@@ -364,6 +383,15 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	for i, r := range q.Records {
 		b.AddUint8(r.Slot)
 		b.AddUint8(recordRefs[i])
+	}
+	// Pending external authorizations outlive their certificates, so store
+	// their old key bindings inline rather than as certificate references.
+	if len(q.ExternalReplacements) != 0 {
+		b.AddUint8(byte(len(q.ExternalReplacements)))
+		for _, r := range q.ExternalReplacements {
+			b.AddUint8(r.Slot)
+			b.AddBytes(r.Binding[:])
+		}
 	}
 	data := b.BytesOrPanic()
 	digest := sha256.Sum256(data)
@@ -418,7 +446,7 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 	if !s.ReadUint32(&storedSerial) || !readCardManifestUint8s(&s, &flags, &shards, &blobs, &slots, &records) {
 		return nil, errors.New("invalid card enrollment manifest header")
 	}
-	if storedSerial != serial || flags & ^byte(cardManifestPending|cardManifestBank|cardManifestNativeSigning) != 0 ||
+	if storedSerial != serial || flags & ^byte(cardManifestPending|cardManifestBank|cardManifestNativeSigning|cardManifestExternal) != 0 ||
 		shards > cardManifestMaxShards || blobs > cardManifestMaxBlobs || slots > cardManifestMaxSlots || records > cardManifestMaxSlots {
 		return nil, errors.New("invalid card enrollment manifest header")
 	}
@@ -520,6 +548,19 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 		}
 		m.pins.Records = append(m.pins.Records, enrollmentRecord{Slot: slot})
 		m.recordRefs = append(m.recordRefs, ref)
+	}
+	if flags&cardManifestExternal != 0 {
+		var count uint8
+		if !m.pins.Pending || !s.ReadUint8(&count) || count == 0 || int(slots)+int(count) > cardManifestMaxSlots {
+			return nil, errors.New("invalid pending external hybrid replacement count")
+		}
+		for range count {
+			var r externalHybridReplacement
+			if !s.ReadUint8(&r.Slot) || !s.CopyBytes(r.Binding[:]) {
+				return nil, errTruncated
+			}
+			m.pins.ExternalReplacements = append(m.pins.ExternalReplacements, r)
+		}
 	}
 	if !s.Empty() {
 		return nil, errors.New("trailing card enrollment manifest data")

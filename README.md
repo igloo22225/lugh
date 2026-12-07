@@ -202,6 +202,8 @@ Setup saves the layout on the YubiKey, so the agent works without the config fil
 
 Default setup leaves the retired slots alone, since age-plugin-yubikey uses them. Automatic hardware PQ placement prefers standard slots and only uses unused retired slots (from `95` down to `82`) when no standard slot is free.
 
+If you explicitly select a slot holding an external PIV hybrid with a different algorithm or policy, setup lists it as a replacement and asks for confirmation. This includes P-256 hybrids from age-plugin-yubikey. Setup does not overwrite shared or unknown PIV data. Replacing the key makes files encrypted only to the old identity unreadable; decrypt them or confirm you have another working recipient before proceeding.
+
 The old `keyslots` config format is no longer accepted. Use `identities` with supported algorithms instead.
 
 ### Conflicts with `gpg-agent` and Yubikey Manager

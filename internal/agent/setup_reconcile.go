@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"slices"
 
 	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
@@ -24,6 +25,7 @@ type setupChange struct {
 	adopt                          *pqRecord
 	previous                       *pqRecord         // Unpinned owned hybrid recovered during a pending replacement.
 	certificate                    *x509.Certificate // Exact certificate approved for replacement.
+	replaceExternalHybrid          bool              // Replace an unowned entry, never an agent-owned seed.
 	generate, newPQ, replace, skip bool
 	reason                         string
 }
@@ -415,7 +417,8 @@ func (p *setupPlanner) validateInputs(selected []setupSlot) error {
 		}
 		p.selectedSlots[s.Slot.Key] = true
 	}
-	if p.old != nil && p.old.Pending && len(p.old.Slots) == 0 && len(p.old.Records) == 0 && len(p.old.NativeReplacements) == 0 {
+	if p.old != nil && p.old.Pending && len(p.old.Slots) == 0 && len(p.old.Records) == 0 &&
+		len(p.old.NativeReplacements) == 0 && len(p.old.ExternalReplacements) == 0 {
 		if p.old.Serial != p.serial || p.old.Version != 1 {
 			return errors.New(setupMsgInvalidPendingPins)
 		}
@@ -452,6 +455,13 @@ func (p *setupPlanner) validateInputs(selected []setupSlot) error {
 			}
 			if !pqMatch || !classicalMatch {
 				return fmt.Errorf(setupMsgInterruptedNativePair, r.Classical, r.PQ)
+			}
+		}
+		for _, r := range p.old.ExternalReplacements {
+			if !slices.ContainsFunc(selected, func(s setupSlot) bool {
+				return s.Slot.Key == uint32(r.Slot) && s.isSplit()
+			}) {
+				return fmt.Errorf(setupMsgInterruptedExternalHybrid, r.Slot)
 			}
 		}
 	}
@@ -634,7 +644,13 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 		return fmt.Errorf(setupMsgCheckCertificate, s.Slot, err)
 	}
 	change.certificate = cert
-	if cert != nil && declaresPIVHybrid(cert) && record == nil {
+	hybridCert := cert != nil && declaresPIVHybrid(cert)
+	// P-256 hybrid certificates cannot be adopted by this agent.
+	externalP256 := !p.pending && hybridCert && algorithm == piv.AlgorithmEC256 &&
+		setupPublicEqual(state.info.PublicKey, cert.PublicKey)
+	change.replaceExternalHybrid = s.isSplit() && record == nil &&
+		(externalP256 || p.hasPendingExternalBinding(s.Slot))
+	if hybridCert && record == nil && !change.replaceExternalHybrid {
 		var owned bool
 		if p.pending {
 			if card, ok := p.yk.(pqObjectReader); ok {
@@ -672,7 +688,8 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 		change.slot.PINPolicy = state.info.PINPolicy
 		change.slot.TouchPolicy = state.info.TouchPolicy
 	}
-	compatible := state.knownPolicy && compatibleAlgorithm && state.info.PINPolicy == change.slot.PINPolicy && state.info.TouchPolicy == change.slot.TouchPolicy && !p.changedBinding[s.Slot.Key]
+	compatible := !change.replaceExternalHybrid && state.knownPolicy && compatibleAlgorithm &&
+		state.info.PINPolicy == change.slot.PINPolicy && state.info.TouchPolicy == change.slot.TouchPolicy && !p.changedBinding[s.Slot.Key]
 	roleChanged := false
 	if record != nil {
 		pub, err := record.publicKey()
@@ -691,20 +708,32 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 		compatibleRecord = err == nil && wanted == record
 	}
 	if change.adopt != nil {
-		index := &pqIndex{Serial: p.serial, Keys: []pqRecord{*change.adopt}}
-		adoptErr := validateSplitEnrollment(index, p.serial, []slotConfig{s.slotConfig}, splitKeyInfo(p.yk, p.serial))
-		if change.previous != nil && (!compatible || !s.isSplit() || adoptErr != nil) {
-			change.adopt = nil
-			p.plan.dropPQ[byte(s.Slot.Key)] = true
-			change.replace = true
-			change.reason = setupMsgIncompatibleEncryptedIdentity
-		} else {
+		pub, err := change.adopt.publicKey()
+		if err != nil {
+			return err
+		}
+		classical, err := pqPublicClassical(pub)
+		if err != nil {
+			return err
+		}
+		if !setupPublicEqual(state.info.PublicKey, classical) {
+			return fmt.Errorf(setupMsgHybridBindingMismatch, s.Slot)
+		}
+		if compatible && s.isSplit() && pub.Type() == s.pqSuite() &&
+			validPQPINPolicy(state.info.PINPolicy) && validPQTouchPolicy(state.info.TouchPolicy) {
 			change.previous = nil
-			if !compatible || !s.isSplit() || record != nil {
-				return fmt.Errorf(setupMsgHybridMismatch, s.Slot)
-			}
-			if adoptErr != nil {
-				return fmt.Errorf(setupMsgAdoptHybrid, s.Slot, adoptErr)
+		} else {
+			change.adopt = nil
+			compatible = false
+			if change.previous != nil {
+				p.plan.dropPQ[byte(s.Slot.Key)] = true
+				change.replace = true
+				change.reason = setupMsgIncompatibleEncryptedIdentity
+			} else if s.isSplit() {
+				if p.pending {
+					return fmt.Errorf(setupMsgInterruptedHybrid, byte(s.Slot.Key))
+				}
+				change.replaceExternalHybrid = true
 			}
 		}
 	}
@@ -735,6 +764,8 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 				change.reason = setupMsgMigrateSplitReason
 			case roleChanged:
 				change.reason = setupMsgChangedRoleReason
+			case change.replaceExternalHybrid:
+				change.reason = setupMsgReplaceExternalHybridReason
 			case !state.knownPolicy:
 				change.reason = setupMsgUnknownPolicyReason
 			case !compatibleAlgorithm:
@@ -756,6 +787,17 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 	}
 	p.plan.changes = append(p.plan.changes, change)
 	return nil
+}
+
+func (p *setupPlanner) hasPendingExternalBinding(slot piv.Slot) bool {
+	if p.pending && p.old != nil {
+		for _, r := range p.old.ExternalReplacements {
+			if slot.Key == uint32(r.Slot) && bytes.Equal(r.Binding[:], cardSlotBinding(p.states, r.Slot)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *setupPlanner) planLegacySlot(change setupChange, state setupCardSlot, algorithm piv.Algorithm, record *pqRecord, cert *x509.Certificate) error {
