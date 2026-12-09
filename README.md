@@ -19,6 +19,8 @@ You need Go 1.27.3 and, on Linux, the PC/SC headers (`libpcsclite-dev` on Debian
 From a checkout of this repository, run `make` for the software build or `make hardware` for [beta hardware](#hardware-mode-beta). Both produce `./yubikey-agent` and sign it with the hardened runtime on macOS.
 You may optionally build directly using `go build`, though you may miss some additional memory protections in doing so.
 
+For disposable-key firmware qualification, see the [interactive release harness](docs/release-harness.md). It resets PIV and checks five enrollment/replacement stages with 13 hybrid cryptographic operations.
+
 ####  systemd-based Linux systems
 
 On systemd-based Linux systems, follow [the manual installation instructions](systemd.md).
