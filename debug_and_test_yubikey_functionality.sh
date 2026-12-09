@@ -73,7 +73,7 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 real_home=${HOME:?HOME must be set}
 gnupg_home=${GNUPGHOME:-$real_home/.gnupg}
 scratch= log_file= agent_pid= active_config= firmware= model= reader= final_state='not modified'
-is_fips=false
+is_fips=false ykman_has_reader=false
 stage=preflight check=preflight stage_index=-1
 stage_names=('fresh setup' 'expand signing + KEM' 'identical setup / idempotence' 'replace 9a signing with KEM' 'replace 9a KEM with signing')
 stage_results=('NOT RUN' 'NOT RUN' 'NOT RUN' 'NOT RUN' 'NOT RUN')
@@ -173,7 +173,11 @@ finish() {
             fi
             if [[ ( $success != true || $retained_state == true ) && -n $active_config ]]; then
                 printf 'If setup was interrupted: reinsert the SAME card if needed, verify sole reader and serial first:\n'
-                printf '  ykman list\n  ykman list --readers\n  ykman --reader %q info\n' "$reader"
+                if [[ $ykman_has_reader == true ]]; then
+                    printf '  ykman list\n  ykman list --readers\n  ykman --reader %q info\n' "$reader"
+                else
+                    printf '  ykman list\n  ykman list --readers\n  ykman --device %q info\n' "$serial"
+                fi
                 printf 'Then resume setup (not reset), keeping this HOME and configuration:\n'
                 printf '  HOME=%q GNUPGHOME=%q GPG_TTY=%q %q -setup -config %q\n' \
                     "$scratch/home" "$gnupg_home" "${GPG_TTY:-}" "$binary" "$active_config"
@@ -193,20 +197,25 @@ trap 'exit 143' TERM
 # Outputs only public device information. A serial-only list misses inaccessible
 # and serial-less devices, so require one normal list entry as well.
 capture_public() {
-    local output rc=0
+    local output err_file=$scratch/cmd.err rc=0
     log "RUN $*"
-    output=$("$@" 2>> "$log_file") || rc=$?
+    output=$("$@" 2> "$err_file") || rc=$?
     log "$output"
+    if [[ -s $err_file ]]; then cat "$err_file" >> "$log_file"; fi
     # Keep successful repeated device diagnostics in the log. Failed public
-    # output remains visible; stderr is retained in run.log. Never reopen a
-    # caller's /dev/stderr with tee, which could truncate a redirected file.
-    if ((rc != 0)); then printf '%s\n' "$output" >&2; fi
+    # stdout and stderr remain visible. Never reopen a caller's /dev/stderr
+    # with tee, which could truncate a redirected file.
+    if ((rc != 0)); then
+        if [[ -n $output ]]; then printf '%s\n' "$output" >&2; fi
+        if [[ -s $err_file ]]; then cat "$err_file" >&2; fi
+    fi
+    rm -f -- "$err_file"
     printf '%s\n' "$output"
     return "$rc"
 }
 
 check_card() {
-    local devices serials readers info line current_serial= current_firmware= current_model= context=$check
+    local devices serials readers info line val current_serial= current_firmware= current_model= context=$check
     detail "$context / sole device"
     devices=$(capture_public ykman list)
     [[ -n $devices && $devices != *$'\n'* && $devices != *'<access denied>'* ]] || die 'Need exactly one accessible YubiKey.'
@@ -218,18 +227,31 @@ check_card() {
     [[ -n $readers && $readers != *$'\n'* ]] || die 'Need exactly one PC/SC reader, including empty readers.'
     [[ -z $reader || $readers == "$reader" ]] || die 'PC/SC reader changed; stop and investigate.'
     reader=$readers
-    # This forces a PC/SC read, binding the sole reader to the requested serial.
+    # Force a PC/SC reader read on ykman 5.x; ykman 6+ removed --reader.
     detail "$context / reader identity"
-    info=$(capture_public ykman --reader "$reader" info)
+    if [[ $ykman_has_reader == true ]]; then
+        info=$(capture_public ykman --reader "$reader" info)
+    else
+        info=$(capture_public ykman --device "$serial" info)
+    fi
     while IFS= read -r line; do
         case $line in
-            'Serial number: '*) current_serial=${line#Serial number: } ;;
-            'Firmware version: '*) current_firmware=${line#Firmware version: } ;;
-            'Device type: '*) current_model=${line#Device type: } ;;
+            'Serial number:'*)
+                val=${line#Serial number:}
+                val=${val#"${val%%[![:space:]]*}"}
+                current_serial=${val%"${val##*[![:space:]]}"} ;;
+            'Firmware version:'*)
+                val=${line#Firmware version:}
+                val=${val#"${val%%[![:space:]]*}"}
+                current_firmware=${val%"${val##*[![:space:]]}"} ;;
+            'Device type:'*)
+                val=${line#Device type:}
+                val=${val#"${val%%[![:space:]]*}"}
+                current_model=${val%"${val##*[![:space:]]}"} ;;
         esac
     done <<< "$info"
     [[ $current_serial == "$serial" ]] || die 'PC/SC reader serial mismatch.'
-    [[ $current_firmware =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Unknown firmware; refuse before mutation.'
+    [[ $current_firmware =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-](alpha|beta|rc)\.[0-9]+)?$ ]] || die "Unknown firmware ($current_firmware); refuse before mutation."
     [[ -z $firmware || $current_firmware == "$firmware" ]] || die 'Reported firmware changed.'
     [[ -n $current_model ]] || die 'Missing public device model; refuse before mutation.'
     [[ -z $model || $current_model == "$model" ]] || die 'Reported device model changed.'
@@ -413,7 +435,9 @@ crypto() {
 
 preflight_status=RUNNING
 need mktemp
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/yubikey-test.XXXXXX")
+tmp_base=${TMPDIR:-/tmp}
+tmp_base=${tmp_base%/}
+scratch=$(mktemp -d "${tmp_base:-/tmp}/yubikey-test.XXXXXX")
 log_file=$scratch/run.log
 : > "$log_file"
 printf 'Detailed log: %s\n' "$log_file"
@@ -455,6 +479,11 @@ detail 'preflight build environment'
     git -C "$repo" rev-parse HEAD
     git -C "$repo" status --short
 } >> "$log_file" 2>&1
+while IFS= read -r help_line; do
+    case $help_line in
+        *'--reader '*|*'--reader='*|*'--reader') ykman_has_reader=true; break ;;
+    esac
+done <<< "$(ykman --help 2>&1 || true)"
 printf 'Never enable shell tracing, raw APDU logs or ykman TRAFFIC logging.\n'
 # Avoid wiping a card for which the real user has unresolved recovery state.
 detail 'preflight recovery state'
@@ -467,9 +496,11 @@ detail 'preflight profile compatibility'
 if [[ $is_fips == true && $profile == modern ]]; then
     die 'Explicit modern profile uses X25519, unsupported on FIPS; use auto/P-384 (native on 6+). Refused BEFORE PIV reset.'
 fi
-IFS=. read -r major minor <<< "${firmware%.*}"
-major=$((10#$major)); minor=$((10#$minor))
-if [[ $firmware == 0.0.1 ]]; then
+base_firmware=${firmware%%-*}
+IFS=. read -r major minor patch _ <<< "$base_firmware"
+major=$((10#$major)); minor=$((10#$minor)); patch=$((10#$patch))
+base_firmware="$major.$minor.$patch"
+if [[ $base_firmware == 0.0.1 ]]; then
     [[ $profile == native ]] || die '0.0.1 is unresolved: confirm native capability independently, then use --profile native --build hardware (or a hardware --binary).'
     printf 'DEVELOPMENT: native profile explicitly requested; real firmware is not resolved by this script.\n'
 elif ((major < 4 || (major == 4 && minor < 3))); then
@@ -570,8 +601,9 @@ final_state='PIV reset attempted; outcome not yet verified'
 # --force bypasses only ykman's generic yes/no AFTER our serial-specific approval.
 # Filter factory credentials before either display or logging; retain errors too.
 ykman --device "$serial" piv reset --force 2>&1 | while IFS= read -r line; do
-    case $line in
-        $'\tPIN:'*|$'\tPUK:'*|$'\tManagement Key:'*) line='[factory credential line omitted]' ;;
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    case $trimmed in
+        'PIN:'*|'PUK:'*|'Management Key:'*) line='[factory credential line omitted]' ;;
     esac
     printf '%s\n' "$line"
     log "$line"

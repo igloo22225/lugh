@@ -14,7 +14,7 @@ The harness builds the agent (or copies `--binary PATH`) and builds the verifier
 before requesting the exact `RESET SERIAL` confirmation. Run `--help` for build
 and firmware profile options.
 
-Requirements: Bash 3.2+, ykman with `list --readers` and `--reader info`, a
+Requirements: Bash 3.2+, ykman 5.x or 6.x (with `list --readers` and `--reader info` or `--device info`), a
 working PC/SC service and CCID reader, Go 1.27.3+, OpenSSL, Git, standard Unix
 utilities and a UTF-8 locale (`C.UTF-8` or `en_US.UTF-8`). Linux builds need the
 README's PC/SC headers; macOS builds also need codesign. A Go build is required
