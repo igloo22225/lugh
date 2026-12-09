@@ -121,7 +121,7 @@ func testCardPQPolicy(t *testing.T, pin piv.PINPolicy, touch piv.TouchPolicy) {
 		if err := writeCardPQRecord(card, nil, key, &r, in.Seed, nil, sealed, false, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeHybridCertificate(card, nil, &r); err != nil {
+		if err := writeHybridCertificate(card, nil, &r, nil); err != nil {
 			t.Fatal(err)
 		}
 		f.Keys = append(f.Keys, r)

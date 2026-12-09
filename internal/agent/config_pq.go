@@ -53,7 +53,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 		return cfg.Slots, nil
 	}
 	var saved []slotConfig
-	var pinned, reserved [256]bool
+	var pinned, reserved, configured [256]bool
 	if pins != nil {
 		if len(pins.Slots) != 0 {
 			var err error
@@ -81,13 +81,17 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 	}
 	for _, sc := range cfg.Slots {
 		reserved[sc.Slot.Key] = true
+		configured[sc.Slot.Key] = true
 	}
 
 	var resolved []slotConfig
 	next := 0
+	// Setup can ask the rekey planner to change a complete pair in place.
+	// Runtime and interrupted setup must still match the saved algorithm.
+	allowRekey := occupied != nil && (pins == nil || !pins.Pending)
 	for _, i := range cfg.AutoPQ {
 		base := cfg.Slots[i]
-		pq, err := savedAutoPQ(base, saved, pins, verify)
+		pq, err := savedAutoPQ(base, saved, pins, verify, allowRekey)
 		if err != nil {
 			return nil, err
 		}
@@ -108,6 +112,9 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 					pq = pendingPQ
 				}
 			}
+		}
+		if pq.Slot.Key != 0 && configured[pq.Slot.Key] {
+			return nil, fmt.Errorf(msgAutoPQSavedSlotConflict, pq.Slot.Key, base.Slot.Key)
 		}
 		if pq.Slot.Key == 0 && occupied != nil {
 			if pins != nil && pins.Pending {
@@ -160,7 +167,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 	return resolved, nil
 }
 
-func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, verify func(slotConfig, []byte) error) (slotConfig, error) {
+func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, verify func(slotConfig, []byte) error, allowRekey bool) (slotConfig, error) {
 	want := base.pqSuite()
 	for i, sc := range saved {
 		if sc.isSplit() || sc.PostQuantum != PostQuantumPQ || sc.Purpose != base.Purpose || sc.PairedSlot != base.Slot {
@@ -168,7 +175,10 @@ func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, veri
 		}
 		wire := pins.Slots[i].Public
 		key, err := (&pqRecord{Slot: byte(base.Slot.Key), Pub: wire}).publicKey()
-		if err != nil || key.Type() != want {
+		if err != nil {
+			return slotConfig{}, fmt.Errorf(msgAutoPQCheckSavedIdentity, slotDisplayName(sc), err)
+		}
+		if key.Type() != want && !allowRekey {
 			return slotConfig{}, fmt.Errorf(msgAutoPQAlgorithmMismatch, slotDisplayName(sc), want)
 		}
 		if verify != nil {

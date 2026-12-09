@@ -397,7 +397,7 @@ func hybridCertificate(record *pqRecord) (*x509.Certificate, error) {
 func writeHybridCertificate(card interface {
 	SetCertificate([]byte, piv.Slot, *x509.Certificate) error
 	Certificate(piv.Slot) (*x509.Certificate, error)
-}, managementKey []byte, record *pqRecord) error {
+}, managementKey []byte, record *pqRecord, replace *x509.Certificate) error {
 	cert, err := hybridCertificate(record)
 	if err != nil {
 		return err
@@ -408,7 +408,9 @@ func writeHybridCertificate(card interface {
 		if previous != nil && bytes.Equal(previous.Raw, cert.Raw) {
 			return nil
 		}
-		return errors.New("slot has an existing certificate; refusing to overwrite")
+		if previous == nil || replace == nil || !bytes.Equal(previous.Raw, replace.Raw) {
+			return errors.New("slot has an existing certificate; refusing to overwrite")
+		}
 	} else if !errors.Is(err, piv.ErrNotFound) {
 		return fmt.Errorf("reading existing slot certificate: %w", err)
 	}

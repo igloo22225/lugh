@@ -152,15 +152,12 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		return nil, err
 	}
 	r.enrollment = len(root)
-	if needsManifestBackup(card) {
-		backup, err := read(cardManifestBackup)
+	if firmwareBefore53(v) {
+		order, err := read(setupOrderObject)
 		if err != nil {
 			return nil, err
 		}
-		r.enrollment += len(backup)
-		if len(root) == 0 {
-			root = backup
-		}
+		r.enrollment += len(order)
 	}
 	var manifest *cardManifest
 	if len(root) != 0 {

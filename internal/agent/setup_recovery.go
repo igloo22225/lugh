@@ -200,47 +200,64 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		if (obj.entries[obj.hybrid].entryType == cardPQEntrySealed) != sealed {
 			return nil, fmt.Errorf(setupMsgPendingHybridPolicyMismatch, slot)
 		}
-		if _, err := yk.Certificate(change.slot.Slot); !errors.Is(err, piv.ErrNotFound) {
+		cert, err := yk.Certificate(change.slot.Slot)
+		if !errors.Is(err, piv.ErrNotFound) && (err != nil || !change.staleCertificate || cert == nil || change.certificate == nil || !bytes.Equal(cert.Raw, change.certificate.Raw)) {
 			return nil, fmt.Errorf(setupMsgPendingCertificateNotEmpty, slot)
 		}
 		seed, oid, err := openHybridSeed(obj, key, slot, sealed)
 		if err != nil {
 			return nil, fmt.Errorf(setupMsgAuthenticatePendingHybrid, slot, err)
 		}
-		config, public := change.slot.slotConfig, change.public
-		if plan.dropPQ[slot] {
-			public = plan.cardSlots[uint32(slot)].info.PublicKey
-			config = slotConfig{Slot: change.slot.Slot, Provider: "split"}
-			switch {
-			case oid.Equal(hybridMLDSA44OID):
-				config.Purpose = PurposeSignature
-			case oid.Equal(hybridMLDSA87OID):
-				config.Purpose, config.SignatureAlgorithm = PurposeSignature, pqwire.KeyAlgoMLDSA87P384
-			case oid.Equal(hybridMLKEM768OID):
-				config.Purpose = PurposeEncryption
-				if setupPublicAlgorithm(public) == piv.AlgorithmEC384 {
-					config.KEMCurve = "p384"
-				}
+		// The authenticated entry tells us its suite. P-384 alone does not
+		// distinguish an ML-DSA signing seed from an ML-KEM agreement seed.
+		public := plan.cardSlots[uint32(slot)].info.PublicKey
+		stored := slotConfig{Slot: change.slot.Slot, Provider: "split"}
+		switch {
+		case oid.Equal(hybridMLDSA44OID):
+			stored.Purpose = PurposeSignature
+		case oid.Equal(hybridMLDSA87OID):
+			stored.Purpose, stored.SignatureAlgorithm = PurposeSignature, pqwire.KeyAlgoMLDSA87P384
+		case oid.Equal(hybridMLKEM768OID):
+			stored.Purpose = PurposeEncryption
+			if setupPublicAlgorithm(public) == piv.AlgorithmEC384 {
+				stored.KEMCurve = "p384"
 			}
+		default:
+			clear(seed)
+			return nil, fmt.Errorf(setupMsgAuthenticatePendingHybrid, slot, errors.New("unsupported stored PQ suite"))
 		}
-		record, err := deriveSetupPQRecord(config, public, seed)
+		record, err := deriveSetupPQRecord(stored, public, seed)
 		clear(seed)
 		if err != nil {
 			return nil, fmt.Errorf(setupMsgDerivePendingHybrid, slot, err)
 		}
-		wantOID, err := hybridKeyOID(record)
-		if err != nil {
-			return nil, err
-		}
-		if !wantOID.Equal(oid) {
-			return nil, fmt.Errorf(setupMsgPendingHybridSuiteMismatch, slot)
-		}
 		clearCardPQObject(obj)
+		if !plan.dropPQ[slot] && stored.pqSuite() != change.slot.pqSuite() {
+			// The exact certificate digest in the pending marker proves this
+			// is the old identity, not a new identity from a different setup.
+			if plan.confirmPendingRekey == nil || !matchesPendingOldCertificate(s.pins, record) {
+				return nil, fmt.Errorf(setupMsgPendingHybridSuiteMismatch, slot, stored.pqSuite(), change.slot.pqSuite())
+			}
+			if err := preflightHybridPQRecord(card, slot, record, cardSlotBinding(plan.cardSlots, slot)); err != nil {
+				return nil, fmt.Errorf(setupMsgCheckSlotReplacement, slot, err)
+			}
+			if err := plan.confirmPendingRekey(change.slot.slotConfig, stored.pqSuite()); err != nil {
+				return nil, err
+			}
+			change.generate, change.replace, change.newPQ = true, true, true
+			change.public = nil
+			plan.dropPQ[slot] = true
+			previous[slot] = record
+			change.previous = record
+			delete(plan.recoverPQ, slot)
+			continue
+		}
 		if plan.dropPQ[slot] {
 			if err := preflightHybridPQRecord(card, slot, record, cardSlotBinding(plan.cardSlots, slot)); err != nil {
 				return nil, fmt.Errorf(setupMsgCheckSlotReplacement, slot, err)
 			}
 			previous[slot] = record
+			change.previous = record
 			delete(plan.recoverPQ, slot)
 			continue
 		}
@@ -254,4 +271,17 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		return nil, fmt.Errorf(setupMsgInvalidRecoveredPQLayout, err)
 	}
 	return f, nil
+}
+
+func matchesPendingOldCertificate(pins *enrollmentPins, record *pqRecord) bool {
+	if pins == nil || !pins.Pending {
+		return false
+	}
+	for _, replacement := range pins.ExternalReplacements {
+		if replacement.Slot == record.Slot && replacement.CertificateOnly {
+			cert, err := hybridCertificate(record)
+			return err == nil && sha256.Sum256(cert.Raw) == replacement.Binding
+		}
+	}
+	return false
 }

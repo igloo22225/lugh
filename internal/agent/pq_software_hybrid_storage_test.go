@@ -215,17 +215,17 @@ func TestHybridCertificateRejectsInvalidExtensions(t *testing.T) {
 func TestHybridCertificateWriteProtection(t *testing.T) {
 	records, _ := hybridTestRecords(t)
 	card := &hybridTestCertificateCard{}
-	if err := writeHybridCertificate(card, nil, records[0]); err != nil {
+	if err := writeHybridCertificate(card, nil, records[0], nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeHybridCertificate(card, nil, records[0]); err != nil || card.writes != 1 {
+	if err := writeHybridCertificate(card, nil, records[0], nil); err != nil || card.writes != 1 {
 		t.Fatalf("idempotent write: %v", err)
 	}
-	if err := writeHybridCertificate(card, nil, records[2]); err == nil || card.writes != 1 {
+	if err := writeHybridCertificate(card, nil, records[2], nil); err == nil || card.writes != 1 {
 		t.Fatal("overwrote existing certificate")
 	}
 	dropped := &hybridTestCertificateCard{drop: true}
-	if err := writeHybridCertificate(dropped, nil, records[0]); err == nil {
+	if err := writeHybridCertificate(dropped, nil, records[0], nil); err == nil {
 		t.Fatal("failed certificate write reported success")
 	}
 }

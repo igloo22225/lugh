@@ -19,7 +19,6 @@ import (
 const (
 	cardManifestObject        = uint32(0x5fa200)
 	cardManifestBank0         = uint32(0x5fa201)
-	cardManifestBackup        = uint32(0x5fa23e) // Previous root during replacement on firmware before 5.3.
 	cardManifestBank1         = uint32(0x5fa241)
 	cardManifestObjectMax     = 3052
 	cardManifestNameMax       = 40
@@ -390,7 +389,11 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	if len(q.ExternalReplacements) != 0 {
 		b.AddUint8(byte(len(q.ExternalReplacements)))
 		for _, r := range q.ExternalReplacements {
-			b.AddUint8(r.Slot)
+			slot := r.Slot
+			if r.CertificateOnly {
+				slot &^= 0x80 // Physical slots here all have the high bit set.
+			}
+			b.AddUint8(slot)
 			b.AddBytes(r.Binding[:])
 		}
 	}
@@ -560,6 +563,10 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 			if !s.ReadUint8(&r.Slot) || !s.CopyBytes(r.Binding[:]) {
 				return nil, errTruncated
 			}
+			if r.Slot&0x80 == 0 {
+				r.Slot |= 0x80
+				r.CertificateOnly = true
+			}
 			m.pins.ExternalReplacements = append(m.pins.ExternalReplacements, r)
 		}
 	}
@@ -639,7 +646,7 @@ func cardManifestCertificatePublic(card pqObjectReader, slotID byte, digest [sha
 	}
 	record, err := readHybridRecord(reader, slot)
 	if errors.Is(err, piv.ErrNotFound) {
-		return nil, fmt.Errorf("referenced card enrollment certificate for slot %02x is missing", slotID)
+		return nil, fmt.Errorf("%w: referenced card enrollment certificate for slot %02x is missing", errInconsistentEnrollment, slotID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("reading card enrollment certificate for slot %02x: %w", slotID, err)
@@ -650,27 +657,20 @@ func cardManifestCertificatePublic(card pqObjectReader, slotID byte, digest [sha
 	return record.Pub, nil
 }
 
-func needsManifestBackup(card pqObjectReader) bool {
-	versioned, ok := card.(interface{ Version() piv.Version })
-	if !ok {
-		return false
-	}
-	v := versioned.Version()
-	return v.Major != 0 && (v.Major < 5 || v.Major == 5 && v.Minor < 3)
-}
-
 func readCardManifest(card pqObjectReader, serial uint32, allowPending bool) (*cardManifest, error) {
 	data, err := card.ReadObject(cardManifestObject)
-	if errors.Is(err, piv.ErrNotFound) && needsManifestBackup(card) {
-		data, err = card.ReadObject(cardManifestBackup)
-	}
 	if err != nil {
 		return nil, fmt.Errorf("reading card enrollment manifest: %w", err)
 	}
 	m, err := parseCardManifest(data, serial)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errInconsistentEnrollment, err)
 	}
+	return resolveCardManifest(card, m, allowPending)
+}
+
+func resolveCardManifest(card pqObjectReader, m *cardManifest, allowPending bool) (*cardManifest, error) {
+	serial := m.pins.Serial
 	if m.pins.Pending && !allowPending {
 		return nil, fmt.Errorf("YubiKey %d: %w", serial, errPendingEnrollment)
 	}
@@ -678,14 +678,14 @@ func readCardManifest(card pqObjectReader, serial uint32, allowPending bool) (*c
 	for i := range m.shards {
 		data, err := card.ReadObject(cardManifestShardTag(m.bank, i))
 		if errors.Is(err, piv.ErrNotFound) {
-			return nil, fmt.Errorf("referenced card enrollment public object %d is missing", i)
+			return nil, fmt.Errorf("%w: referenced card enrollment public object %d is missing", errInconsistentEnrollment, i)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("reading card enrollment public object %d: %w", i, err)
 		}
 		part, err := parseCardManifestShard(data, serial, m.bank, i)
 		if err != nil {
-			return nil, fmt.Errorf("public object %d: %w", i, err)
+			return nil, fmt.Errorf("%w: public object %d: %v", errInconsistentEnrollment, i, err)
 		}
 		if i+1 < m.shards && len(part) != cardManifestShardPayload {
 			return nil, errors.New("invalid card enrollment public shard size")
@@ -743,8 +743,14 @@ func readCardManifest(card pqObjectReader, serial uint32, allowPending bool) (*c
 	return m, nil
 }
 
+var errInconsistentEnrollment = errors.New("inconsistent on-card enrollment")
+
 func readEnrollmentPins(yk runtimeToken, serial uint32) (*enrollmentPins, error) {
-	return readEnrollmentPinsForSetup(yk, serial, false)
+	pins, err := readEnrollmentPinsForSetup(yk, serial, false)
+	if errors.Is(err, errPendingEnrollment) || errors.Is(err, errInconsistentEnrollment) {
+		err = setupRecoveryHint(yk, err)
+	}
+	return pins, err
 }
 
 func readEnrollmentPinsForSetup(yk runtimeToken, serial uint32, allowPending bool) (*enrollmentPins, error) {
@@ -855,11 +861,7 @@ func writeCardManifestObject(card pqObjectCard, mgmt []byte, tag uint32, data []
 	if len(data) > cardManifestObjectMax {
 		return fmt.Errorf("card enrollment object %#x contents are %d bytes; maximum is %d", tag, len(data), cardManifestObjectMax)
 	}
-	write := card.WriteObject
-	if setup, ok := card.(*setupCard); ok {
-		write = setup.writeManifestObject
-	}
-	if err := write(mgmt, tag, data); err != nil {
+	if err := card.WriteObject(mgmt, tag, data); err != nil {
 		return fmt.Errorf("writing card enrollment object %#x (%d bytes): %w", tag, len(data), err)
 	}
 	got, err := card.ReadObject(tag)
@@ -870,27 +872,6 @@ func writeCardManifestObject(card pqObjectCard, mgmt []byte, tag uint32, data []
 		return fmt.Errorf("card enrollment object %#x read-back mismatch", tag)
 	}
 	return nil
-}
-
-func writeCardManifestRoot(card pqObjectCard, mgmt []byte, current *cardManifest, data []byte) error {
-	if current != nil && needsManifestBackup(card) {
-		backup, err := card.ReadObject(cardManifestBackup)
-		if err == nil {
-			if _, err := parseCardManifest(backup, current.pins.Serial); err != nil {
-				return fmt.Errorf("reading card enrollment backup: %w", err)
-			}
-		} else if !errors.Is(err, piv.ErrNotFound) {
-			return err
-		}
-		// Keep the old root (including pending state) and its bank usable
-		// throughout the delete/recreate window.
-		if !bytes.Equal(backup, current.raw) {
-			if err := writeCardManifestObject(card, mgmt, cardManifestBackup, current.raw); err != nil {
-				return err
-			}
-		}
-	}
-	return writeCardManifestObject(card, mgmt, cardManifestObject, data)
 }
 
 func writeEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, replace bool) error {
@@ -908,7 +889,7 @@ func writeEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, repl
 	}
 	if p.Pending {
 		if current == nil {
-			return publishEnrollmentPins(card, mgmt, p, 0, current)
+			return publishEnrollmentPins(card, mgmt, p, 0)
 		}
 		// Keep the active bank when the pending marker retains all pins.
 		expected, err := normalizeCardManifestPins(p)
@@ -922,27 +903,23 @@ func writeEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, repl
 			data[len(cardManifestMagic)+4] |= cardManifestPending
 			sum := sha256.Sum256(data[:len(data)-sha256.Size])
 			copy(data[len(data)-sha256.Size:], sum[:])
-			return writeCardManifestRoot(card, mgmt, current, data)
+			return writeCardManifestObject(card, mgmt, cardManifestObject, data)
 		}
 	}
 	bank := byte(1)
 	if current != nil {
 		bank = cardManifestOtherBank(current.bank)
 	}
-	return publishEnrollmentPins(card, mgmt, p, bank, current)
+	return publishEnrollmentPins(card, mgmt, p, bank)
 }
 
-func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, bank byte, current *cardManifest) error {
+func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, bank byte) error {
 	data, shards, err := cardManifestEncode(p, bank)
 	if err != nil {
 		return err
 	}
-	// Verify the candidate references before changing either bank or the root.
-	// Otherwise a missing or changed certificate could publish broken pins.
-	for _, record := range p.Records {
-		if _, err := cardManifestCertificatePublic(card, record.Slot, sha256.Sum256(record.Public)); err != nil {
-			return err
-		}
+	if err := checkManifestCertificates(card, p); err != nil {
+		return err
 	}
 	if err := checkCardManifestBank(card, p.Serial, bank, len(shards)); err != nil {
 		return err
@@ -952,9 +929,24 @@ func publishEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins, ba
 			return err
 		}
 	}
-	if err := writeCardManifestRoot(card, mgmt, current, data); err != nil {
+	if err := writeCardManifestObject(card, mgmt, cardManifestObject, data); err != nil {
 		return err
 	}
+	return verifyPublishedEnrollment(card, p)
+}
+
+func checkManifestCertificates(card pqObjectReader, p *enrollmentPins) error {
+	// Verify candidate references before publishing pins to a missing or
+	// changed certificate.
+	for _, record := range p.Records {
+		if _, err := cardManifestCertificatePublic(card, record.Slot, sha256.Sum256(record.Public)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyPublishedEnrollment(card pqObjectReader, p *enrollmentPins) error {
 	published, err := readCardManifest(card, p.Serial, p.Pending)
 	if err != nil {
 		return fmt.Errorf("reading published card enrollment: %w", err)

@@ -40,12 +40,11 @@ func loadSetupState(yk runtimeToken) (setupState, error) {
 	return s, nil
 }
 
-func runSetupReconciliation(yk *setupCard, slots []setupSlot, cfg parsedConfig, hasConfigFile bool) error {
+func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig, hasConfigFile bool) error {
 	s, err := loadSetupState(yk)
 	if err != nil {
 		return err
 	}
-	yk.serial = s.serial
 	plan, err := planSetupReconciliation(yk, s.serial, slots, s.pins, s.store)
 	if err != nil {
 		return err
@@ -92,6 +91,9 @@ func runSetupReconciliation(yk *setupCard, slots []setupSlot, cfg parsedConfig, 
 			return printSetupIdentities(os.Stdout, yk, s.store, plan.changes, cfg.Attestation)
 		}
 	}
+	if _, _, err := preflightApplySetup(yk, s, plan); err != nil {
+		return err
+	}
 	printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
 	if !cfg.ExplicitSlots && s.pins == nil && len(slots) > 1 && slots[0].slotConfig == upstreamLegacySlot {
 		if err := confirmUpstreamUpgrade(); err != nil {
@@ -124,16 +126,31 @@ func runSetupReconciliation(yk *setupCard, slots []setupSlot, cfg parsedConfig, 
 		}
 		// Resuming publication must reuse the current credentials.
 		if !plan.recoveringManifest && (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
-			managementKey = setupPINAndManagementKey(yk, planNeedsIrisKey(yk, s, plan))
+			managementKey = setupPINAndManagementKey(yk.YubiKey, planNeedsIrisKey(yk, s, plan), yk.rememberPIN)
 		} else {
 			fmt.Println(setupMsgExistingDevice)
-			managementKey = retrieveManagementKey(yk)
+			managementKey = retrieveManagementKey(yk.YubiKey, yk.rememberPIN)
 		}
 		return managementKey
 	}
-	index, err := applySetupReconciliation(yk, s, plan, authorize, func(sc setupSlot) crypto.PublicKey {
-		return generateAndStoreKey(yk.YubiKey, authorize(), sc)
-	})
+	plan.confirmPendingRekey = pendingRekeyConfirmation(os.Stdout, confirmSetupReplacement)
+	var index *pqIndex
+	if firmwareBefore53(version) {
+		// Credential initialization precedes the recoverable object phase.
+		authorize()
+		if err := yk.verifyPIN(); err != nil {
+			return err
+		}
+		yk.objects, err = prepareSetupObjects(yk.YubiKey, s.serial, version, s, plan, setupConfirm)
+		if err != nil {
+			return err
+		}
+		index, err = applyRecoverableSetup(yk, s, plan, authorize)
+	} else {
+		index, err = applySetupReconciliation(yk, s, plan, authorize, func(sc setupSlot) crypto.PublicKey {
+			return generateAndStoreKey(yk.YubiKey, authorize(), sc)
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -161,6 +178,17 @@ func runSetupReconciliation(yk *setupCard, slots []setupSlot, cfg parsedConfig, 
 	}
 	printSetupComplete(os.Stdout, done)
 	return nil
+}
+
+// The callback itself is not serialized. Fresh setup and saved-plan recovery
+// install the same approval behavior without replanning from current YAML.
+func pendingRekeyConfirmation(out io.Writer, confirm func() error) func(slotConfig, string) error {
+	return func(slot slotConfig, oldSuite string) error {
+		if _, err := fmt.Fprintf(out, "\nSlot %02x still holds the original %s identity after interrupted setup. Replacing it with %s will destroy that key.\n", slot.Slot.Key, oldSuite, slot.pqSuite()); err != nil {
+			return err
+		}
+		return confirm()
+	}
 }
 
 func unverifiedPre53Slots(plan setupReconciliation) []slotConfig {

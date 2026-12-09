@@ -219,7 +219,7 @@ func publishTestEnrollment(t *testing.T, token interface {
 		if err := writeCardPQRecord(token, nil, key, &r, input.Seed, nil, true, false, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeHybridCertificate(token, nil, &r); err != nil {
+		if err := writeHybridCertificate(token, nil, &r, nil); err != nil {
 			t.Fatal(err)
 		}
 		f.Keys = append(f.Keys, r)

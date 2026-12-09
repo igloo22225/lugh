@@ -177,6 +177,7 @@ const (
 	msgAutoPQNoFreeSlot                    = "no free PQ slot for %s; free a slot or specify pq-slot to replace it"
 	msgAutoPQLayoutConflict                = "automatic PQ placement conflicts with the configured identities: %w"
 	msgAutoPQAlgorithmMismatch             = "saved on-token PQ identity %s does not match requested algorithm %s"
+	msgAutoPQSavedSlotConflict             = "slot %02x is already the PQ half of the saved identity in slot %02x; choose an unused piv-slot for the other identity"
 	msgAutoPQCheckSlot                     = "checking PQ slot %s for automatic placement: %w"
 	msgAutoPQCheckSavedIdentity            = "checking saved on-token PQ identity %s: %w"
 	msgAutoPQChangedIdentity               = "saved on-token PQ identity %s has changed"
@@ -451,7 +452,7 @@ const (
 	setupMsgPendingCertificateNotEmpty     = "pending PIV hybrid in slot %02x no longer has an empty certificate slot"
 	setupMsgAuthenticatePendingHybrid      = "authenticating pending hybrid in slot %02x: %w"
 	setupMsgDerivePendingHybrid            = "deriving pending PIV hybrid in slot %02x: %w"
-	setupMsgPendingHybridSuiteMismatch     = "pending PIV hybrid in slot %02x does not match the requested suite"
+	setupMsgPendingHybridSuiteMismatch     = "pending PIV hybrid in slot %02x contains %s, not the requested %s; setup cannot prove this is the identity approved for replacement"
 	setupMsgInvalidRecoveredPQLayout       = "invalid recovered PQ layout: %w"
 )
 
@@ -485,7 +486,7 @@ const (
 	promptReplacementWarningCiphertext = "ciphertext undecryptable."
 	promptReplacementQuestion          = "To approve the listed replacements, type “yes im sure i want to wipe keys” in ALL CAPS, without spaces: "
 	promptReplacementNotConfirmed      = "key replacement not confirmed; no keys were changed"
-	promptUnverifiedWarning            = "💥 You've got a YubiKey with firmware below 5.3 that has a management key set. We suspect you've previously used PIV for something other than yubikey-agent!\n" +
+	promptUnverifiedWarning            = "\n💥 You've got a YubiKey with firmware below 5.3 that has a management key set. We suspect you've previously used PIV for something!\n" +
 		"If you've previously generated keys and imported them into your YubiKey, it's impossible for us to identify them automatically.\n" +
 		"If you have done so, we may interpret the slot as 'empty' when it's currently in use. Keys generated on-YubiKey are identifiable automatically and will be flagged correctly.\n\n"
 	promptUnverifiedWithConfigQuestion    = "You've given us a config, which will have us generating keys in slots %s. Are you certain these slots are safe? Type yes im sure in all caps with no spaces to confirm: "

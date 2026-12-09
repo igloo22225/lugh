@@ -108,11 +108,12 @@ type enrollmentPins struct {
 	ExternalReplacements []externalHybridReplacement
 }
 
-// An approved external replacement can resume after removing its certificate,
-// but must not grant permission to replace a different key in the same slot.
+// A pending replacement pins the old key binding, or the exact certificate
+// digest when it does not also authorize replacing an unowned seed.
 type externalHybridReplacement struct {
-	Slot    byte
-	Binding [sha256.Size]byte
+	Slot            byte
+	Binding         [sha256.Size]byte
+	CertificateOnly bool // Does not authorize replacing an unowned seed entry.
 }
 
 // A pending native pair is authorized for regeneration, never for reuse.
@@ -327,7 +328,7 @@ func verifyPinnedToken(yk runtimeToken, p *enrollmentPins, slots []slotConfig) e
 func readAndValidateSplit(yk runtimeToken, serial uint32, slots []slotConfig) (*pqIndex, error) {
 	pins, err := readEnrollmentPins(yk, serial)
 	if errors.Is(err, piv.ErrNotFound) {
-		return nil, errors.New(enrollmentMissingPublicMetadata)
+		return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
 	}
 	if err != nil {
 		return nil, err
@@ -420,7 +421,31 @@ func possibleNativeSigningLayout(yk runtimeToken) (bool, error) {
 // Without a manifest, a seed object must not be silently exposed as a legacy
 // classical identity. Inspect all supported PIV data slots.
 func hasUntrackedCardPQSeed(yk runtimeToken) (bool, error) {
+	oldFirmware := firmwareBefore53(yk.Version())
 	for _, slot := range pivIdentitySlots() {
+		if oldFirmware {
+			// Staging can remove the certificate, and generation can invalidate
+			// the old seed binding. Structural ownership still proves that a
+			// missing enrollment is inconsistent; it does NOT make this seed a
+			// usable identity or authorize adopting it during setup.
+			card, ok := yk.(pqObjectReader)
+			if !ok {
+				return false, errCardPQObjectReadRequired
+			}
+			obj, err := readCardPQObject(card, byte(slot.Key))
+			if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			owned := obj.ownsHybrid()
+			clearCardPQObject(obj)
+			if owned {
+				return true, nil
+			}
+			continue
+		}
 		if owned, err := ownsCardPQSeed(yk, slot); err != nil || owned {
 			return owned, err
 		}
@@ -441,6 +466,25 @@ func ownsCardPQSeed(yk runtimeToken, slot piv.Slot) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if _, canAttest := yk.(attestationSource); firmwareBefore53(yk.Version()) && supportsSlotAttestation(yk.Version()) && canAttest {
+		// Stored certificates may be absent or stale during setup. Only the
+		// attested live key can establish a usable current binding here.
+		serial, err := yk.Serial()
+		if err != nil {
+			return false, err
+		}
+		info, err := splitKeyInfo(yk, serial)(slot)
+		if errors.Is(err, piv.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		binding, err = cardKeyBinding(info.PublicKey)
+		if err != nil {
+			return false, err
+		}
+	}
 	obj, err := readCardPQObjectBound(card, byte(slot.Key), binding, true)
 	if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
 		return false, nil
@@ -458,7 +502,7 @@ func checkUnpinnedPQState(yk runtimeToken) error {
 		return fmt.Errorf(enrollmentCheckPQDataFailed, err)
 	}
 	if untracked {
-		return errUnpinnedPQSeed
+		return setupRecoveryHint(yk, errUnpinnedPQSeed)
 	}
 	native, err := possibleNativeSigningLayout(yk)
 	if err != nil {
@@ -495,6 +539,11 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 		if err != nil && !errors.Is(err, piv.ErrNotFound) {
 			return nil, err
 		}
+		if pins == nil && firmwareBefore53(yk.Version()) {
+			if err := checkUnpinnedPQState(yk); err != nil {
+				return nil, err
+			}
+		}
 		if len(cfg.AutoPQ) != 0 {
 			slots, err = cfg.resolveAutoPQ(pins, nil, func(sc slotConfig, wire []byte) error {
 				return verifyAutoPQPin(yk, sc, wire)
@@ -528,7 +577,7 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 		}
 		if hasSplitSlots(slots) {
 			if pins == nil {
-				return nil, errors.New(enrollmentMissingPublicMetadata)
+				return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
 			}
 			if _, err := validatePinnedSplit(yk, serial, slots, pins); err != nil {
 				return nil, err

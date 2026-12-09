@@ -9,6 +9,7 @@ import (
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/mlkem"
+	"crypto/sha256"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -25,19 +26,28 @@ type setupChange struct {
 	adopt                          *pqRecord
 	previous                       *pqRecord         // Unpinned owned hybrid recovered during a pending replacement.
 	certificate                    *x509.Certificate // Exact certificate approved for replacement.
+	staleCertificate               bool              // Pending setup can replace this certificate after its key changed.
 	replaceExternalHybrid          bool              // Replace an unowned entry, never an agent-owned seed.
 	generate, newPQ, replace, skip bool
 	reason                         string
 }
 
+func (c setupChange) replacementCertificate() *x509.Certificate {
+	if c.staleCertificate || (c.generate && c.replace && c.newPQ) {
+		return c.certificate
+	}
+	return nil
+}
+
 type setupReconciliation struct {
-	slots              []slotConfig
-	changes            []setupChange
-	dropPQ             map[byte]bool
-	cardSlots          map[uint32]setupCardSlot
-	recoverPQ          map[byte]int
-	recoveringManifest bool
-	pendingChecked     bool
+	slots               []slotConfig
+	changes             []setupChange
+	dropPQ              map[byte]bool
+	cardSlots           map[uint32]setupCardSlot
+	recoverPQ           map[byte]int
+	recoveringManifest  bool
+	pendingChecked      bool
+	confirmPendingRekey func(slotConfig, string) error
 }
 
 // checkSetupLayout checks the merged layout, not just each input layout: a
@@ -646,23 +656,29 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 	}
 	change.certificate = cert
 	hybridCert := cert != nil && declaresPIVHybrid(cert)
+	if p.pending && s.isSplit() && cert != nil && cert.PublicKey != nil && !setupPublicEqual(state.info.PublicKey, cert.PublicKey) {
+		change.staleCertificate, err = p.pendingCertificateAllowed(s.Slot, cert)
+		if err != nil {
+			return err
+		}
+	}
+	var owned bool
+	if p.pending && hybridCert && record == nil && !change.staleCertificate {
+		if card, ok := p.yk.(pqObjectReader); ok {
+			obj, err := readCardPQObjectBound(card, byte(s.Slot.Key), cardSlotBinding(p.states, byte(s.Slot.Key)), true)
+			if err != nil && !errors.Is(err, piv.ErrNotFound) {
+				return err
+			}
+			owned = obj.ownsHybrid()
+			clearCardPQObject(obj)
+		}
+	}
 	// P-256 hybrid certificates cannot be adopted by this agent.
 	externalP256 := !p.pending && hybridCert && algorithm == piv.AlgorithmEC256 &&
 		setupPublicEqual(state.info.PublicKey, cert.PublicKey)
-	change.replaceExternalHybrid = s.isSplit() && record == nil &&
-		(externalP256 || p.hasPendingExternalBinding(s.Slot))
-	if hybridCert && record == nil && !change.replaceExternalHybrid {
-		var owned bool
-		if p.pending {
-			if card, ok := p.yk.(pqObjectReader); ok {
-				obj, err := readCardPQObjectBound(card, byte(s.Slot.Key), cardSlotBinding(p.states, byte(s.Slot.Key)), true)
-				if err != nil && !errors.Is(err, piv.ErrNotFound) {
-					return err
-				}
-				owned = obj.ownsHybrid()
-				clearCardPQObject(obj)
-			}
-		}
+	change.replaceExternalHybrid = s.isSplit() && record == nil && !owned && !change.staleCertificate &&
+		(externalP256 || ((hybridCert || cert == nil) && p.hasPendingExternalBinding(s.Slot)))
+	if hybridCert && record == nil && !change.replaceExternalHybrid && !change.staleCertificate {
 		if !s.isSplit() && !owned {
 			return fmt.Errorf(setupMsgUnownedHybridCertificate, s.Slot)
 		}
@@ -793,12 +809,29 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 func (p *setupPlanner) hasPendingExternalBinding(slot piv.Slot) bool {
 	if p.pending && p.old != nil {
 		for _, r := range p.old.ExternalReplacements {
-			if slot.Key == uint32(r.Slot) && bytes.Equal(r.Binding[:], cardSlotBinding(p.states, r.Slot)) {
+			if slot.Key == uint32(r.Slot) && !r.CertificateOnly && bytes.Equal(r.Binding[:], cardSlotBinding(p.states, r.Slot)) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func (p *setupPlanner) pendingCertificateAllowed(slot piv.Slot, cert *x509.Certificate) (bool, error) {
+	if p.old == nil {
+		return false, nil
+	}
+	for _, r := range p.old.ExternalReplacements {
+		if slot.Key != uint32(r.Slot) {
+			continue
+		}
+		if r.CertificateOnly {
+			return r.Binding == sha256.Sum256(cert.Raw), nil
+		}
+		binding, err := cardKeyBinding(cert.PublicKey)
+		return bytes.Equal(r.Binding[:], binding), err
+	}
+	return false, nil
 }
 
 func (p *setupPlanner) planLegacySlot(change setupChange, state setupCardSlot, algorithm piv.Algorithm, record *pqRecord, cert *x509.Certificate) error {
@@ -884,7 +917,9 @@ func (p *setupPlanner) checkGeneratedSlots() error {
 	for i := range p.plan.changes {
 		change := &p.plan.changes[i]
 		if !change.generate {
-			change.certificate = nil
+			if !change.staleCertificate {
+				change.certificate = nil
+			}
 			continue
 		}
 		slot := change.slot.Slot

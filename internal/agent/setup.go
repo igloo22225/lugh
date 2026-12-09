@@ -197,7 +197,7 @@ func parseTouchPolicy(s string) (piv.TouchPolicy, error) {
 	}
 }
 
-func retrieveManagementKey(yk *setupCard) []byte {
+func retrieveManagementKey(yk *piv.YubiKey, remember func([]byte)) []byte {
 	fmt.Print(setupMsgPINPrompt)
 	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
 	defer clear(pin)
@@ -215,16 +215,18 @@ func retrieveManagementKey(yk *setupCard) []byte {
 	if md == nil || md.ManagementKey == nil {
 		log.Fatalln(setupMsgNoStoredManagementKey)
 	}
-	yk.rememberPIN(pin)
+	if remember != nil {
+		remember(pin)
+	}
 	return *md.ManagementKey
 }
 
-func connectForSetup() (*piv.YubiKey, string) {
-	yk, reader, err := openYKReader()
+func connectForSetup() *piv.YubiKey {
+	yk, err := openYK()
 	if err != nil {
 		log.Fatalln(setupMsgConnectFailed, err)
 	}
-	return yk, reader
+	return yk
 }
 
 func runReset(yk *piv.YubiKey) {
@@ -353,7 +355,7 @@ func printSetupProviderWarnings(out io.Writer, version piv.Version, slots []slot
 		}
 		fmt.Fprintln(out, setupMsgSoftwarePQExplanation)
 		if version.Major < 6 {
-			fmt.Fprintln(out, setupMsgSoftwarePQFirmware)
+			fmt.Fprint(out, setupMsgSoftwarePQFirmware+"\n")
 		}
 		fmt.Fprintln(out, setupMsgSoftwarePQTrust)
 		fmt.Fprintln(out, setupMsgSoftwarePQClassical)
@@ -401,7 +403,7 @@ func printSetupComplete(out io.Writer, slots []setupSlot) {
 	fmt.Fprintln(out, setupMsgBackupReminder)
 }
 
-func makeSetupPQInputs(slots []slotConfig, classical map[piv.Slot]crypto.PublicKey) (_ []pqInput, err error) {
+func makeSetupPQSeeds(slots []slotConfig) (_ []pqInput, err error) {
 	var inputs []pqInput
 	defer func() {
 		if err != nil {
@@ -421,13 +423,35 @@ func makeSetupPQInputs(slots []slotConfig, classical map[piv.Slot]crypto.PublicK
 			clear(seed)
 			return nil, err
 		}
-		inputs = append(inputs, pqInput{Seed: seed})
-		record, err := deriveSetupPQRecord(sc, classical[sc.Slot], seed)
-		if err != nil {
-			return nil, err
+		inputs = append(inputs, pqInput{Slot: byte(sc.Slot.Key), Seed: seed})
+	}
+	return inputs, nil
+}
+
+func deriveSetupPQInputs(inputs []pqInput, slots []slotConfig, classical map[piv.Slot]crypto.PublicKey) error {
+	i := 0
+	for _, sc := range slots {
+		if !sc.isSplit() {
+			continue
 		}
-		inputs[len(inputs)-1].Slot = record.Slot
-		inputs[len(inputs)-1].Pub = record.Pub
+		record, err := deriveSetupPQRecord(sc, classical[sc.Slot], inputs[i].Seed)
+		if err != nil {
+			return err
+		}
+		inputs[i].Pub = record.Pub
+		i++
+	}
+	return nil
+}
+
+func makeSetupPQInputs(slots []slotConfig, classical map[piv.Slot]crypto.PublicKey) ([]pqInput, error) {
+	inputs, err := makeSetupPQSeeds(slots)
+	if err != nil {
+		return nil, err
+	}
+	if err := deriveSetupPQInputs(inputs, slots, classical); err != nil {
+		clearSetupPQInputs(inputs)
+		return nil, err
 	}
 	return inputs, nil
 }
@@ -587,7 +611,7 @@ func readNewPIVCredential(policy pivCredentialPolicy) ([]byte, error) {
 	}
 }
 
-func setupPINAndManagementKey(yk *setupCard, authorizePIN bool) []byte {
+func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool, remember func([]byte)) []byte {
 	policy := newPIVCredentialPolicy(yk.Version(), isKnownFIPSModel(yk))
 	fmt.Printf(setupMsgChooseCredential, policy.lengthDescription())
 	fmt.Println(setupMsgSharedCredential)
@@ -648,7 +672,7 @@ func setupPINAndManagementKey(yk *setupCard, authorizePIN bool) []byte {
 		}
 	}
 
-	yk.rememberPIN(pin)
+	remember(pin)
 	return key
 }
 

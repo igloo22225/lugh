@@ -240,6 +240,12 @@ The main difference is that it requires unlocking via `ssh-add -X` rather than u
 
 `yubikey-agent` also aims to provide an even smoother setup process.
 
+#### PIV enrollment on firmware before 5.3
+
+On the tested YubiKey 5.2.4, updating even a small PIV object can remove it and then fail when a later-created object exceeds **2,805 content bytes**. This strongly supports a device-side relocation defect; 5.3 is a conservative workaround boundary, not a proven firmware fix boundary.
+
+Setup owns cleanup and recovery, using `~/.ssh/yubikey-piv-objects-<serial>` on affected firmware. Initial normalization of unknown allocation order can fail; after interruption or failure, rerun `yubikey-agent -setup` with the same YubiKey on the same computer and retain the recovery file until completion. See [PIV object relocation and recovery](docs/piv-object-relocation.md) for the evidence, foreign-PIV inventory question, shared sealing-key safeguards, and qualification limits.
+
 ### Disclaimer
 
 This repository is a personal test/experiment and is not an official Cloudflare project. It is not supported, maintained, or endorsed by Cloudflare. Use at your own risk.

@@ -20,12 +20,11 @@ import (
 
 type manifestTestCard struct {
 	enrollmentTestToken
-	data                   map[uint32][]byte
-	certs                  map[uint32]*x509.Certificate
-	failWrite              uint32
-	dropWrite              uint32
-	loseObjectOnWriteError bool
-	writes                 int
+	data      map[uint32][]byte
+	certs     map[uint32]*x509.Certificate
+	failWrite uint32
+	dropWrite uint32
+	writes    int
 }
 
 func (c *manifestTestCard) ReadObject(tag uint32) ([]byte, error) {
@@ -50,9 +49,6 @@ func (c *manifestTestCard) WriteObject(_ []byte, tag uint32, data []byte) error 
 		return fmt.Errorf("card rejected %d-byte object", len(data))
 	}
 	if tag == c.failWrite {
-		if c.loseObjectOnWriteError {
-			delete(c.data, tag)
-		}
 		return errors.New("injected write failure")
 	}
 	if tag != c.dropWrite {
@@ -175,7 +171,6 @@ func TestCardManifestKEMCurveWireCompatibility(t *testing.T) {
 func TestCardManifestRoundTripPendingAndPublish(t *testing.T) {
 	card, pins, slots := manifestTestPins(t)
 	card.version = piv.Version{Major: 5, Minor: 3}
-	card.failWrite = cardManifestBackup // 5.3 must publish without a backup.
 	if _, err := readEnrollmentPins(card, pins.Serial); !errors.Is(err, piv.ErrNotFound) {
 		t.Fatalf("missing root did not report not-found: %v", err)
 	}
@@ -262,39 +257,6 @@ func TestCardManifestFailureKeepsPendingAndActiveData(t *testing.T) {
 	card.dropWrite = cardManifestShardTag(cardManifestOtherBank(old.bank), 0)
 	if err := writeEnrollmentPins(card, nil, pins, true); err == nil {
 		t.Fatal("silent write failure was not detected by read-back")
-	}
-}
-
-func TestCardManifestReplacementRetainsPendingEnrollment(t *testing.T) {
-	card, pins, _ := manifestTestPins(t)
-	card.version = piv.Version{Major: 5, Minor: 2, Patch: 3}
-	card.loseObjectOnWriteError = true
-	if err := writeEnrollmentPins(card, nil, pins, false); err != nil {
-		t.Fatal(err)
-	}
-	pending := *pins
-	pending.Pending = true
-	if err := writeEnrollmentPins(card, nil, &pending, true); err != nil {
-		t.Fatal(err)
-	}
-	card.failWrite = cardManifestObject
-	if err := writeEnrollmentPins(card, nil, pins, true); err == nil {
-		t.Fatal("interrupted root replacement reported success")
-	}
-	if _, err := readEnrollmentPins(card, pins.Serial); !errors.Is(err, errPendingEnrollment) {
-		t.Fatalf("runtime did not honor interrupted enrollment: %v", err)
-	}
-	got, err := readEnrollmentPinsForSetup(card, pins.Serial, true)
-	if err != nil || !cardManifestSamePins(got, &pending) {
-		t.Fatalf("setup lost the pending layout: %v", err)
-	}
-	card.failWrite = 0
-	if err := writeEnrollmentPins(card, nil, pins, true); err != nil {
-		t.Fatal(err)
-	}
-	got, err = readEnrollmentPins(card, pins.Serial)
-	if err != nil || !cardManifestSamePins(got, pins) {
-		t.Fatalf("setup could not finish publication: %v", err)
 	}
 }
 

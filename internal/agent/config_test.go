@@ -508,6 +508,30 @@ func TestAutomaticHybridUsesHardwarePins(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(offline, cfg.Slots) {
 		t.Fatalf("offline ignored configured fallback: %+v, %v", offline, err)
 	}
+
+	newSuite := strings.Replace(yaml, "ssh-mldsa44-ed25519", "ssh-mldsa87-p384", 1)
+	rekey := loadPlacementConfig(t, newSuite)
+	conflicting := loadPlacementConfig(t, newSuite+"  - name: other\n    algorithm: ssh-mldsa87-p384\n    piv-slot: \"83\"\n")
+	occupied := func(piv.Slot) (bool, error) { return true, nil }
+	if _, err := selectSetupForToken(card, conflicting, occupied); err == nil || !strings.Contains(err.Error(), "slot 83 is already the PQ half") {
+		t.Fatalf("setup did not explain the conflict with the saved PQ slot: %v", err)
+	}
+	selected, err = selectSetupForToken(card, rekey, occupied)
+	if err != nil {
+		t.Fatalf("setup rejected a same-slot algorithm change: %v", err)
+	}
+	prepared, err := preflightSetup(card.version, selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planSetupReconciliation(card, card.serial, prepared, pins, nil)
+	if err != nil || len(plan.changes) != 2 || !plan.changes[0].replace || !plan.changes[1].replace {
+		t.Fatalf("setup did not plan a replacement of both halves: %+v, %v", plan.changes, err)
+	}
+	if _, err := resolveRuntimeSlots(card, rekey); err == nil {
+		t.Fatal("runtime accepted the old keys for the requested new algorithm")
+	}
+
 	changed := bytes.Clone(composite.Classical().(ed25519.PublicKey))
 	changed[0]++
 	classical.PublicKey = ed25519.PublicKey(changed)
@@ -543,14 +567,13 @@ func TestSavedAutoPQMatchesP384Profiles(t *testing.T) {
 	} {
 		pq := slotConfig{Slot: piv.SlotSignature, Purpose: tc.base.Purpose, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: tc.base.Slot}
 		pins := &enrollmentPins{Slots: []enrollmentSlot{{Public: tc.wire}}}
-		if got, err := savedAutoPQ(tc.base, []slotConfig{pq}, pins, nil); err != nil || got.Slot != pq.Slot {
+		if got, err := savedAutoPQ(tc.base, []slotConfig{pq}, pins, nil, false); err != nil || got.Slot != pq.Slot {
 			t.Fatalf("saved P-384 profile not reused: %+v, %v", got, err)
 		}
 		wrong := tc.base
 		wrong.SignatureAlgorithm, wrong.KEMCurve = "", ""
-		if _, err := savedAutoPQ(wrong, []slotConfig{pq}, pins, nil); err == nil {
+		if _, err := savedAutoPQ(wrong, []slotConfig{pq}, pins, nil, false); err == nil {
 			t.Fatal("accepted a saved P-384 pair for a different requested profile")
 		}
 	}
 }
-

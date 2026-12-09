@@ -14,6 +14,7 @@ import (
 	"errors"
 	"math/big"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -149,6 +150,32 @@ func recoveryTestApply(t *testing.T, token *recoveryTestToken, state setupState,
 		token.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
 		return pub
 	})
+}
+
+func recoveryTestEnroll(t *testing.T, token *recoveryTestToken, slots []slotConfig) *pqIndex {
+	t.Helper()
+	state, plan, err := recoveryTestPlan(t, token, slots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := recoveryTestApply(t, token, state, plan, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token.verified = false
+	return index
+}
+
+func interruptBeforeRecoveryTestGeneration(t *testing.T, token *recoveryTestToken, state setupState, plan setupReconciliation) {
+	t.Helper()
+	token.failGeneration = true
+	defer func() {
+		token.failGeneration = false
+		if recovered := recover(); recovered != "generation interrupted" {
+			t.Fatalf("expected interrupted generation, got %v", recovered)
+		}
+	}()
+	_, _ = recoveryTestApply(t, token, state, plan, true)
 }
 
 func TestResumePendingPublicationPreservesSeedsAndPublicIDs(t *testing.T) {
@@ -427,24 +454,17 @@ func TestSetupReplacesOwnedHybridAndKeepsOtherEnrollment(t *testing.T) {
 	token := newRecoveryTestToken()
 	signing := defaultSplitSigningSlots()[0]
 	kem := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}
-	initial := []slotConfig{signing, kem}
-	s, plan, err := recoveryTestPlan(t, token, initial)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := recoveryTestApply(t, token, s, plan, true); err != nil {
-		t.Fatal(err)
-	}
+	recoveryTestEnroll(t, token, []slotConfig{signing, kem})
 	kept := bytes.Clone(token.objects[cardPQDataTag(byte(kem.Slot.Key))])
 	keptCert := bytes.Clone(token.certs[kem.Slot].Raw)
 	before := bytes.Clone(token.certs[signing.Slot].Raw)
 	signing.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
-	token.verified = false
-	s, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
+	s, plan, err := recoveryTestPlan(t, token, []slotConfig{signing})
 	if err != nil || !plan.changes[0].replace || !plan.changes[0].generate ||
 		!bytes.Equal(plan.changes[0].certificate.Raw, before) {
 		t.Fatalf("owned hybrid not scheduled for replacement: %v", err)
 	}
+	token.failDelete = true // Rekey must replace the certificate without deleting it.
 	if _, err := recoveryTestApply(t, token, s, plan, true); err != nil {
 		t.Fatal(err)
 	}
@@ -469,36 +489,53 @@ func TestSetupReplacesOwnedHybridAndKeepsOtherEnrollment(t *testing.T) {
 	}
 }
 
-func TestResumeInterruptedReplacementKeepsOtherIdentity(t *testing.T) {
-	for _, point := range []string{"pending marker", "certificate removed", "generated key", "PQ record", "certificate publication"} {
-		t.Run(point, func(t *testing.T) {
+func TestResumeInterruptedReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, point, sibling string
+	}{
+		{"pending marker", "pending marker", "pinned"},
+		{"generated key", "generated key", "pinned"},
+		{"PQ record", "PQ record", "pinned"},
+		{"certificate publication", "certificate publication", "pinned"},
+		{"empty marker", "pending marker", ""},
+		{"dormant record", "pending marker", "dormant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			token := newRecoveryTestToken()
 			signing := defaultSplitSigningSlots()[0]
 			kem := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}
-			state, plan, err := recoveryTestPlan(t, token, []slotConfig{signing, kem})
-			if err != nil {
-				t.Fatal(err)
+			if tc.sibling == "dormant" {
+				kem.KEMCurve = ""
 			}
-			initial, err := recoveryTestApply(t, token, state, plan, true)
-			if err != nil {
-				t.Fatal(err)
+			slots := []slotConfig{signing}
+			if tc.sibling != "" {
+				slots = append(slots, kem)
 			}
+			initial := recoveryTestEnroll(t, token, slots)
 			oldPublic := bytes.Clone(setupPQRecord(initial, byte(signing.Slot.Key)).Pub)
-			keptPublic := bytes.Clone(setupPQRecord(initial, byte(kem.Slot.Key)).Pub)
-			keptObject := bytes.Clone(token.objects[cardPQDataTag(byte(kem.Slot.Key))])
-			keptCert := bytes.Clone(token.certs[kem.Slot].Raw)
 			oldCert := bytes.Clone(token.certs[signing.Slot].Raw)
+			var keptPublic, keptObject, keptCert []byte
+			if tc.sibling != "" {
+				keptPublic = bytes.Clone(setupPQRecord(initial, byte(kem.Slot.Key)).Pub)
+				keptObject = bytes.Clone(token.objects[cardPQDataTag(byte(kem.Slot.Key))])
+				keptCert = bytes.Clone(token.certs[kem.Slot].Raw)
+			}
+			if tc.sibling == "dormant" {
+				pins, err := readEnrollmentPins(token, token.serial)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pins.Slots = pins.Slots[:1]
+				if err := writeEnrollmentPins(token, nil, pins, true); err != nil {
+					t.Fatal(err)
+				}
+			}
 			signing.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
-			token.verified = false
-			state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
+			state, plan, err := recoveryTestPlan(t, token, []slotConfig{signing})
 			if err != nil || !plan.changes[0].replace || !plan.changes[0].generate {
 				t.Fatalf("replacement was not planned: %v", err)
 			}
-			switch point {
-			case "pending marker":
-				token.failDelete = true
-			case "certificate removed":
-				token.failGeneration = true
+			switch tc.point {
 			case "generated key":
 				token.failPQWrite, token.failPQSlot = true, byte(signing.Slot.Key)
 			case "PQ record":
@@ -506,32 +543,27 @@ func TestResumeInterruptedReplacementKeepsOtherIdentity(t *testing.T) {
 			case "certificate publication":
 				token.failPublication = true
 			}
-			if token.failGeneration {
-				func() {
-					defer func() {
-						if recovered := recover(); recovered != "generation interrupted" {
-							t.Fatalf("expected interrupted generation, got %v", recovered)
-						}
-					}()
-					_, _ = recoveryTestApply(t, token, state, plan, true)
-				}()
+			if tc.point == "pending marker" {
+				interruptBeforeRecoveryTestGeneration(t, token, state, plan)
 			} else if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
 				t.Fatal("expected interrupted replacement")
 			}
-			token.failDelete, token.failGeneration, token.failPQWrite, token.failCertificate, token.failPublication = false, false, false, false, false
-			marker, err := readEnrollmentPinsForSetup(token, token.serial, true)
-			if err != nil || !marker.Pending || len(marker.Slots) != 1 || marker.Slots[0].Slot != kem.Slot.Key ||
-				len(marker.Records) != 1 || marker.Records[0].Slot != byte(kem.Slot.Key) {
-				t.Fatalf("pending marker did not retain only the unrelated identity: %+v, %v", marker, err)
+			token.failPQWrite, token.failCertificate, token.failPublication = false, false, false
+			wantSlots, wantRecords := 0, 0
+			if tc.sibling == "pinned" {
+				wantSlots = 1
 			}
-			if point == "pending marker" {
-				if !bytes.Equal(token.certs[signing.Slot].Raw, oldCert) {
-					t.Fatal("certificate changed before the injected interruption")
-				}
-			} else if point == "certificate removed" || point == "generated key" || point == "PQ record" {
-				if _, err := token.Certificate(signing.Slot); !errors.Is(err, piv.ErrNotFound) {
-					t.Fatalf("old certificate survived key generation: %v", err)
-				}
+			if tc.sibling != "" {
+				wantRecords = 1
+			}
+			marker, err := readEnrollmentPinsForSetup(token, token.serial, true)
+			if err != nil || !marker.Pending || len(marker.Slots) != wantSlots || len(marker.Records) != wantRecords ||
+				(wantSlots != 0 && marker.Slots[0].Slot != kem.Slot.Key) ||
+				(wantRecords != 0 && marker.Records[0].Slot != byte(kem.Slot.Key)) {
+				t.Fatalf("unexpected pending marker: %+v, %v", marker, err)
+			}
+			if tc.point != "certificate publication" && (token.certs[signing.Slot] == nil || !bytes.Equal(token.certs[signing.Slot].Raw, oldCert)) {
+				t.Fatal("old certificate did not survive until publication of its replacement")
 			}
 			generations := token.generations
 			token.verified = false
@@ -539,102 +571,43 @@ func TestResumeInterruptedReplacementKeepsOtherIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("planning recovery: %v", err)
 			}
-			result, err := recoveryTestApply(t, token, state, plan, point == "pending marker" || point == "certificate removed" || point == "generated key")
+			regenerate := tc.point == "pending marker" || tc.point == "generated key"
+			result, err := recoveryTestApply(t, token, state, plan, regenerate)
 			if err != nil {
 				t.Fatalf("resuming replacement: %v", err)
 			}
-			wantGenerations := generations
-			if point == "pending marker" || point == "certificate removed" || point == "generated key" {
-				wantGenerations++
+			if regenerate {
+				generations++
 			}
-			if token.generations != wantGenerations {
-				t.Fatalf("unexpected generation count: got %d, want %d", token.generations, wantGenerations)
+			if token.generations != generations {
+				t.Fatalf("unexpected generation count: got %d, want %d", token.generations, generations)
 			}
-			if !bytes.Equal(keptObject, token.objects[cardPQDataTag(byte(kem.Slot.Key))]) ||
-				!bytes.Equal(keptCert, token.certs[kem.Slot].Raw) ||
-				!bytes.Equal(keptPublic, setupPQRecord(result, byte(kem.Slot.Key)).Pub) {
-				t.Fatal("recovery changed the unrelated identity")
+			if tc.sibling != "" {
+				if !bytes.Equal(token.objects[cardPQDataTag(byte(kem.Slot.Key))], keptObject) ||
+					!bytes.Equal(token.certs[kem.Slot].Raw, keptCert) {
+					t.Fatal("recovery changed the unrelated identity")
+				}
 			}
 			pins, err := readEnrollmentPins(token, token.serial)
-			if err != nil || pins.Pending || len(pins.Slots) != 2 {
+			if err != nil || pins.Pending || len(pins.Slots) != wantSlots+1 {
 				t.Fatalf("replacement enrollment was not published: %+v, %v", pins, err)
 			}
 			record := setupPQRecord(result, byte(signing.Slot.Key))
 			if record == nil || bytes.Equal(record.Pub, oldPublic) {
 				t.Fatal("replacement hybrid was not published")
 			}
-			if _, err := readAndValidateSplit(token, token.serial, []slotConfig{kem, signing}); err != nil {
-				t.Fatalf("replacement hybrid is unusable: %v", err)
-			}
-		})
-	}
-}
-
-func TestResumeReplacementWithoutPinnedSlots(t *testing.T) {
-	for _, dormant := range []bool{false, true} {
-		name := "empty"
-		if dormant {
-			name = "dormant record"
-		}
-		t.Run(name, func(t *testing.T) {
-			token := newRecoveryTestToken()
-			signing := defaultSplitSigningSlots()[0]
-			kem := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split"}
-			slots := []slotConfig{signing}
-			if dormant {
+			slots = []slotConfig{signing}
+			if tc.sibling == "pinned" {
 				slots = append(slots, kem)
 			}
-			state, plan, err := recoveryTestPlan(t, token, slots)
+			result, err = readAndValidateSplit(token, token.serial, slots)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("replacement hybrid is unusable: %v", err)
 			}
-			if _, err := recoveryTestApply(t, token, state, plan, true); err != nil {
-				t.Fatal(err)
-			}
-			pins, err := readEnrollmentPins(token, token.serial)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var kept enrollmentRecord
-			var object []byte
-			if dormant {
-				kept = pins.Records[1]
-				object = bytes.Clone(token.objects[cardPQDataTag(kept.Slot)])
-				pins.Slots = pins.Slots[:1]
-				if err := writeEnrollmentPins(token, nil, pins, true); err != nil {
-					t.Fatal(err)
-				}
-			}
-			signing.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
-			token.verified = false
-			state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
-			if err != nil {
-				t.Fatal(err)
-			}
-			token.failDelete = true
-			if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
-				t.Fatal("expected interrupted certificate removal")
-			}
-			token.failDelete, token.verified = false, false
-			marker, err := readEnrollmentPinsForSetup(token, token.serial, true)
-			if err != nil || !marker.Pending || len(marker.Slots) != 0 || (len(marker.Records) != 0) != dormant {
-				t.Fatalf("unexpected pending marker: %+v, %v", marker, err)
-			}
-			state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := recoveryTestApply(t, token, state, plan, true); err != nil {
-				t.Fatal(err)
-			}
-			result, err := readAndValidateSplit(token, token.serial, []slotConfig{signing})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if dormant {
-				record := setupPQRecord(result, kept.Slot)
-				if record == nil || !bytes.Equal(record.Pub, kept.Public) || !bytes.Equal(token.objects[cardPQDataTag(kept.Slot)], object) {
-					t.Fatal("recovery changed the dormant record")
+			if tc.sibling != "" {
+				record := setupPQRecord(result, byte(kem.Slot.Key))
+				if record == nil || !bytes.Equal(record.Pub, keptPublic) {
+					t.Fatal("published enrollment changed the unrelated identity")
 				}
 			}
 		})
@@ -642,105 +615,65 @@ func TestResumeReplacementWithoutPinnedSlots(t *testing.T) {
 }
 
 func TestPendingReplacementRefusesUnownedHybrid(t *testing.T) {
-	t.Run("hybrid", func(t *testing.T) {
-		token := newRecoveryTestToken()
-		signing := defaultSplitSigningSlots()[0]
-		kem := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}
-		state, plan, err := recoveryTestPlan(t, token, []slotConfig{signing, kem})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := recoveryTestApply(t, token, state, plan, true); err != nil {
-			t.Fatal(err)
-		}
-		signing.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
-		token.verified = false
-		state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
-		if err != nil {
-			t.Fatal(err)
-		}
-		token.failDelete = true
-		if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
-			t.Fatal("expected interrupted certificate removal")
-		}
-		token.failDelete = false
-		tag := cardPQDataTag(byte(signing.Slot.Key))
-		obj, err := parseCardPQObject(byte(signing.Slot.Key), token.objects[tag])
-		if err != nil || !obj.ownsHybrid() {
-			t.Fatalf("missing owned hybrid: %v", err)
-		}
-		external := append([]byte(cardPQDataMagic), obj.binding...)
-		external = append(external, obj.entries[obj.hybrid].raw...)
-		token.objects[tag] = bytes.Clone(external)
-		cert := bytes.Clone(token.certs[signing.Slot].Raw)
-		token.verified = false
-		token.writes = nil
-		generations := token.generations
-		state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
-		if err == nil {
-			_, err = recoveryTestApply(t, token, state, plan, false)
-		}
-		if err == nil || len(token.writes) != 0 || token.generations != generations ||
-			!bytes.Equal(external, token.objects[tag]) || !bytes.Equal(cert, token.certs[signing.Slot].Raw) {
-			t.Fatalf("unowned hybrid was not protected: %v", err)
-		}
-	})
+	token := newRecoveryTestToken()
+	signing := defaultSplitSigningSlots()[0]
+	kem := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}
+	recoveryTestEnroll(t, token, []slotConfig{signing, kem})
+	signing.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
+	state, plan, err := recoveryTestPlan(t, token, []slotConfig{signing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interruptBeforeRecoveryTestGeneration(t, token, state, plan)
+	tag := cardPQDataTag(byte(signing.Slot.Key))
+	obj, err := parseCardPQObject(byte(signing.Slot.Key), token.objects[tag])
+	if err != nil || !obj.ownsHybrid() {
+		t.Fatalf("missing owned hybrid: %v", err)
+	}
+	external := append([]byte(cardPQDataMagic), obj.binding...)
+	external = append(external, obj.entries[obj.hybrid].raw...)
+	token.objects[tag] = bytes.Clone(external)
+	cert := bytes.Clone(token.certs[signing.Slot].Raw)
+	token.verified = false
+	token.writes = nil
+	generations := token.generations
+	state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
+	if err == nil {
+		_, err = recoveryTestApply(t, token, state, plan, false)
+	}
+	if err == nil || len(token.writes) != 0 || token.generations != generations ||
+		!bytes.Equal(external, token.objects[tag]) || !bytes.Equal(cert, token.certs[signing.Slot].Raw) {
+		t.Fatalf("unowned hybrid was not protected: %v", err)
+	}
 }
 
 func TestPendingReplacementAuthenticatesOldSeed(t *testing.T) {
-	for _, name := range []string{"before marker", "with certificate", "after certificate removal"} {
-		t.Run(name, func(t *testing.T) {
-			token := newRecoveryTestToken()
-			signing := defaultSplitSigningSlots()[0]
-			kem := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}
-			state, plan, err := recoveryTestPlan(t, token, []slotConfig{signing, kem})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := recoveryTestApply(t, token, state, plan, true); err != nil {
-				t.Fatal(err)
-			}
-			signing.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
-			token.verified = false
-			if name != "before marker" {
-				state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
-				if err != nil {
-					t.Fatal(err)
-				}
-				token.failDelete = true
-				if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
-					t.Fatal("expected interrupted certificate removal")
-				}
-				token.failDelete = false
-				if name == "after certificate removal" {
-					delete(token.certs, signing.Slot)
-				}
-			}
-			manifest := bytes.Clone(token.objects[cardManifestObject])
-			tag := cardPQDataTag(byte(signing.Slot.Key))
-			obj, err := readCardPQObject(token, byte(signing.Slot.Key))
-			if err != nil || !obj.ownsHybrid() {
-				t.Fatalf("missing owned hybrid: %v", err)
-			}
-			ciphertext := obj.entries[obj.hybrid].value
-			offset := bytes.Index(token.objects[tag], ciphertext)
-			if offset < 0 {
-				t.Fatal("hybrid ciphertext not found")
-			}
-			token.objects[tag][offset+len(ciphertext)-1]++
-			clearCardPQObject(obj)
-			token.verified = false
-			token.writes = nil
-			generations := token.generations
-			state, plan, err = recoveryTestPlan(t, token, []slotConfig{signing})
-			if err == nil {
-				_, err = recoveryTestApply(t, token, state, plan, false)
-			}
-			if err == nil || len(token.writes) != 0 || token.generations != generations ||
-				!bytes.Equal(manifest, token.objects[cardManifestObject]) {
-				t.Fatalf("unauthenticated seed was replaced: %v", err)
-			}
-		})
+	token := newRecoveryTestToken()
+	signing := defaultSplitSigningSlots()[0]
+	recoveryTestEnroll(t, token, []slotConfig{signing})
+	signing.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
+	manifest := bytes.Clone(token.objects[cardManifestObject])
+	tag := cardPQDataTag(byte(signing.Slot.Key))
+	obj, err := readCardPQObject(token, byte(signing.Slot.Key))
+	if err != nil || !obj.ownsHybrid() {
+		t.Fatalf("missing owned hybrid: %v", err)
+	}
+	ciphertext := obj.entries[obj.hybrid].value
+	offset := bytes.Index(token.objects[tag], ciphertext)
+	if offset < 0 {
+		t.Fatal("hybrid ciphertext not found")
+	}
+	token.objects[tag][offset+len(ciphertext)-1]++
+	clearCardPQObject(obj)
+	token.writes = nil
+	generations := token.generations
+	state, plan, err := recoveryTestPlan(t, token, []slotConfig{signing})
+	if err == nil {
+		_, err = recoveryTestApply(t, token, state, plan, false)
+	}
+	if err == nil || len(token.writes) != 0 || token.generations != generations ||
+		!bytes.Equal(manifest, token.objects[cardManifestObject]) {
+		t.Fatalf("unauthenticated old seed was replaced: %v", err)
 	}
 }
 
@@ -812,6 +745,104 @@ func TestPendingRecoveryRejectsDifferentHybridSuite(t *testing.T) {
 	}
 	if err == nil || len(token.writes) != 0 || token.generations != generations {
 		t.Fatalf("pending seed was rebound to another suite: %v", err)
+	}
+}
+
+func TestPendingRekeyCanReplaceVerifiedOldSeedAfterApproval(t *testing.T) {
+	token := newRecoveryTestToken()
+	slot := piv.SlotAuthentication
+	signing := slotConfig{Slot: slot, Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384}
+	agreement := slotConfig{Slot: slot, Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}
+	recoveryTestEnroll(t, token, []slotConfig{signing})
+	state, plan, err := recoveryTestPlan(t, token, []slotConfig{agreement})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interruptBeforeRecoveryTestGeneration(t, token, state, plan)
+	// An older delete-first build could lose the certificate before generation.
+	delete(token.certs, slot)
+	token.verified, token.writes = false, nil
+	state, plan, err = recoveryTestPlan(t, token, []slotConfig{agreement})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recoveryTestApply(t, token, state, plan, false); err == nil || len(token.writes) != 0 {
+		t.Fatalf("old seed was accepted for replacement without approval: %v", err)
+	}
+
+	b, err := newSetupBackup(state.serial, setupTestVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Scope, b.Phase = "agent-only", "applying"
+	tx := &setupObjects{path: filepath.Join(t.TempDir(), "backup"), b: b}
+	if err := tx.checkpointPlan(state, plan); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(tx.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := func() {
+		t.Helper()
+		tx.b, err = loadSetupBackup(tx.path, state.serial, setupTestVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, plan, err = tx.b.plan()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	restore()
+	declined := errors.New("replacement declined")
+	var prompt bytes.Buffer
+	plan.confirmPendingRekey = pendingRekeyConfirmation(&prompt, func() error { return declined })
+	token.verified = false
+	generations := token.generations
+	if _, err := recoveryTestApply(t, token, state, plan, false); !errors.Is(err, declined) {
+		t.Fatalf("saved-plan decline was not honored: %v", err)
+	}
+	after, err := os.ReadFile(tx.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) || len(token.writes) != 0 || token.generations != generations || token.certs[slot] != nil {
+		t.Fatal("declined refinement mutated card or checkpoint")
+	}
+
+	restore()
+	prompt.Reset()
+	plan.confirmPendingRekey = pendingRekeyConfirmation(&prompt, func() error { return nil })
+	token.verified = true
+	key, err := readCardPQKey(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key)
+	previous, err := resolveDroppedPQRecords(token, state, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recoverPendingSetupRecords(token, token, state, &plan, key, previous); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt.String(), "Slot 9a") ||
+		!strings.Contains(prompt.String(), signing.pqSuite()) || !strings.Contains(prompt.String(), agreement.pqSuite()) {
+		t.Fatal("resumed confirmation omitted slot or old/new suites")
+	}
+	if err := tx.checkpointPlan(state, plan); err != nil {
+		t.Fatal(err)
+	}
+	restore()
+	if !plan.changes[0].generate || plan.changes[0].previous == nil || len(plan.recoverPQ) != 0 || len(token.writes) != 0 || token.generations != generations {
+		t.Fatal("approved refinement was not durable before mutation")
+	}
+	if _, err := recoveryTestApply(t, token, state, plan, true); err != nil {
+		t.Fatalf("could not finish the approved rekey: %v", err)
+	}
+	if _, err := readAndValidateSplit(token, token.serial, []slotConfig{agreement}); err != nil {
+		t.Fatalf("replacement could not be read after publication: %v", err)
 	}
 }
 
