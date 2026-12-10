@@ -11,7 +11,7 @@ Lugh is a seamless ssh-agent for PIV-enabled smartcards, most notably Yubikeys.
 
 Written in pure Go, it's based on [github.com/go-piv/piv-go](https://github.com/go-piv/piv-go) and [golang.org/x/crypto/ssh](https://golang.org/x/crypto/ssh).
 
-![](https://user-images.githubusercontent.com/1225294/81489747-63a03b00-9247-11ea-923a-b7434bcf7fd1.png)
+![](https://github.com/user-attachments/assets/84e08942-0768-48dd-b8ed-9a9590431211)
 
 ### Building from source
 
