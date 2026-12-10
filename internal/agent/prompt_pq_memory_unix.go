@@ -1,4 +1,4 @@
-// Copyright 2026 yubikey-agent contributors
+// Copyright 2026 lugh contributors
 //
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.

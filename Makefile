@@ -1,7 +1,7 @@
 .PHONY: build hardware
 
 # macOS builds get the hardened runtime to protect the agent's memory.
-SIGN = if [ "$$(go env GOOS)" = darwin ]; then codesign --force --sign - --options runtime yubikey-agent; fi
+SIGN = if [ "$$(go env GOOS)" = darwin ]; then codesign --force --sign - --options runtime lugh; fi
 
 build:
 	go build .

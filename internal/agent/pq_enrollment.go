@@ -14,8 +14,8 @@ import (
 	"slices"
 	"strings"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
+	"github.com/igloo22225/lugh/internal/pqwire"
 )
 
 // runtimeToken permits all resolution and binding checks to run against a card

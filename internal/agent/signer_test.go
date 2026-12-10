@@ -192,7 +192,7 @@ func TestListenSocketPermissions(t *testing.T) {
 // to 103 bytes and $TMPDIR alone is ~49.
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "yka")
+	dir, err := os.MkdirTemp("/tmp", "lugh")
 	if err != nil {
 		t.Fatal(err)
 	}

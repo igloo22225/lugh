@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
+	"github.com/igloo22225/lugh/internal/pqwire"
 )
 
 // Read the binding before parsing a new slot's entries, since stale data is

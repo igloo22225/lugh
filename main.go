@@ -6,7 +6,7 @@
 
 package main
 
-import "filippo.io/yubikey-agent/internal/agent"
+import "github.com/igloo22225/lugh/internal/agent"
 
 func main() {
 	agent.Run()

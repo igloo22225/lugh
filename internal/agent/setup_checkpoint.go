@@ -157,7 +157,7 @@ type setupSavedSeed struct {
 }
 
 func (t *setupObjects) seedAAD(slot byte, suite string) []byte {
-	return []byte(fmt.Sprintf("yubikey-agent/setup-recovery/v1/%s/%d/%02x/%s", t.b.Operation, t.b.Serial, slot, suite))
+	return []byte(fmt.Sprintf("lugh/setup-recovery/v1/%s/%d/%02x/%s", t.b.Operation, t.b.Serial, slot, suite))
 }
 
 func (t *setupObjects) seeds(slots []slotConfig, plan setupReconciliation, key []byte) ([]pqInput, error) {

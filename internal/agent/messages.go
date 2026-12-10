@@ -1,42 +1,42 @@
 package agent
 
 // Command-line help and validation.
-const cliUsageIntro = `Usage of yubikey-agent:
+const cliUsageIntro = `Usage of lugh:
 
   Setup:
-	yubikey-agent -setup
+	lugh -setup
 		Provision PQ signing on a fresh supported token; KEM requires explicit YAML configuration.
 `
 
 const cliUsageDetails = `
-	yubikey-agent -setup -config CONFIG
+	lugh -setup -config CONFIG
 		Provision the identities defined in the config file.
 
   Dump:
-	yubikey-agent -dump
+	lugh -dump
 		Show all public keys in the layout saved on the connected YubiKey
 		(the Authentication slot on legacy or unprovisioned keys).
 
-	yubikey-agent -dump -config CONFIG
+	lugh -dump -config CONFIG
 		Show public keys for identities in the config file. If
 		attestation is enabled in the config, attestation strings
 		are printed alongside each key.
 
   PIV storage:
-	yubikey-agent -storage
+	lugh -storage
 		Show per-key and shared PIV storage (firmware below 6).
 		Prompts for the PIV PIN if needed to count protected objects.
 
   Verify attestations offline:
-	yubikey-agent -config CONFIG -verify-attestation PAIRS -public-keys KEYS
+	lugh -config CONFIG -verify-attestation PAIRS -public-keys KEYS
 		Check certificate pairs against OpenSSH public keys, one entry per line.
 		Requires attestation: true in CONFIG. Does not check a trusted root.
 
   Agent:
-	yubikey-agent -l PATH
+	lugh -l PATH
 		Run the saved enrollment (default socket: PATH).
 
-	yubikey-agent -l PATH -config CONFIG
+	lugh -l PATH -config CONFIG
 		Run one socket per identity; paired classical slots are components only.
 		PATH is used as a base: each named identity
 		produces PATH-<name> (e.g. -l /tmp/agent.sock with an identity
@@ -44,7 +44,7 @@ const cliUsageDetails = `
 		for PATH itself; omitting name uses the slot name.
 
   Quiet:
-	yubikey-agent -q
+	lugh -q
 
 		(Darwin only) don't beep on press notifications.
 
@@ -74,7 +74,7 @@ const (
 	cliSetupDumpConflict      = "-setup and -dump are mutually exclusive"
 	cliResetRequiresSetup     = "-really-delete-all-piv-keys requires -setup"
 	cliResetConflict          = "-really-delete-all-piv-keys cannot be combined with -config; run it alone, then run -setup"
-	cliResetComplete          = "✅ PIV applet reset. Run yubikey-agent -setup to provision a new key."
+	cliResetComplete          = "✅ PIV applet reset. Run lugh -setup to provision a new key."
 	cliConfigLoadFailed       = "Failed to load config:"
 	cliVerifyNeedsAttestation = "attestation verification requires attestation: true in the config"
 )
@@ -91,10 +91,10 @@ const (
 const (
 	daemonSwapWarning               = "Warning: post-quantum secrets may be written to swap (%v). Run the agent with the systemd unit; see systemd.md."
 	daemonSlotPurposeMismatch       = "slot %s is configured for %s but does not contain a P-256 key: %w"
-	daemonBackgroundWarning         = "Warning: yubikey-agent is meant to run as a background daemon."
+	daemonBackgroundWarning         = "Warning: lugh is meant to run as a background daemon."
 	daemonMultipleInstancesWarning  = "Running multiple instances is likely to lead to conflicts."
 	daemonServiceSuggestion         = "Consider using the launchd or systemd services."
-	daemonPQUpgradeSuggestion       = "A post-quantum key can be added next to your existing key: run yubikey-agent -setup. It will be served on %s-pq."
+	daemonPQUpgradeSuggestion       = "A post-quantum key can be added next to your existing key: run lugh -setup. It will be served on %s-pq."
 	daemonConfigMismatch            = "Slot configuration mismatch:"
 	daemonRemoveSocketFailed        = "failed to remove old agent socket: %w"
 	daemonCreateSocketFolderFailed  = "failed to create UNIX socket folder: %w"
@@ -309,7 +309,7 @@ const (
 	setupMsgComplete                  = "✅ Done! This YubiKey is ready to go."
 	setupMsgTouchRequired             = "🤏 When the YubiKey blinks, touch it to authorize the operation."
 	setupMsgTouchCachedHint           = "🤏 When the YubiKey blinks, touch it to authorize the operation (cached for 15s)."
-	setupMsgNextSteps                 = "Next steps: ensure yubikey-agent is running via launchd, systemd, or another service."
+	setupMsgNextSteps                 = "Next steps: ensure lugh is running via launchd, systemd, or another service."
 	setupMsgBaseSSHNextSteps          = `Set SSH_AUTH_SOCK to the base socket and test with "ssh-add -L".`
 	setupMsgNamedSSHNextSteps         = "For named SSH identities, run with -l PATH and set IdentityAgent"
 	setupMsgNamedSSHConfig            = "to PATH-<name> in your SSH config."
@@ -487,7 +487,7 @@ const (
 	setupMsgInvalidSavedControlID    = "invalid saved control object ID"
 	setupMsgInvalidOutstandingIntent = "invalid outstanding object intent"
 	setupMsgInvalidRecoveryOrder     = "invalid recovery object order"
-	setupMsgRecoveryInstruction      = "💀 If setup is interrupted, run `yubikey-agent -setup` again with this same YubiKey on this computer to restore saved objects and finish setup. Do not reset PIV or delete the recovery file: %s."
+	setupMsgRecoveryInstruction      = "💀 If setup is interrupted, run `lugh -setup` again with this same YubiKey on this computer to restore saved objects and finish setup. Do not reset PIV or delete the recovery file: %s."
 
 	setupMsgApprovedKeyChanged               = "approved original key changed in setup plan"
 	setupMsgCannotChangePendingKeygen        = "cannot change a pending key generation approval"
@@ -590,34 +590,34 @@ const (
 	promptUnverifiedWithoutConfigQuestion = "We're running without a config. Slot %s looks like it's free - are you certain there is no imported key present in the slot? Type yes im sure in all caps with no spaces to confirm: "
 	promptUnverifiedNotConfirmed          = "setup not confirmed; no keys were changed"
 	promptSetupConfirmTerminalError       = "setup confirmation requires an interactive terminal"
-	promptSetupInventoryQuestion          = "☢️ Due to firmware misbehavior on this version of Yubikey firmware, we're going to need to do some object shuffling before we can re-generate a key. We know about yubikey-agent generated keys. In order to do this correctly, we need to know if you've used other applications so that we can scan for them and handle them appropriately, which will take ~60 seconds. Have you used other non-yubikey agent applications with this Yubikey's PIV mode? [y/N]: "
+	promptSetupInventoryQuestion          = "☢️ Due to firmware misbehavior on this version of Yubikey firmware, we're going to need to do some object shuffling before we can re-generate a key. We know about lugh (and legacy yubikey-agent) generated keys. In order to do this correctly, we need to know if you've used other applications so that we can scan for them and handle them appropriately, which will take ~60 seconds. Have you used other applications with this Yubikey's PIV mode? [y/N]: "
 	promptSetupForeignInventoryQuestion   = "☢️ Due to firmware misbehavior on this version of Yubikey firmware, setup needs to shuffle PIV objects before making changes. Other applications' PIV data was found on this YubiKey, so a full scan of all PIV objects (~60 seconds) is required to preserve it safely. Run the full scan and continue? [y/N]: "
 	promptSetupIrisBackupQuestion         = "🚸 The Iris object containing the shared encryption key that protects your PQ key material is abnormally large (%d bytes; normally 36), on YubiKey %d. Setup must temporarily back up that object, including the encryption key, to %s. This exposes the sealing key on disk, where access to it can compromise your sealed PQ material. The file is restricted to your user and removed after setup succeeds. If interrupted, it persists until you rerun setup and recovery finishes. Continue with this backup? [y/N]: "
 	promptSetupAmbiguousKeyQuestion       = "YubiKey %d, slot %02x has an uncheckpointed changed key matching the approved algorithm and PIN/touch policies.\nPublic key fingerprints (SHA-256 of SPKI):\n  Previous: %s\n  Existing: %s\nThis could be this setup's generation with a lost reply/checkpoint, or a key generated by another application. Attestation cannot prove which operation generated it. Approving attributes this existing key to the saved setup; it will NOT be regenerated and the old private key cannot be restored.\nUse THIS EXISTING key to complete the saved setup? [y/N]: "
 
 	promptPINLockoutInstructions = `The YubiKey PIV PIN is blocked (0 retries remaining).
 
-If yubikey-agent is running, release its card lock first with:
-  killall -HUP yubikey-agent
+If lugh is running, release its card lock first with:
+  killall -HUP lugh
 or:
   ssh-add -D
 Then unblock the PIN using the PUK:
   ykman piv access unblock-pin
-The command yubikey-agent -setup initially sets the PUK to the same value as the PIN.
+The command lugh -setup initially sets the PUK to the same value as the PIN.
 
 If all PUK attempts are also exhausted, the keys on the YubiKey are
 permanently irrecoverable. Reset the PIV applet (this erases all PIV keys):
-  yubikey-agent -setup -really-delete-all-piv-keys
+  lugh -setup -really-delete-all-piv-keys
 Then provision new keys:
-  yubikey-agent -setup`
+  lugh -setup`
 
 	notificationTouchMessage     = "Please touch your YubiKey for %s."
-	notificationTouchTitle       = "YubiKey-Agent touch requested"
+	notificationTouchTitle       = "Lugh touch requested"
 	notificationAutoClearButton  = "This alert will automatically clear itself."
 	notificationUnsupportedError = "touch notifications are unsupported on %s"
 	notificationStartError       = "start touch notification: %w"
 	notificationBusConnectError  = "connect to the desktop session bus: %w"
-	notificationApplicationName  = "YubiKey-Agent"
+	notificationApplicationName  = "Lugh"
 	notificationSendError        = "send desktop notification: %w"
 	notificationDismissError     = "Failed to dismiss desktop notification:"
 
@@ -655,7 +655,7 @@ const (
 	enrollmentProvisioningIncomplete       = "incomplete enrollment provisioning; finish or reset setup before using this token"
 	enrollmentSplitMetadataMismatch        = "split identity %s differs from on-card public metadata"
 	enrollmentSoftwarePQNeedsHardwareBuild = "software PQ identities %s cannot be used: this YubiKey supports native hardware post-quantum keys; see the README for hardware build instructions, then re-run -setup"
-	enrollmentSoftwarePQNeedsNewLayout     = "software PQ identities %s cannot be used on firmware 6 or later; re-run yubikey-agent -setup with free slots or explicit pq-slot values"
+	enrollmentSoftwarePQNeedsNewLayout     = "software PQ identities %s cannot be used on firmware 6 or later; re-run lugh -setup with free slots or explicit pq-slot values"
 	enrollmentInvalidPublicMetadata        = "invalid public metadata for on-card PQ: %w"
 	enrollmentMissingSplitRecords          = "missing PQ records for split enrollment"
 	enrollmentPinnedSlotError              = "pinned slot %s: %w"
@@ -670,7 +670,7 @@ const (
 	enrollmentPossibleSplitWithoutMetadata = "token has a possible split enrollment without on-card public metadata"
 	enrollmentUnresolvedFirmware           = "unresolved development firmware version 0.0.1"
 	enrollmentReadSerialFailed             = "reading token serial: %w"
-	enrollmentNativePairNotProvisioned     = "native PQ pair %s (%s, classical slot %s) is not in the on-card enrollment; run yubikey-agent -setup with the same -config to review the diff"
+	enrollmentNativePairNotProvisioned     = "native PQ pair %s (%s, classical slot %s) is not in the on-card enrollment; run lugh -setup with the same -config to review the diff"
 	enrollmentConditionalNeedsToken        = "connect the intended YubiKey before starting with conditional identities"
 	enrollmentCheckDefaultHybridSlotFailed = "checking Authentication before default hybrid setup: %w"
 	enrollmentDefaultHybridSlotOccupied    = "Authentication (9a) is occupied; use an explicit YAML config to add ssh-mldsa87-p384 in a free slot without changing the existing key"

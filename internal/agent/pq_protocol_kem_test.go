@@ -9,7 +9,7 @@ import (
 	"crypto/mlkem"
 	"testing"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
+	"github.com/igloo22225/lugh/internal/pqwire"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )

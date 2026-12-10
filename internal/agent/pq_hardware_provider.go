@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"io"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
+	"github.com/igloo22225/lugh/internal/pqwire"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -83,18 +83,18 @@ func hardwarePairPrompt(a *Agent, pinPolicy piv.PINPolicy) (func() (string, erro
 	}
 	var cached []byte
 	return func() (string, error) {
-		if cached == nil {
-			pin, err := a.getPIN()
-			if err != nil {
-				return "", err
+			if cached == nil {
+				pin, err := a.getPIN()
+				if err != nil {
+					return "", err
+				}
+				cached = []byte(pin)
 			}
-			cached = []byte(pin)
+			return string(cached), nil
+		}, func() {
+			clear(cached)
+			cached = nil
 		}
-		return string(cached), nil
-	}, func() {
-		clear(cached)
-		cached = nil
-	}
 }
 
 type hardwareCompositeSigner struct {

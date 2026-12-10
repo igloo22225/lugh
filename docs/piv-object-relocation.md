@@ -95,8 +95,8 @@ limit, not a claim that firmware cannot store larger objects.
 
 ## Recovery
 
-Affected-firmware setup uses `~/.ssh/yubikey-piv-objects-<serial>`. If setup
-fails or is interrupted, run `yubikey-agent -setup` again with the **same
+Affected-firmware setup uses `~/.ssh/lugh-piv-objects-<serial>`. If setup
+fails or is interrupted, run `lugh -setup` again with the **same
 YubiKey on the same computer**. Do not reset PIV or delete the recovery file;
 retain it until setup and recovery complete. Avoid changing the card with other
 PIV applications while recovery is pending.

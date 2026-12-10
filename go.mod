@@ -1,4 +1,4 @@
-module filippo.io/yubikey-agent
+module github.com/igloo22225/lugh
 
 go 1.27.0
 

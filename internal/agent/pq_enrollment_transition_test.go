@@ -16,8 +16,8 @@ import (
 	"slices"
 	"testing"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
+	"github.com/igloo22225/lugh/internal/pqwire"
 )
 
 func TestLegacySetupToConfiglessResolution(t *testing.T) {
@@ -234,7 +234,7 @@ func TestUpstreamConfiglessUpgrade(t *testing.T) {
 		if err != nil || !slices.Equal(slots, want) {
 			t.Fatalf("%v: configless runtime: %+v, %v", tc.version, slots, err)
 		}
-		if a, b := socketPathForSlot("/run/yubikey-agent.sock", slots[0]), socketPathForSlot("/run/yubikey-agent.sock", slots[1]); a != "/run/yubikey-agent.sock" || b != "/run/yubikey-agent.sock-pq" {
+		if a, b := socketPathForSlot("/run/lugh.sock", slots[0]), socketPathForSlot("/run/lugh.sock", slots[1]); a != "/run/lugh.sock" || b != "/run/lugh.sock-pq" {
 			t.Fatalf("sockets %q, %q", a, b)
 		}
 		if upstreamUpgradeAvailable(token) {

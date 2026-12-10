@@ -97,7 +97,7 @@ func inventorySetupObjects(card pqObjectReader, scope string) (map[uint32]setupO
 func inventoryHasForeignData(values map[uint32]setupObjectValue, plan setupReconciliation) bool {
 	if raw := values[setupOrderObject]; raw.Present {
 		var order setupAllocationOrder
-		if json.Unmarshal(raw.Data, &order) == nil && order.Format == "yubikey-agent/allocation-order/v1" {
+		if json.Unmarshal(raw.Data, &order) == nil && order.Format == "lugh/allocation-order/v1" {
 			known := knownSetupTags()
 			for _, obj := range order.Objects {
 				if !slices.Contains(known, obj.Tag) {

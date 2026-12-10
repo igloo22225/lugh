@@ -365,7 +365,7 @@ type setupOrderedObject struct {
 }
 
 func (o setupAllocationOrder) valid(serial uint32) bool {
-	if o.Format != "yubikey-agent/allocation-order/v1" || o.Serial != serial {
+	if o.Format != "lugh/allocation-order/v1" || o.Serial != serial {
 		return false
 	}
 	seen := make(map[uint32]bool)
@@ -432,7 +432,7 @@ func preflightSetupOrder(serial uint32, values map[uint32]setupObjectValue, obje
 		}
 	}
 	count := len(large) + (publicBytes+cardManifestShardPayload-1)/cardManifestShardPayload
-	order := setupAllocationOrder{Format: "yubikey-agent/allocation-order/v1", Serial: serial}
+	order := setupAllocationOrder{Format: "lugh/allocation-order/v1", Serial: serial}
 	var digest [sha256.Size]byte
 	for i := range count {
 		order.Objects = append(order.Objects, setupOrderedObject{Tag: 0x5f0000 + uint32(i), SHA256: digest[:]})
@@ -477,7 +477,7 @@ func (t *setupObjects) preparePublication() error {
 	slices.Sort(order) // Canonical CREATE order, not inferred allocation history.
 	order = append(order, cardManifestObject)
 	t.b.RestoreOrder = order
-	metadata := setupAllocationOrder{Format: "yubikey-agent/allocation-order/v1", Serial: t.b.Serial}
+	metadata := setupAllocationOrder{Format: "lugh/allocation-order/v1", Serial: t.b.Serial}
 	for _, tag := range order {
 		obj := t.b.Objects[tag]
 		if len(obj.Final.Data) > setupLargeObject {

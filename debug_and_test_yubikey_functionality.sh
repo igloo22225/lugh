@@ -487,7 +487,7 @@ done <<< "$(ykman --help 2>&1 || true)"
 printf 'Never enable shell tracing, raw APDU logs or ykman TRAFFIC logging.\n'
 # Avoid wiping a card for which the real user has unresolved recovery state.
 detail 'preflight recovery state'
-for backup in "$real_home/.ssh/yubikey-piv-objects-$serial" "$real_home/.ssh/yubikey-piv-objects-$serial.tmp"; do
+for backup in "$real_home/.ssh/lugh-piv-objects-$serial" "$real_home/.ssh/lugh-piv-objects-$serial.tmp"; do
     [[ ! -e $backup && ! -L $backup ]] || die "Existing recovery state at $backup; resolve it before testing. Contents not read."
 done
 detail 'preflight card selection'
@@ -542,23 +542,23 @@ printf 'Isolated agent HOME: %s/home; real ~/.gnupg linked if present. GNUPGHOME
 detail 'preflight agent build'
 if [[ -n $binary ]]; then
     [[ -f $binary && -x $binary ]] || die '--binary must name an executable file.'
-    cp -- "$binary" "$scratch/yubikey-agent"
+    cp -- "$binary" "$scratch/lugh"
 else
     if [[ -z $build ]]; then
         if [[ $profile == native ]]; then build=hardware; else build=software; fi
     fi
     [[ $profile != native || $build == hardware ]] || die 'Native PQ requires --build hardware.'
     if [[ $build == hardware ]]; then
-        (cd "$repo" && logged go build -mod=readonly -modfile=hardware.mod -tags=pivpqc -o "$scratch/yubikey-agent" .)
+        (cd "$repo" && logged go build -mod=readonly -modfile=hardware.mod -tags=pivpqc -o "$scratch/lugh" .)
     else
-        (cd "$repo" && logged go build -mod=readonly -o "$scratch/yubikey-agent" .)
+        (cd "$repo" && logged go build -mod=readonly -o "$scratch/lugh" .)
     fi
     if [[ $(uname -s) == Darwin ]]; then
         need codesign
-        logged codesign --force --sign - --options runtime "$scratch/yubikey-agent"
+        logged codesign --force --sign - --options runtime "$scratch/lugh"
     fi
 fi
-binary=$scratch/yubikey-agent
+binary=$scratch/lugh
 printf '\nExact binary: %s\n' "$binary"
 detail 'preflight agent identification'
 openssl dgst -sha256 "$binary" | tee -a "$log_file"

@@ -17,8 +17,8 @@ import (
 	"reflect"
 	"testing"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
+	"github.com/igloo22225/lugh/internal/pqwire"
 )
 
 type enrollmentTestToken struct {

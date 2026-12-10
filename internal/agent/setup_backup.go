@@ -77,7 +77,7 @@ func setupBackupPath(serial uint32) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ssh", fmt.Sprintf("yubikey-piv-objects-%d", serial)), nil
+	return filepath.Join(home, ".ssh", fmt.Sprintf("lugh-piv-objects-%d", serial)), nil
 }
 
 func findSetupBackup(card runtimeToken) (string, *setupBackup, error) {

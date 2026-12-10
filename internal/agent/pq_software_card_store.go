@@ -20,7 +20,7 @@ const (
 	cardPQIrisObject  = uint32(0x5fc121)
 	cardPQDataBase    = uint32(0x5fa100)
 	cardPQDataMagic   = "c2sp.org/piv-data"
-	cardPQNamespace   = "yka.local/yubikey-agent/"
+	cardPQNamespace   = "lugh.local/lugh/"
 	cardPQHybrid      = "c2sp.org/piv-hybrid"
 	cardPQHybridOwner = cardPQNamespace + "piv-hybrid/v1"
 )

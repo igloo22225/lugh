@@ -1,45 +1,45 @@
 # Manual Linux setup with systemd
 
 Note: this is usually only necessary in case your distribution doesn't already
-provide a yubikey-agent as a package.
+provide lugh as a package.
 
 Refer to [the README](README.md) for a list of distributions providing packages.
 
 Follow the README's [build instructions](README.md#building-from-source), then place the binary in `$PATH`.
 
 ```text
-$ sudo cp yubikey-agent /usr/local/bin/
+$ sudo cp lugh /usr/local/bin/
 ```
 
 Make sure you have a `pinentry` program that works for you (terminal-based or graphical) in `$PATH`.
 
 Touch alerts use a desktop notification service on the user D-Bus session bus. Without one the agent still works, but no alert is shown.
 
-Use `yubikey-agent -setup` to create a new key on the YubiKey.
+Use `lugh -setup` to create a new key on the YubiKey.
 
 ```text
-$ yubikey-agent -setup
+$ lugh -setup
 ```
 
-Then, create a systemd user service at `~/.config/systemd/user/yubikey-agent.service`
-with the contents of [yubikey-agent.service](contrib/systemd/user/yubikey-agent.service).
+Then, create a systemd user service at `~/.config/systemd/user/lugh.service`
+with the contents of [lugh.service](contrib/systemd/user/lugh.service).
 
 Depending on your distribution (`systemd <=239` or no user namespace support),
 you might need to edit the `ExecStart=` line and some of the sandboxing
 options.
 
-Refresh systemd, make sure that the PC/SC daemon is available, and start the yubikey-agent.
+Refresh systemd, make sure that the PC/SC daemon is available, and start lugh.
 
 ```text
 $ systemctl daemon-reload --user
 $ sudo systemctl enable --now pcscd.socket
-$ systemctl --user enable --now yubikey-agent
+$ systemctl --user enable --now lugh
 ```
 
 Finally, add the following line to your shell profile and restart it.
 
 ```
-export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/yubikey-agent/yubikey-agent.sock"
+export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/lugh/lugh.sock"
 ```
 
 ### Keeping keys out of swap
@@ -58,7 +58,7 @@ disable hibernation.
 
 ### WSL only: allow PowerShell interop
 
-If PIN or touch prompts work when the agent runs interactively but fail under the user service, the unit's socket restrictions are stopping it from launching Windows PowerShell. Run `systemctl --user edit yubikey-agent.service`, add the lines below, and restart the service. Leave the restriction in place on native Linux.
+If PIN or touch prompts work when the agent runs interactively but fail under the user service, the unit's socket restrictions are stopping it from launching Windows PowerShell. Run `systemctl --user edit lugh.service`, add the lines below, and restart the service. Leave the restriction in place on native Linux.
 
 ```ini
 [Service]

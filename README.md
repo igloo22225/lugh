@@ -1,6 +1,6 @@
-# yubikey-agent
+# Lugh
 
-yubikey-agent is a seamless ssh-agent for PIV-enabled smartcards, most notably Yubikeys.
+Lugh is a seamless ssh-agent for PIV-enabled smartcards, most notably Yubikeys.
 
 * **Easy to use.** A one-command setup, one environment variable, and it just runs in the background.
 * **Indestructible.** Tolerates unplugging, sleep, and suspend. Never needs restarting.
@@ -17,7 +17,7 @@ Written in pure Go, it's based on [github.com/go-piv/piv-go](https://github.com/
 
 You need Go 1.27.3 and, on Linux, the PC/SC headers (`libpcsclite-dev` on Debian/Ubuntu).
 
-From a checkout of this repository, run `make` for the software build or `make hardware` for [beta hardware](#hardware-mode-beta-keys). Both produce `./yubikey-agent` and sign it with the hardened runtime on macOS.
+From a checkout of this repository, run `make` for the software build or `make hardware` for [beta hardware](#hardware-mode-beta-keys). Both produce `./lugh` and sign it with the hardened runtime on macOS.
 You may optionally build directly using `go build`, though you may miss some additional memory protections in doing so.
 
 ####  systemd-based Linux systems
@@ -26,7 +26,7 @@ On systemd-based Linux systems, follow [the manual installation instructions](sy
 
 ## Post-quantum keys
 
-On a fresh YubiKey, `yubikey-agent -setup` generates one hybrid SSH key on the base socket. A hybrid combines a classical key with a post-quantum one, so it stays secure as long as either half does.
+On a fresh YubiKey, `lugh -setup` generates one hybrid SSH key on the base socket. A hybrid combines a classical key with a post-quantum one, so it stays secure as long as either half does.
 
 * Firmware 5.7 and later get `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519).
 * Firmware 4.3 to 5.6 get `ssh-mldsa87-p384` (ML-DSA-87 + ECDSA P-384).
@@ -34,7 +34,7 @@ On a fresh YubiKey, `yubikey-agent -setup` generates one hybrid SSH key on the b
 
 Both your SSH client and the server need to support the key type. At the time of writing (20261206), mldsa44-ed25519 is available in public builds, while mldsa87-p384 is expected to become available shortly.
 
-Use `yubikey-agent -dump` to print public keys again later. Setup never turns an existing standalone key into a hybrid; it generates fresh keys and asks for confirmation before replacing an occupied slot.
+Use `lugh -dump` to print public keys again later. Setup never turns an existing standalone key into a hybrid; it generates fresh keys and asks for confirmation before replacing an occupied slot.
 
 There are two ways to run the post-quantum half: in software on firmware before 6, and on the YubiKey itself on firmware 6 and later (beta hardware).
 
@@ -60,13 +60,13 @@ If setup is interrupted, rerun it with the same configuration (or without a conf
 
 ### Upgrading a key set up by the original yubikey-agent
 
-If your YubiKey was set up by the original yubikey-agent, the agent keeps serving that key on the same socket. Run `yubikey-agent -setup` to add a hybrid key next to it: setup asks before generating it in a free slot, preferring `9c`, `9d`, and `9e` over the retired slots. The agent then serves the new key on the same socket path with `-pq` appended, for example `yubikey-agent.sock-pq`, without a config. [config_example_upstream.yaml](config_example_upstream.yaml) gives the same result with a config.
+If your YubiKey was set up by the original yubikey-agent, the agent keeps serving that key on the same socket. Run `lugh -setup` to add a hybrid key next to it: setup asks before generating it in a free slot, preferring `9c`, `9d`, and `9e` over the retired slots. The agent then serves the new key on the same socket path with `-pq` appended, for example `lugh.sock-pq`, without a config. [config_example_upstream.yaml](config_example_upstream.yaml) gives the same result with a config.
 
 ## Advanced topics
 
 ### Firmware support
 
-yubikey-agent has been tested with Yubikeys on a variety of firmware versions (5.2.4, 5.4.3 FIPS, 5.7.4, 5.7.4 FIPS, and the PQ beta). Each sub-version has brought fairly substancial change.
+Lugh has been tested with Yubikeys on a variety of firmware versions (5.2.4, 5.4.3 FIPS, 5.7.4, 5.7.4 FIPS, and the PQ beta). Each sub-version has brought fairly substancial change.
 Some firmware versions may still be incompatible. Some functionality (ex. embedding the PQ keys) doesn't play well with older firmware; some creative workarounds have been required.
 If you experience odd behaivor, it is critical that you include your firmware version in whatever bug report you file. 
 
@@ -76,21 +76,21 @@ You can acquire your current Yubikey firmware version via `ykman info`. If you'v
 
 It's possible to configure `ssh-agent`s on a per-host basis.
 
-For example to only use `yubikey-agent` when connecting to `example.com`, you'd add the following lines to `~/.ssh/config` instead of setting `SSH_AUTH_SOCK`.
+For example to only use `lugh` when connecting to `example.com`, you'd add the following lines to `~/.ssh/config` instead of setting `SSH_AUTH_SOCK`.
 
 ```
 Host example.com
-    IdentityAgent /usr/local/var/run/yubikey-agent.sock
+    IdentityAgent /usr/local/var/run/lugh.sock
 ```
 
-To use `yubikey-agent` for all hosts but one, you'd add the following lines instead. In both cases, you can keep using `ssh-add` to interact with the main `ssh-agent`.
+To use `lugh` for all hosts but one, you'd add the following lines instead. In both cases, you can keep using `ssh-add` to interact with the main `ssh-agent`.
 
 ```
 Host example.com
     IdentityAgent $SSH_AUTH_SOCK
 
 Host *
-    IdentityAgent /usr/local/var/run/yubikey-agent.sock
+    IdentityAgent /usr/local/var/run/lugh.sock
 ```
 
 ### Configuration and multiple identities
@@ -116,11 +116,11 @@ identities:
 
 `piv-slot` is the slot for the classical key: `9a`, `9c`, `9d`, `9e`, or a retired slot `82` to `95` (quote them). Hybrids use it for their classical half. `pq-slot` (hardware mode only) puts the post-quantum half in a second slot. `touch-policy` (`always`, `never`, `cached`) and `pin-policy` (`once`, `always`, `never`) set key policies for newly generated hybrid keys; `skip-touch: true` is shorthand for `touch-policy: never` and suppresses notifications (existing keys keep their touch policy). `requires` (`pre57`, `ed25519`, `x25519`, `fips`, or `native-pq`) limits an identity to matching YubiKeys, so one file can serve several models. `fips` matches FIPS YubiKeys with firmware 5.7 or later (where FIPS policies began to cause substancial differences between FIPS and non-FIPS yubikeys); older tokens match `pre57`. With `requires`, the YubiKey must be plugged in when the agent starts.
 
-Each identity gets its own socket: with `-l /opt/homebrew/var/run/yubikey-agent` and `name: main`, the socket is `/opt/homebrew/var/run/yubikey-agent-main`. `name: ""` uses the path itself, and omitting `name` uses the slot name (`Authentication`, `Signature`, ...). See [config_example.yaml](config_example.yaml).
+Each identity gets its own socket: with `-l /opt/homebrew/var/run/lugh` and `name: main`, the socket is `/opt/homebrew/var/run/lugh-main`. `name: ""` uses the path itself, and omitting `name` uses the slot name (`Authentication`, `Signature`, ...). See [config_example.yaml](config_example.yaml).
 
 An optional `emoji: 🔑` on an identity appears in its touch popup to help mentally distinguish keys and to increase the chance that an attacker requesting a signature on the wrong key is identified. Emoji are read from the config, so pass `-config` to the agent to see them. 
 
-Setup saves the layout on the YubiKey. Assuming all keys were generated on this version of the yubikey agent, the agent works without the config file once setup has been completed. To add identities, rerun `yubikey-agent -setup -config ...`: it shows what will change, keeps existing enrolled identities that match the config, and keeps everything not in the config. If a key really has to be replaced, it says so and asks you to type a confirmation. Check your SSH authorized keys and anything encrypted to that key first.
+Setup saves the layout on the YubiKey. Assuming all keys were generated on this version of lugh, the agent works without the config file once setup has been completed. To add identities, rerun `lugh -setup -config ...`: it shows what will change, keeps existing enrolled identities that match the config, and keeps everything not in the config. If a key really has to be replaced, it says so and asks you to type a confirmation. Check your SSH authorized keys and anything encrypted to that key first.
 
 Default setup leaves the retired slots alone. Automatic hardware PQ placement prefers standard slots and only uses unused retired slots (from `95` down to `82`) when no standard slot is free.
 
@@ -134,9 +134,9 @@ Hardware builds present an additional challenge. NIST has not standardized on po
 
 ### Conflicts with `gpg-agent`, Yubikey Manager, and other users of PIV
 
-`yubikey-agent` takes a persistent transaction so the YubiKey will cache the PIN after first use. Unfortunately, this makes the YubiKey PIV and PGP applets unavailable to any other applications, like `gpg-agent` and Yubikey Manager. Our upstream [is investigating solutions to this annoyance](https://github.com/go-piv/piv-go/issues/47).
+`lugh` takes a persistent transaction so the YubiKey will cache the PIN after first use. Unfortunately, this makes the YubiKey PIV and PGP applets unavailable to any other applications, like `gpg-agent` and Yubikey Manager. Our upstream [is investigating solutions to this annoyance](https://github.com/go-piv/piv-go/issues/47).
 
-If you need `yubikey-agent` to release its lock on the YubiKey, send it a hangup signal or use `ssh-add`'s "delete all identities" flag. Likewise, you might have to kill `gpg-agent` after use for it to release its own lock.
+If you need `lugh` to release its lock on the YubiKey, send it a hangup signal or use `ssh-add`'s "delete all identities" flag. Likewise, you might have to kill `gpg-agent` after use for it to release its own lock.
 
 ```
 ssh-add -D
@@ -146,7 +146,7 @@ This does not affect the FIDO2 functionality.
 
 ### Key Exchange
 
-To alleviate some of the pain caused by persistent lock holding, yubikey-agent will perform limited key exchange operations over a SSH socket-like interface. Keys must be explicitly selected for a key exchange algorithm in the configuration to be available.
+To alleviate some of the pain caused by persistent lock holding, lugh will perform limited key exchange operations over a SSH socket-like interface. Keys must be explicitly selected for a key exchange algorithm in the configuration to be available.
 Keys made available for key exchange will be unavailable for signing, even if they could practically be used for both (ex. in the case of legacy p256 keys). 
 
 For existing P-256 keys, ECDH requests should be sent using SSH agent flag `0x40000000`. Configure the keys as `ecdh-classical` identities.
@@ -157,10 +157,10 @@ ML-KEM identities answer decapsulation requests the same way, with flag `0x20000
 
 Use YubiKey Manager to change the PIN and PUK.
 
-`yubikey-agent -setup` sets the PUK to the same value as the PIN.
+`lugh -setup` sets the PUK to the same value as the PIN.
 
 ```
-killall -HUP yubikey-agent
+killall -HUP lugh
 ykman piv access change-pin
 ykman piv access change-puk
 ```
@@ -169,20 +169,20 @@ ykman piv access change-puk
 
 If the wrong PIN is entered incorrectly three times in a row, YubiKey Manager can be used to unlock it.
 
-`yubikey-agent -setup` sets the PUK to the same value as the PIN.
+`lugh -setup` sets the PUK to the same value as the PIN.
 
 ```
 ykman piv access unblock-pin
 ```
 
-If the PUK is also entered incorrectly three times, the key is permanently irrecoverable. Reset the YubiKey PIV applet with `yubikey-agent -setup -really-delete-all-piv-keys`. Run it without provisioning options, then run `yubikey-agent -setup` separately to provision a new key.
+If the PUK is also entered incorrectly three times, the key is permanently irrecoverable. Reset the YubiKey PIV applet with `lugh -setup -really-delete-all-piv-keys`. Run it without provisioning options, then run `lugh -setup` separately to provision a new key.
 
 ### Key Attestations
 
 Keys generated on-yubikey can receive an attestation certificate verifying that the key was generated on-device, the policy of the key (i.e. is touch required / is a pin required) and some details about the yubikey (serial, version, etc...).
-The public key of the attestation certificate is the same public key provided by Yubikey-agent, allowing a third party to verify that a paticular key was generated in accordance with a paticular policy.
+The public key of the attestation certificate is the same public key provided by Lugh, allowing a third party to verify that a paticular key was generated in accordance with a paticular policy.
 
-`yubikey-agent` can produce attestation information as base64-encoded certificates seperated by pipes. The first is the per-key certificate while the last is a per-device intermediate; a hybrid that's fully on the YubiKey has a certificate for each half. In software mode only the classical half is attested, not the post-quantum seed. Copies of the root certificate can be found on [Yubico's website](https://developers.yubico.com/PIV/Introduction/PIV_attestation.html). Several different roots may be used depending on the Yubikey's firmware version.
+`lugh` can produce attestation information as base64-encoded certificates seperated by pipes. The first is the per-key certificate while the last is a per-device intermediate; a hybrid that's fully on the YubiKey has a certificate for each half. In software mode only the classical half is attested, not the post-quantum seed. Copies of the root certificate can be found on [Yubico's website](https://developers.yubico.com/PIV/Introduction/PIV_attestation.html). Several different roots may be used depending on the Yubikey's firmware version.
 
 Key attestation is toggled in the optional agent config:
 
@@ -194,14 +194,14 @@ attestation: true
 With that config, you can also check attestations for standard OpenSSH keys offline. Put one `leaf|intermediate` pair per line in `pairs.txt` and the matching public keys in `keys.pub`. This checks each leaf against its intermediate and key, but not the intermediate against Yubico's root.
 
 ```
-yubikey-agent -config config.yaml -verify-attestation pairs.txt -public-keys keys.pub
+lugh -config config.yaml -verify-attestation pairs.txt -public-keys keys.pub
 ```
 
 ### Manual setup
 
-`yubikey-agent` only officially supports YubiKeys set up with `yubikey-agent -setup`. So long as your management key is PIN-protected and you avoid slots used by other PIV-backed services, yubikey-agent will be able to work with your device. 
+`lugh` only officially supports YubiKeys set up with `lugh -setup`. So long as your management key is PIN-protected and you avoid slots used by other PIV-backed services, lugh will be able to work with your device. 
 
-`yubikey-agent -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/v2/piv#YubiKey.SetMetadata). The enrollment layout and software post-quantum seeds are stored in PIV data objects; `yubikey-agent -storage` shows how much space they use (on firmware below 6).
+`lugh -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/v2/piv#YubiKey.SetMetadata). The enrollment layout and software post-quantum seeds are stored in PIV data objects; `lugh -storage` shows how much space they use (on firmware below 6).
 
 ### Alternatives
 
@@ -209,7 +209,7 @@ yubikey-agent -config config.yaml -verify-attestation pairs.txt -public-keys key
 
 Recent versions of OpenSSH [support using FIDO2 tokens directly](https://words.filippo.io/openssh-fido2/). Since those are their own key type, they require server-side support, which has only recently reached Debian and [GitHub](https://www.yubico.com/blog/github-now-supports-ssh-security-keys/).
 
-FIDO2 SSH keys by default don't require a PIN, and require a private key file, acting more like a second factor. `yubikey-agent` keys require a PIN by default and can be ported to a different machine simply by plugging in the YubiKey. (With recent enough tokens such as a YubiKey 5, a similar setup can be achieved by using the `verify-required` and `resident` options, after setting a YubiKey PIN with YubiKey Manager: the private key file will still be required, but it can be regenerated from the YubiKey.)
+FIDO2 SSH keys by default don't require a PIN, and require a private key file, acting more like a second factor. `lugh` keys require a PIN by default and can be ported to a different machine simply by plugging in the YubiKey. (With recent enough tokens such as a YubiKey 5, a similar setup can be achieved by using the `verify-required` and `resident` options, after setting a YubiKey PIN with YubiKey Manager: the private key file will still be required, but it can be regenerated from the YubiKey.)
 
 #### `gpg-agent`
 
@@ -221,7 +221,7 @@ This requires a finicky setup process dealing with PGP keys and the `gpg` UX, an
 
 `ssh-agent` can load PKCS#11 applets to interact with PIV tokens directly. There are two third-party PKCS#11 providers for YubiKeys (OpenSC and ykcs11) and one that ships with macOS (`man 8 ssh-keychain`).
 
-The UX of this solution is poor: it requires calling `ssh-add` to load the PKCS#11 module and to unlock it with the PIN (as the agent has no way of requesting input from the client during use, a limitation that `yubikey-agent` handles with `pinentry`), and needs manual reloading every time the YubiKey is unplugged or the machine goes to sleep.
+The UX of this solution is poor: it requires calling `ssh-add` to load the PKCS#11 module and to unlock it with the PIN (as the agent has no way of requesting input from the client during use, a limitation that `lugh` handles with `pinentry`), and needs manual reloading every time the YubiKey is unplugged or the machine goes to sleep.
 
 The ssh-agent that ships with macOS (which is pretty cool, as it starts on demand and is preconfigured in the environment) also has restrictions on where the `.so` modules can be loaded from. It can see through symlinks, so a Homebrew-installed `/usr/local/lib/libykcs11.dylib` won't work, while a hard copy at `/usr/local/lib/libykcs11.copy.dylib` will.
 
@@ -233,11 +233,11 @@ The ssh-agent that ships with macOS (which is pretty cool, as it starts on deman
 
 #### `pivy-agent`
 
-[`pivy-agent`](https://github.com/arekinath/pivy#using-pivy-agent) is part of a suite of tools to work with PIV tokens. It's similar to `yubikey-agent`, and inspired its design.
+[`pivy-agent`](https://github.com/arekinath/pivy#using-pivy-agent) is part of a suite of tools to work with PIV tokens. It's similar to `lugh`, and inspired its design.
 
 The main difference is that it requires unlocking via `ssh-add -X` rather than using a graphical pinentry, and it caches the PIN in memory rather than relying on the device PIN policy. It's also written in C.
 
-`yubikey-agent` also aims to provide an even smoother setup process.
+`lugh` also aims to provide an even smoother setup process.
 
 ### Misc
 
@@ -250,11 +250,22 @@ It's only after he points out that they don't have someone with all those skills
 
 Previously, we only needed one signature or key exchange mechanism to perform our intended function. Now, it's the combination of multiple signatures or key exchange mechanisms that grants success.
 
+#### Fork history
+
+Lugh is a hard fork of FiloSottile's [yubikey-agent](https://github.com/FiloSottile/yubikey-agent). 
+Compared to yubikey-agent, Lugh:
+
+* Generates post-quantum keys (and has the necessary tooling to help users re-generate them in-place)
+* Has support for Yubikeys >= 5.7
+* Offers a sidecar KEM, attestations, more configurable notifcations, etc...
+
+While it has more features, it's also considerably more code. Unfortunately, some of this is an inevitible consequence of software-hardware hybrid keys, or indeed PQ keys in general. 
+
 #### PIV enrollment on firmware before 5.3
 
-On the tested YubiKey 5.2.4, updating or removing a different PIV object after adding an object larger than 2805 bytes causes the Yubikey to crash. To work around the issue, when a user's requested change would run into the issue, we temporarily copy all 2805+ byte objects off, remove them from the yubikey, then re-add them all. To avoid loss of key material in the event of a crash (either of the yubikey or in the agent), all seeds are saved locally to `~/.ssh/yubikey-piv-objects-<serial>` before removal begins.
+On the tested YubiKey 5.2.4, updating or removing a different PIV object after adding an object larger than 2805 bytes causes the Yubikey to crash. To work around the issue, when a user's requested change would run into the issue, we temporarily copy all 2805+ byte objects off, remove them from the yubikey, then re-add them all. To avoid loss of key material in the event of a crash (either of the yubikey or in the agent), all seeds are saved locally to `~/.ssh/lugh-piv-objects-<serial>` before removal begins.
 
-Setup owns cleanup and recovery on affected firmware. Initial normalization of unknown allocation order can fail; after interruption or failure, rerun `yubikey-agent -setup` with the same YubiKey on the same computer and retain the recovery file until completion. See [PIV object relocation and recovery](docs/piv-object-relocation.md) for the evidence, foreign-PIV inventory question, shared sealing-key safeguards, and qualification limits.
+Setup owns cleanup and recovery on affected firmware. Initial normalization of unknown allocation order can fail; after interruption or failure, rerun `lugh -setup` with the same YubiKey on the same computer and retain the recovery file until completion. See [PIV object relocation and recovery](docs/piv-object-relocation.md) for the evidence, foreign-PIV inventory question, shared sealing-key safeguards, and qualification limits.
 
 ### Disclaimer
 

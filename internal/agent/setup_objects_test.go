@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
+	"github.com/igloo22225/lugh/internal/pqwire"
 )
 
 type setupObjectFake struct {
@@ -370,7 +370,7 @@ func TestSpecialIDsCannotEnterRecoveryStaging(t *testing.T) {
 				card := &setupObjectFake{data: map[uint32][]byte{}}
 				if field == "on-card-order" {
 					t.Setenv("HOME", t.TempDir())
-					raw, err := json.Marshal(setupAllocationOrder{Format: "yubikey-agent/allocation-order/v1", Serial: 1234, Objects: []setupOrderedObject{{Tag: tag, SHA256: make([]byte, 32)}}})
+					raw, err := json.Marshal(setupAllocationOrder{Format: "lugh/allocation-order/v1", Serial: 1234, Objects: []setupOrderedObject{{Tag: tag, SHA256: make([]byte, 32)}}})
 					mustSetup(t, err)
 					card.data[setupOrderObject] = raw
 					if _, err := prepareSetupObjects(card, 1234, setupTestVersion, setupState{}, setupReconciliation{}, func(string) (bool, error) { return true, nil }); err == nil || len(card.writes) != 0 || slices.Contains(card.reads, tag) {
@@ -475,7 +475,7 @@ func TestSetupInventoryQuestionAndForeignEscalation(t *testing.T) {
 	_, cert := legacyAttestationFixture(t)
 	foreign := bytes.Repeat([]byte{7}, 2885)
 	digest := sha256.Sum256(foreign)
-	order, err := json.Marshal(setupAllocationOrder{Format: "yubikey-agent/allocation-order/v1", Serial: 1234, Objects: []setupOrderedObject{{Tag: 0x5f4567, SHA256: digest[:]}}})
+	order, err := json.Marshal(setupAllocationOrder{Format: "lugh/allocation-order/v1", Serial: 1234, Objects: []setupOrderedObject{{Tag: 0x5f4567, SHA256: digest[:]}}})
 	mustSetup(t, err)
 	cases := []struct {
 		name                 string
@@ -483,7 +483,7 @@ func TestSetupInventoryQuestionAndForeignEscalation(t *testing.T) {
 		foreign, replacement bool
 	}{
 		{"root", map[uint32][]byte{cardManifestObject: []byte("root")}, false, false},
-		{"order", map[uint32][]byte{setupOrderObject: []byte(`{"format":"yubikey-agent/allocation-order/v1","serial":1234}`)}, false, false},
+		{"order", map[uint32][]byte{setupOrderObject: []byte(`{"format":"lugh/allocation-order/v1","serial":1234}`)}, false, false},
 		{"shard", map[uint32][]byte{cardManifestBank1: []byte("shard")}, false, false},
 		{"certificate", map[uint32][]byte{piv.SlotAuthentication.Object: []byte("certificate")}, false, false},
 		{"seed", map[uint32][]byte{cardPQDataTag(0x9a): diagnosticHybridObject(t, cert.PublicKey, true)}, false, false},

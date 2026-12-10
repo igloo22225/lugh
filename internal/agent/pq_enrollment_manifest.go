@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"slices"
 
-	"filippo.io/yubikey-agent/internal/pqwire"
 	"github.com/go-piv/piv-go/v2/piv"
+	"github.com/igloo22225/lugh/internal/pqwire"
 	"golang.org/x/crypto/cryptobyte"
 )
 
@@ -26,8 +26,8 @@ const (
 	cardManifestMaxSlots      = 25
 	cardManifestMaxBlobs      = 50
 	cardManifestMaxShards     = 50
-	cardManifestMagic         = "yka.local/yubikey-agent/enrollment/v1/manifest\x00"
-	cardManifestShardMagic    = "yka.local/yubikey-agent/enrollment/v1/public\x00"
+	cardManifestMagic         = "lugh.local/lugh/enrollment/v1/manifest\x00"
+	cardManifestShardMagic    = "lugh.local/lugh/enrollment/v1/public\x00"
 	cardManifestPending       = byte(1)
 	cardManifestBank          = byte(2)
 	cardManifestNativeSigning = byte(4)
