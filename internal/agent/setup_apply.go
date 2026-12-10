@@ -126,10 +126,10 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		}
 		// Resuming publication must reuse the current credentials.
 		if !plan.recoveringManifest && (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
-			managementKey = setupPINAndManagementKey(yk.YubiKey, planNeedsIrisKey(yk, s, plan), yk.rememberPIN)
+			managementKey = yk.setupPINAndManagementKey(planNeedsIrisKey(yk, s, plan))
 		} else {
 			fmt.Println(setupMsgExistingDevice)
-			managementKey = retrieveManagementKey(yk.YubiKey, yk.rememberPIN)
+			managementKey = yk.retrieveManagementKey()
 		}
 		return managementKey
 	}
@@ -137,7 +137,7 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	var index *pqIndex
 	if firmwareBefore53(version) {
 		// Credential initialization precedes the recoverable object phase.
-		authorize()
+		mgmt := authorize()
 		if err := yk.verifyPIN(); err != nil {
 			return err
 		}
@@ -145,7 +145,7 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		if err != nil {
 			return err
 		}
-		index, err = applyRecoverableSetup(yk, s, plan, authorize)
+		index, err = applyRecoverableSetup(yk, s, plan, mgmt)
 	} else {
 		index, err = applySetupReconciliation(yk, s, plan, authorize, func(sc setupSlot) crypto.PublicKey {
 			return generateAndStoreKey(yk.YubiKey, authorize(), sc)
@@ -182,6 +182,7 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 
 // The callback itself is not serialized. Fresh setup and saved-plan recovery
 // install the same approval behavior without replanning from current YAML.
+// confirm is injected so recovery tests can drive approval without stdin.
 func pendingRekeyConfirmation(out io.Writer, confirm func() error) func(slotConfig, string) error {
 	return func(slot slotConfig, oldSuite string) error {
 		if _, err := fmt.Fprintf(out, setupMsgPendingRekeyWarning, slot.Slot.Key, oldSuite, slot.pqSuite()); err != nil {

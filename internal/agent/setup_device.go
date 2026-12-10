@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/cryptobyte"
@@ -16,22 +17,78 @@ import (
 	"golang.org/x/term"
 )
 
-// The card session stays exclusive. No reconnecting or service/reader repair is
-// attempted here. PIN memory is only needed to restore authorization after an
-// older card's Serial/attestation calls; it is never serialized.
+// The card session stays exclusive except for bounded in-process reconnect
+// during drain on affected firmware; no OS/pcscd reader repair is attempted.
+// PIN memory is only needed to restore authorization after an older card's
+// Serial/attestation calls or drain reconnect; it is never serialized.
 type setupDevice struct {
 	*piv.YubiKey
 	objects *setupObjects
 	pin     []byte
 }
 
+// Only firmware before 5.3 runs object staging and lacks GET METADATA; its
+// Serial/attestation calls can clear PIN verification before PIN-protected
+// reads, while >=5.3 never calls verifyPIN.
 func (c *setupDevice) rememberPIN(pin []byte) {
 	if firmwareBefore53(c.Version()) {
 		clear(c.pin)
 		c.pin = bytes.Clone(pin)
 	}
 }
-func (c *setupDevice) Close() error { clear(c.pin); return c.YubiKey.Close() }
+func (c *setupDevice) Close() error {
+	clear(c.pin)
+	if c.YubiKey == nil {
+		return nil
+	}
+	return c.YubiKey.Close()
+}
+
+const (
+	drainReconnectTimeout  = 5 * time.Second
+	drainReconnectInterval = 250 * time.Millisecond
+)
+
+func (c *setupDevice) reconnect(serial uint32, version piv.Version, tag uint32) error {
+	if len(c.pin) == 0 {
+		return errors.New(setupMsgPINRequiredForRecovery)
+	}
+	fmt.Fprintf(os.Stderr, setupMsgDrainReconnecting, tag)
+	if c.YubiKey != nil {
+		_ = c.YubiKey.Close()
+		c.YubiKey = nil
+	}
+	deadline := time.Now().Add(drainReconnectTimeout)
+	var lastErr error
+	for {
+		time.Sleep(drainReconnectInterval)
+		yk, err := openYK()
+		if err != nil {
+			lastErr = err
+		} else {
+			gotSerial, err := yk.Serial()
+			if err != nil {
+				_ = yk.Close()
+				lastErr = err
+			} else if gotSerial != serial || yk.Version() != version {
+				_ = yk.Close()
+				return errors.New(setupMsgReconnectCardMismatch)
+			} else if err := yk.VerifyPIN(string(c.pin)); err != nil {
+				_ = yk.Close()
+				return err
+			} else {
+				c.YubiKey = yk
+				if c.objects != nil {
+					c.objects.card = yk
+				}
+				return nil
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return lastErr
+		}
+	}
+}
 func (c *setupDevice) verifyPIN() error {
 	if len(c.pin) == 0 {
 		return errors.New(setupMsgPINRequiredForRecovery)
@@ -110,6 +167,9 @@ func (c *setupDevice) DeleteCertificate(mgmt []byte, slot piv.Slot) error {
 
 func finishSetupObjects(c *setupDevice, mgmt []byte) error {
 	t := c.objects
+	if err := c.verifyPIN(); err != nil {
+		return err
+	}
 	if err := t.publish(mgmt); err != nil {
 		return err
 	}
@@ -190,14 +250,13 @@ func finishSetupObjects(c *setupDevice, mgmt []byte) error {
 	return nil
 }
 
-func applyRecoverableSetup(c *setupDevice, s setupState, p setupReconciliation, authorize func() []byte) (_ *pqIndex, err error) {
+func applyRecoverableSetup(c *setupDevice, s setupState, p setupReconciliation, mgmt []byte) (_ *pqIndex, err error) {
 	t := c.objects
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(t.path))
 		}
 	}()
-	mgmt := authorize()
 	if err := t.validateKeys(c.YubiKey); err != nil {
 		return nil, err
 	}
@@ -213,8 +272,24 @@ func applyRecoverableSetup(c *setupDevice, s setupState, p setupReconciliation, 
 	if err := t.reconcileIntent(); err != nil {
 		return nil, err
 	}
+	reconnected := false
+	if c.YubiKey != nil {
+		t.reconnect = func(tag uint32) error {
+			reconnected = true
+			return c.reconnect(t.b.Serial, t.b.Firmware, tag)
+		}
+		defer func() { t.reconnect = nil }()
+	}
 	if err := t.drain(mgmt); err != nil {
 		return nil, err
+	}
+	if reconnected {
+		if err := t.validateKeys(c.YubiKey); err != nil {
+			return nil, err
+		}
+		if err := c.verifyPIN(); err != nil {
+			return nil, err
+		}
 	}
 	if err := t.validateObjects(); err != nil {
 		return nil, err
@@ -222,7 +297,7 @@ func applyRecoverableSetup(c *setupDevice, s setupState, p setupReconciliation, 
 	var index *pqIndex
 	if t.b.Phase == "applying" {
 		t.resetView()
-		index, err = applySetupReconciliation(c, s, p, authorize, func(setupSlot) crypto.PublicKey {
+		index, err = applySetupReconciliation(c, s, p, func() []byte { return mgmt }, func(setupSlot) crypto.PublicKey {
 			panic("recoverable setup bypassed generation checkpoint")
 		})
 		if err != nil {
@@ -267,10 +342,10 @@ func resumeSetup(c *setupDevice) (bool, error) {
 		return true, fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(path))
 	}
 	defer clear(mgmt)
-	if err := c.objects.approveAmbiguousKeys(c.YubiKey, setupConfirm); err != nil {
+	if err := c.objects.approveAmbiguousKeys(c.YubiKey, c.verifyPIN, setupConfirm); err != nil {
 		return true, fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(path))
 	}
-	_, err = applyRecoverableSetup(c, s, p, func() []byte { return mgmt })
+	_, err = applyRecoverableSetup(c, s, p, mgmt)
 	if err != nil {
 		return true, err
 	}

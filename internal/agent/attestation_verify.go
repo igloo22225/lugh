@@ -74,6 +74,7 @@ func verifyAttestations(attestationsPath, keysPath string, out io.Writer) error 
 	return err
 }
 
+// visit shares line-scanning and error-context formatting across keys and attestation files.
 func scanAttestationFile(path string, visit func(line int, text string) error) error {
 	file, err := os.Open(path)
 	if err != nil {

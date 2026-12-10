@@ -59,6 +59,7 @@ func runPIVStorage() error {
 	return errors.Join(err, yk.Close())
 }
 
+// verifyPIN is a callback so PIN prompts wait for protected reads and tests can stub them.
 func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageReport, error) {
 	v := yk.Version()
 	if v.Major == 0 || v.Major >= 6 {
@@ -283,6 +284,7 @@ func (r *pivStorageReport) attributePublic(m *cardManifest, active [][]byte) boo
 	return true
 }
 
+// verifyPIN is a callback so PIN prompts wait for protected reads and tests can stub them.
 func printPIVStorage(out io.Writer, yk pivStorageToken, verifyPIN func() error) error {
 	r, err := collectPIVStorage(yk, verifyPIN)
 	if err != nil {

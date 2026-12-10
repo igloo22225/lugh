@@ -239,6 +239,7 @@ func loadConfig(path string) (parsedConfig, error) {
 	return out.expandIdentities(cfg.Identities, nil)
 }
 
+// enabled filters conditional identities for a specific device; loadConfig passes nil.
 func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled func(string) bool) (parsedConfig, error) {
 	cfg.conditional = nil
 	for i, id := range identities {

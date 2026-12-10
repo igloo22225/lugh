@@ -24,10 +24,16 @@ type setupObjectFake struct {
 	unsent    bool
 	readError error
 	before    func(uint32)
+	onRead    func(uint32) error
 }
 
 func (c *setupObjectFake) ReadObject(tag uint32) ([]byte, error) {
 	c.reads = append(c.reads, tag)
+	if c.onRead != nil {
+		if err := c.onRead(tag); err != nil {
+			return nil, err
+		}
+	}
 	if c.readError != nil && tag == 0x5fc108 {
 		return nil, c.readError
 	}
@@ -251,6 +257,94 @@ func TestSetupIntentAndRestoreGuards(t *testing.T) {
 		mustSetup(t, os.Mkdir(tx.path+".tmp", 0700))
 		if tx.drain(nil) == nil || len(card.writes) != 0 {
 			t.Fatal("card mutated without durable intent")
+		}
+	})
+}
+
+func TestSetupDrainReconnect(t *testing.T) {
+	t.Run("forward-progress", func(t *testing.T) {
+		const a, b, control = 0x5f1000, 0x5f2000, 0x5f4000
+		card := &setupObjectFake{data: map[uint32][]byte{
+			a:                  bytes.Repeat([]byte{1}, 2806),
+			b:                  bytes.Repeat([]byte{2}, 2806),
+			control:            []byte("control"),
+			cardManifestObject: []byte("root"),
+		}}
+		tx := prepareObjectTest(t, card, true)
+		card.before = func(tag uint32) {
+			if tag == a || tag == b {
+				card.interrupt = tag
+			} else {
+				card.interrupt = 0
+			}
+		}
+		var reconnected []uint32
+		tx.reconnect = func(tag uint32) error {
+			reconnected = append(reconnected, tag)
+			card.interrupt = 0
+			return nil
+		}
+		mustSetup(t, tx.drain(nil))
+		if !slices.Equal(reconnected, []uint32{a, b}) || tx.b.Phase != "applying" || tx.b.Intent != nil {
+			t.Fatalf("unexpected reconnect state: tags=%x phase=%s intent=%v", reconnected, tx.b.Phase, tx.b.Intent)
+		}
+		if _, ok := card.data[a]; ok {
+			t.Fatal("object a not drained")
+		}
+		if _, ok := card.data[b]; ok {
+			t.Fatal("object b not drained")
+		}
+		if _, ok := card.data[cardManifestObject]; ok {
+			t.Fatal("manifest root not drained")
+		}
+	})
+	t.Run("no-progress-preserves-manual-retry", func(t *testing.T) {
+		card := &setupObjectFake{data: map[uint32][]byte{0x5fc108: bytes.Repeat([]byte{1}, 2806)}, interrupt: 0x5fc108, unsent: true}
+		tx := prepareObjectTest(t, card, false)
+		reconnected := 0
+		tx.reconnect = func(uint32) error { reconnected++; return nil }
+		if tx.drain(nil) == nil {
+			t.Fatal("unsent delete succeeded")
+		}
+		if reconnected != 1 {
+			t.Fatalf("unexpected reconnect count: %d", reconnected)
+		}
+		// Manual resume must still get its single retry without hitting no-progress.
+		tx = reloadObjectTest(t, tx)
+		card.interrupt, card.unsent = 0, false
+		mustSetup(t, tx.drain(nil))
+	})
+	t.Run("reconnect-error-stops", func(t *testing.T) {
+		card := &setupObjectFake{data: map[uint32][]byte{0x5fc108: bytes.Repeat([]byte{1}, 2806)}, interrupt: 0x5fc108}
+		tx := prepareObjectTest(t, card, false)
+		tx.reconnect = func(uint32) error { return errors.New("reader wedged") }
+		if err := tx.drain(nil); err == nil || !strings.Contains(err.Error(), "reader wedged") {
+			t.Fatalf("expected reconnect error, got %v", err)
+		}
+		// Manual resume still recovers the deleted object.
+		tx = reloadObjectTest(t, tx)
+		card.interrupt = 0
+		mustSetup(t, tx.drain(nil))
+	})
+	t.Run("tampered-control-halts", func(t *testing.T) {
+		const control = 0x5fc106
+		card := &setupObjectFake{data: map[uint32][]byte{0x5fc108: bytes.Repeat([]byte{1}, 2806), control: []byte("ok")}, interrupt: 0x5fc108}
+		tx := prepareObjectTest(t, card, false)
+		tx.reconnect = func(uint32) error {
+			card.data[control] = []byte("tampered")
+			return nil
+		}
+		if tx.drain(nil) == nil || tx.b.Phase != "removing" || tx.b.Intent == nil {
+			t.Fatal("tampered control during reconnect was not rejected")
+		}
+	})
+	t.Run("checkpoint-save-error-skips-reconnect", func(t *testing.T) {
+		card := &setupObjectFake{data: map[uint32][]byte{0x5fc108: bytes.Repeat([]byte{1}, 2806)}}
+		tx := prepareObjectTest(t, card, false)
+		tx.reconnect = func(uint32) error { t.Fatal("reconnected after local checkpoint save error"); return nil }
+		mustSetup(t, os.Mkdir(tx.path+".tmp", 0700))
+		if tx.drain(nil) == nil || len(card.writes) != 0 {
+			t.Fatal("checkpoint save failure did not stop before card mutation")
 		}
 	})
 }

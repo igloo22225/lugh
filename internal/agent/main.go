@@ -159,6 +159,7 @@ func Run() {
 		}
 		defer card.Close()
 		if recovered, err := resumeSetup(card); err != nil {
+			card.Close()
 			log.Fatal(err)
 		} else if recovered {
 			return
@@ -679,6 +680,7 @@ func (a *Agent) privateKey(slot piv.Slot, public crypto.PublicKey) (crypto.Priva
 	return a.privateKeyWithPolicy(slot, public, 0, nil)
 }
 
+// prompt overrides a.getPIN so paired hardware PQ operations can share one PINPolicyAlways prompt.
 func (a *Agent) privateKeyWithPolicy(slot piv.Slot, public crypto.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (crypto.PrivateKey, error) {
 	var auth piv.KeyAuth
 	if pinPolicy == piv.PINPolicyNever {
@@ -833,6 +835,7 @@ func (a *Agent) pivECDH(slot piv.Slot, public *ecdh.PublicKey) (ecdhKeyAgreement
 	return a.pivECDHWithPolicy(slot, public, 0, nil)
 }
 
+// prompt overrides a.getPIN so paired hardware KEM operations can share one PINPolicyAlways prompt.
 func (a *Agent) pivECDHWithPolicy(slot piv.Slot, public *ecdh.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (ecdhKeyAgreement, error) {
 	var pivPublic crypto.PublicKey = public
 	var curve elliptic.Curve

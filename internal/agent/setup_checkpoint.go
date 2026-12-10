@@ -325,13 +325,20 @@ func setupPublicFingerprint(der []byte) string {
 // Called only by affected -setup resume. Approval is operator attribution, not
 // cryptographic proof of which process generated the key. Nothing is persisted
 // until all controls, all other keys, and all confirmations have passed.
-func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, confirm func(string) (bool, error)) error {
+// verifyPIN restores PIN verification after pre-5.3 attestation calls;
+// confirm is injected so recovery tests can stub interactive approval prompts.
+func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, verifyPIN func() error, confirm func(string) (bool, error)) error {
 	if !firmwareBefore53(card.Version()) || card.Version() != t.b.Firmware {
 		return errors.New(setupMsgGenerationGapFirmwareRequired)
 	}
 	ambiguous, err := t.checkKeys(card)
 	if err != nil {
 		return err
+	}
+	if verifyPIN != nil {
+		if err := verifyPIN(); err != nil {
+			return err
+		}
 	}
 	if err := t.validateInventory(); err != nil {
 		return err
@@ -372,6 +379,11 @@ func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, confirm func(stri
 	for id, pub := range ambiguous {
 		if !bytes.Equal(current[id], pub) {
 			return fmt.Errorf(setupMsgKeyChangedDuringConfirm, id)
+		}
+	}
+	if verifyPIN != nil {
+		if err := verifyPIN(); err != nil {
+			return err
 		}
 	}
 	if err := t.validateObjects(); err != nil {

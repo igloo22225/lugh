@@ -19,6 +19,7 @@ func boundPQIndex(yk runtimeToken, slots []slotConfig) (*pqIndex, error) {
 
 // withPQSeed keeps neither the Iris key nor the seed in the session.
 // Hybrid callers reach this only after the classical operation.
+// use scopes plaintext seed lifetime so buffers are always cleared on return.
 func (a *Agent) withPQSeed(index *pqIndex, record *pqRecord, sealed bool, use func([]byte) error) error {
 	// index and record are from the already validated public binding for this
 	// request. Do not repeat card metadata operations after the touch.

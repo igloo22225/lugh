@@ -23,10 +23,11 @@ type setupObjectCard interface {
 // This view exists only during setup. Ordinary encoders read originals/queued
 // writes here; finish verifies the physical card, never this view.
 type setupObjects struct {
-	card setupObjectCard
-	path string
-	b    *setupBackup
-	view map[uint32]setupObjectValue
+	card      setupObjectCard
+	path      string
+	b         *setupBackup
+	view      map[uint32]setupObjectValue
+	reconnect func(tag uint32) error // optional; used only when drain hits a transport failure
 }
 
 func (t *setupObjects) save() error { return saveSetupBackup(t.path, t.b) }
@@ -306,12 +307,17 @@ func (t *setupObjects) mutate(mgmt []byte, tag uint32, want setupObjectValue) er
 	if !got.equal(obj.Live) {
 		return fmt.Errorf(setupMsgObjectChangedBeforeMutation, tag)
 	}
+	newIntent := false
 	if t.b.Intent == nil {
 		t.b.Intent = &setupObjectIntent{Tag: tag, Value: want}
+		newIntent = true
 	} else if t.b.Intent.Tag != tag || !t.b.Intent.Value.equal(want) {
 		return errors.New(setupMsgAnotherObjectIntentOutstanding)
 	}
 	if err := t.save(); err != nil {
+		if newIntent {
+			t.b.Intent = nil
+		}
 		return err
 	}
 	if want.Present {
@@ -321,7 +327,7 @@ func (t *setupObjects) mutate(mgmt []byte, tag uint32, want setupObjectValue) er
 	}
 	if err != nil {
 		return err
-	} // No retry/read/reconnect on a failed transport.
+	} // No blind retry on a failed transport; drain may reconnect once to verify forward progress.
 	check, err := readSetupObject(t.card, tag)
 	if err != nil {
 		return err
@@ -335,18 +341,49 @@ func (t *setupObjects) mutate(mgmt []byte, tag uint32, want setupObjectValue) er
 	return t.save()
 }
 
+func (t *setupObjects) drainDelete(mgmt []byte, tag uint32) error {
+	err := t.mutate(mgmt, tag, setupObjectValue{})
+	if err == nil || t.reconnect == nil {
+		return err
+	}
+	// On affected firmware (<5.3), deleting an earlier-allocated object while a
+	// later-allocated >2805-byte neighbor exists can fail the transport even
+	// though the target object was deleted. Reconnect once for this tag and
+	// continue only if the card proves forward progress (target is now absent).
+	if t.b.Intent == nil || t.b.Intent.Tag != tag || t.b.Intent.Value.Present {
+		return err
+	}
+	if recErr := t.reconnect(tag); recErr != nil {
+		return fmt.Errorf(setupMsgDrainReconnectFailed, err, recErr)
+	}
+	if valErr := t.validateObjects(); valErr != nil {
+		return valErr
+	}
+	v, readErr := readSetupObject(t.card, tag)
+	if readErr != nil {
+		return fmt.Errorf(setupMsgDrainPostReconnectCheckFailed, err, readErr)
+	}
+	absent := !v.Present
+	clear(v.Data)
+	if !absent {
+		// Target was not deleted; stop without consuming the manual-resume retry.
+		return err
+	}
+	return t.reconcileIntent()
+}
+
 func (t *setupObjects) drain(mgmt []byte) error {
 	if t.b.Phase != "removing" {
 		return nil
 	}
 	for _, tag := range t.b.RemoveOrder {
-		if err := t.mutate(mgmt, tag, setupObjectValue{}); err != nil {
+		if err := t.drainDelete(mgmt, tag); err != nil {
 			return err
 		}
 	}
 	// Remove even a small canonical root before private-key replacement. It is
 	// the final CREATE, so publishing cannot relocate an oversized survivor.
-	if err := t.mutate(mgmt, cardManifestObject, setupObjectValue{}); err != nil {
+	if err := t.drainDelete(mgmt, cardManifestObject); err != nil {
 		return err
 	}
 	t.b.Phase = "applying"

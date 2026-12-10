@@ -282,6 +282,7 @@ func checkSetupNonWrapping(plan setupReconciliation, allowRecovery bool) error {
 
 // Publish public pins only after new PIV keys and PQ seed objects have
 // been checked. The pending marker prevents use of a partially applied plan.
+// authorize and generate are callbacks so prompts wait past preflight and tests can stub them.
 func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconciliation, authorize func() []byte, generate func(setupSlot) crypto.PublicKey) (*pqIndex, error) {
 	card, ok := yk.(pqObjectCard)
 	if !ok {
@@ -563,6 +564,7 @@ func buildPendingEnrollmentMarker(s setupState, plan setupReconciliation) (*enro
 	return marker, nil
 }
 
+// authorize and generate stay callbacks for conditional prompts and test stubs.
 func generateSetupKeys(yk runtimeToken, device *setupDevice, deleter certificateDeleter, plan setupReconciliation, authorize func() []byte, generate func(setupSlot) crypto.PublicKey, newSlotCount int) (map[piv.Slot]crypto.PublicKey, error) {
 	classical := make(map[piv.Slot]crypto.PublicKey, newSlotCount)
 	for _, change := range plan.changes {

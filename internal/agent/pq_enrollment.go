@@ -41,6 +41,7 @@ func (sc slotConfig) pqRecord(index *pqIndex) (*pqRecord, error) {
 	return index.record(byte(sc.Slot.Key), sc.pqSuite())
 }
 
+// keyInfo abstracts metadata vs. pre-5.3 attestation and lets tests pass KeyInfo directly.
 func validateSplitEnrollment(index *pqIndex, serial uint32, slots []slotConfig, keyInfo func(piv.Slot) (piv.KeyInfo, error)) error {
 	if index.Serial != serial {
 		return fmt.Errorf(enrollmentSerialMismatch, index.Serial, serial)
@@ -631,6 +632,7 @@ func selectSetupSlots(yk *piv.YubiKey, cfg parsedConfig) ([]slotConfig, error) {
 	return selectSetupForToken(yk, cfg, func(slot piv.Slot) (bool, error) { return slotOccupied(yk, slot) })
 }
 
+// slotOccupied is injected so tests can run slot selection without a live YubiKey.
 func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(piv.Slot) (bool, error)) ([]slotConfig, error) {
 	cfg, err := cfg.forDevice(yk)
 	if err != nil {
@@ -815,6 +817,7 @@ func upstreamUpgradeAvailable(yk runtimeToken) bool {
 // upstreamUpgradeSlots keeps the upstream key and adds a hybrid named "pq" in
 // vacant slots, standard slots first. When resuming, a slot holding this
 // setup's unpublished seed counts as vacant so the same slot is completed.
+// occupied is injected for tests and wrapped during resume to treat owned seeds as vacant.
 func upstreamUpgradeSlots(yk runtimeToken, occupied func(piv.Slot) (bool, error), resume bool) ([]slotConfig, error) {
 	if resume {
 		used := occupied

@@ -197,7 +197,7 @@ func parseTouchPolicy(s string) (piv.TouchPolicy, error) {
 	}
 }
 
-func retrieveManagementKey(yk *piv.YubiKey, remember func([]byte)) []byte {
+func (c *setupDevice) retrieveManagementKey() []byte {
 	fmt.Print(setupMsgPINPrompt)
 	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
 	defer clear(pin)
@@ -205,7 +205,7 @@ func retrieveManagementKey(yk *piv.YubiKey, remember func([]byte)) []byte {
 	if err != nil {
 		log.Fatalln(setupMsgReadPINFailed, err)
 	}
-	md, err := yk.Metadata(string(pin))
+	md, err := c.YubiKey.Metadata(string(pin))
 	if err != nil {
 		if isPINBlocked(err) {
 			printPINLockout(os.Stderr)
@@ -215,9 +215,7 @@ func retrieveManagementKey(yk *piv.YubiKey, remember func([]byte)) []byte {
 	if md == nil || md.ManagementKey == nil {
 		log.Fatalln(setupMsgNoStoredManagementKey)
 	}
-	if remember != nil {
-		remember(pin)
-	}
+	c.rememberPIN(pin)
 	return *md.ManagementKey
 }
 
@@ -611,8 +609,8 @@ func readNewPIVCredential(policy pivCredentialPolicy) ([]byte, error) {
 	}
 }
 
-func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool, remember func([]byte)) []byte {
-	policy := newPIVCredentialPolicy(yk.Version(), isKnownFIPSModel(yk))
+func (c *setupDevice) setupPINAndManagementKey(authorizePIN bool) []byte {
+	policy := newPIVCredentialPolicy(c.Version(), isKnownFIPSModel(c.YubiKey))
 	fmt.Printf(setupMsgChooseCredential, policy.lengthDescription())
 	fmt.Println(setupMsgSharedCredential)
 	fmt.Println(setupMsgCredentialLockout)
@@ -637,7 +635,7 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool, remember func(
 	fmt.Println(setupMsgReticulating)
 
 	// Let the card validate both new codes before replacing its management key.
-	if err := setDefaultPIN(yk, string(pin), func() ([]byte, error) {
+	if err := setDefaultPIN(c.YubiKey, string(pin), func() ([]byte, error) {
 		fmt.Print(setupMsgCurrentPINPrompt)
 		defer fmt.Print("\n")
 		return term.ReadPassword(int(os.Stdin.Fd()))
@@ -647,7 +645,7 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool, remember func(
 		}
 		log.Fatalf(setupMsgChangePINFailed, explainPIVCredentialRejection(err))
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
+	if err := c.YubiKey.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
 		log.Fatalf(setupMsgChangePUKFailed, explainPIVCredentialRejection(err))
 	}
 
@@ -655,16 +653,16 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool, remember func(
 	if _, err := rand.Read(key); err != nil {
 		log.Fatal(err)
 	}
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
+	if err := c.YubiKey.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
 		log.Fatalf(setupMsgChangeManagementKeyFailed, err)
 	}
-	if err := yk.SetMetadata(key, &piv.Metadata{
+	if err := c.YubiKey.SetMetadata(key, &piv.Metadata{
 		ManagementKey: &key,
 	}); err != nil {
 		log.Fatalln(setupMsgSaveManagementKeyFailed, err)
 	}
 	if authorizePIN {
-		if err := yk.VerifyPIN(string(pin)); err != nil {
+		if err := c.YubiKey.VerifyPIN(string(pin)); err != nil {
 			if isPINBlocked(err) {
 				printPINLockout(os.Stderr)
 			}
@@ -672,12 +670,13 @@ func setupPINAndManagementKey(yk *piv.YubiKey, authorizePIN bool, remember func(
 		}
 	}
 
-	remember(pin)
+	c.rememberPIN(pin)
 	return key
 }
 
 // setDefaultPIN replaces the factory PIN. A setup that stopped after this
 // step left the default management key, so a rerun asks for the PIN it set.
+// currentPIN is a callback so it prompts only on non-default PINs and tests can stub it.
 func setDefaultPIN(yk interface{ SetPIN(string, string) error }, pin string, currentPIN func() ([]byte, error)) error {
 	err := yk.SetPIN(piv.DefaultPIN, pin)
 	var authErr piv.AuthErr

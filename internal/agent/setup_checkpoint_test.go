@@ -171,8 +171,15 @@ func TestSetupLostGenerationReplyIsAmbiguous(t *testing.T) {
 type confirmationAttestationCard struct {
 	*legacyAttestationToken
 	generations int
+	onAttest    func()
 }
 
+func (c *confirmationAttestationCard) Attest(slot piv.Slot) (*x509.Certificate, error) {
+	if c.onAttest != nil {
+		c.onAttest()
+	}
+	return c.legacyAttestationToken.Attest(slot)
+}
 func (c *confirmationAttestationCard) GenerateKey([]byte, piv.Slot, piv.Key) (crypto.PublicKey, error) {
 	c.generations++
 	return nil, errors.New("confirmation must not regenerate")
@@ -194,7 +201,21 @@ func TestGenerationGapOperatorConfirmation(t *testing.T) {
 			policy := piv.Key{Algorithm: piv.AlgorithmEC256, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyNever}
 			tx.b.Firmware, tx.b.Phase = piv.Version{Major: 4, Minor: 3, Patch: 7}, "applying"
 			tx.b.Keys[piv.SlotAuthentication.Key] = &setupSavedKey{Old: oldDER, OldPolicy: policy, Target: policy, KnownPolicy: true, Generate: true, Started: true}
-			card := &confirmationAttestationCard{legacyAttestationToken: &legacyAttestationToken{enrollmentTestToken: enrollmentTestToken{serial: 1234, version: tx.b.Firmware}, deviceCert: device, slotCert: live}}
+			pinVerified := true
+			objects.onRead = func(tag uint32) error {
+				if !pinVerified && (tag == 0x5fc109 || tag == cardPQIrisObject) {
+					return errors.New("PIN verification required")
+				}
+				return nil
+			}
+			verifyPIN := func() error {
+				pinVerified = true
+				return nil
+			}
+			card := &confirmationAttestationCard{
+				legacyAttestationToken: &legacyAttestationToken{enrollmentTestToken: enrollmentTestToken{serial: 1234, version: tx.b.Firmware}, deviceCert: device, slotCert: live},
+				onAttest:               func() { pinVerified = false },
+			}
 			switch mode {
 			case "control-changed":
 				objects.data[control] = []byte("changed")
@@ -232,7 +253,7 @@ func TestGenerationGapOperatorConfirmation(t *testing.T) {
 					return mode != "decline", nil
 				}
 			}
-			err = tx.approveAmbiguousKeys(card, confirm)
+			err = tx.approveAmbiguousKeys(card, verifyPIN, confirm)
 			after, readErr := os.ReadFile(tx.path)
 			mustSetup(t, readErr)
 			if mode == "approve" {
@@ -245,7 +266,10 @@ func TestGenerationGapOperatorConfirmation(t *testing.T) {
 				}
 				tx.b = b
 				mustSetup(t, tx.validateKeys(card))
-				mustSetup(t, tx.approveAmbiguousKeys(card, func(string) (bool, error) { t.Fatal("recorded key prompted again"); return false, nil }))
+				mustSetup(t, tx.approveAmbiguousKeys(card, verifyPIN, func(string) (bool, error) { t.Fatal("recorded key prompted again"); return false, nil }))
+				if err := tx.approveAmbiguousKeys(card, func() error { return errors.New("pin verify failed") }, func(string) (bool, error) { t.Fatal("prompted after verifyPIN error"); return false, nil }); err == nil {
+					t.Fatal("verifyPIN error ignored")
+				}
 				pub, err := tx.generate(card, setupSlot{slotConfig: slotConfig{Slot: piv.SlotAuthentication}, Key: policy}, nil)
 				if err != nil || !setupPublicEqual(pub, live.PublicKey) {
 					t.Fatalf("approved key not reused: %v", err)

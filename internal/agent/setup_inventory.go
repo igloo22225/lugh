@@ -28,6 +28,7 @@ func setupConfirm(question string) (bool, error) {
 	return strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes"), nil
 }
 
+// confirm is injected so setup inventory tests can stub terminal prompts.
 func setupInventoryScope(confirm func(string) (bool, error)) (string, error) {
 	all, err := confirm(promptSetupInventoryQuestion)
 	if err != nil {
@@ -176,6 +177,7 @@ func setupCreatesOnlyObjects(values map[uint32]setupObjectValue, s setupState, p
 	return creates
 }
 
+// confirm is injected so setup staging tests can stub interactive prompts.
 func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Version, s setupState, plan setupReconciliation,
 	confirm func(string) (bool, error)) (*setupObjects, error) {
 	if !firmwareBefore53(version) {

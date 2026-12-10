@@ -265,8 +265,10 @@ While it has more features, it's also considerably more code. Unfortunately, som
 
 On the tested YubiKey 5.2.4, updating or removing a different PIV object after adding an object larger than 2805 bytes causes the Yubikey to crash. To work around the issue, when a user's requested change would run into the issue, we temporarily copy all 2805+ byte objects off, remove them from the yubikey, then re-add them all. To avoid loss of key material in the event of a crash (either of the yubikey or in the agent), all seeds are saved locally to `~/.ssh/lugh-piv-objects-<serial>` before removal begins.
 
-Setup owns cleanup and recovery on affected firmware. Initial normalization of unknown allocation order can fail; after interruption or failure, rerun `lugh -setup` with the same YubiKey on the same computer and retain the recovery file until completion. See [PIV object relocation and recovery](docs/piv-object-relocation.md) for the evidence, foreign-PIV inventory question, shared sealing-key safeguards, and qualification limits.
+Setup owns cleanup and recovery on affected firmware. Initial normalization of unknown allocation order can still trigger the defect: setup tries a short in-process reconnect when draining oversized objects, but cannot handle every failure mode (such as a wedged reader). If setup crashes or fails, replug the YubiKey if needed and simply rerun `lugh -setup` with the same YubiKey on the same computer to resume manually, retaining the recovery file until completion. See [PIV object relocation and recovery](docs/piv-object-relocation.md) for the evidence, foreign-PIV inventory question, shared sealing-key safeguards, and qualification limits.
 
 ### Disclaimer
 
 This repository is a personal test/experiment and is not an official Cloudflare project. It is not supported, maintained, or endorsed by Cloudflare. Use at your own risk.
+
+This project is not affiliated with or endorsed by Yubico or the Filippo's yubikey-agent project.

@@ -31,6 +31,7 @@ type notificationState struct {
 	active chan struct{}
 }
 
+// start is a callback so notifications launch only when idle and tests can stub OS dialogs.
 func (n *notificationState) show(start func() (func(), error)) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()

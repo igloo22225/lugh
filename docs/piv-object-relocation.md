@@ -49,11 +49,18 @@ oldest first. Numeric tag order is not allocation order. Inventory can recover c
 allocation order; even matching bytes cannot prove another application has not rearranged allocations
 since an order was recorded.
 
-The first normalization of unknown order may itself trigger the defect and require a fresh setup
-invocation. Recovery uses the saved snapshot and actual card state; it does not assume that a command
-failed merely because its response was lost. Unexpected or partial contents and repeated lack of progress
-stop recovery with the snapshot intact. Normalization is not a failure-free allocation-order discovery
-API.
+The first normalization of unknown order may itself trigger the defect while removing oversized objects.
+When a delete fails on the transport during drain, setup attempts a bounded in-process reconnect (up to 5
+seconds) to the same serial and firmware, re-verifies PIN and all tracked objects/controls, and continues
+automatically only if the card confirms that the target object is now absent.
+
+In-process reconnect cannot cover every failure mode—for example, a wedged PC/SC reader after USB
+re-enumeration, a non-progressing command, or an interruption outside drain. If setup still crashes or
+fails, replug the YubiKey if needed and simply rerun `lugh -setup` to resume manually (more than one
+manual resume may be required). Recovery uses the saved snapshot and actual card state; it does not assume
+that a command failed merely because its response was lost. Unexpected or partial contents and repeated
+lack of progress stop recovery with the snapshot intact. Normalization is not a failure-free
+allocation-order discovery API.
 
 ### Foreign PIV inventory
 
@@ -96,10 +103,11 @@ limit, not a claim that firmware cannot store larger objects.
 ## Recovery
 
 Affected-firmware setup uses `~/.ssh/lugh-piv-objects-<serial>`. If setup
-fails or is interrupted, run `lugh -setup` again with the **same
-YubiKey on the same computer**. Do not reset PIV or delete the recovery file;
-retain it until setup and recovery complete. Avoid changing the card with other
-PIV applications while recovery is pending.
+crashes, fails, or is interrupted, replug the YubiKey if needed and simply run
+`lugh -setup` again with the **same YubiKey on the same computer** to resume
+manually. Do not reset PIV or delete the recovery file; retain it until setup
+and recovery complete. Avoid changing the card with other PIV applications
+while recovery is pending.
 
 The private recovery file contains the originals, intended results, and intent needed for the pending
 operation, not every object inspected. It is saved durably before destructive operations; an unresolved

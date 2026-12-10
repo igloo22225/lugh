@@ -48,6 +48,7 @@ func autoPQPins(yk runtimeToken, serial uint32) (*enrollmentPins, error) {
 
 // Only setup may allocate slots. Runtime can use on-token placement only if
 // it was saved for this token, so a firmware change does not move enrolled keys.
+// occupied and verify are nilable callbacks: setup allocates slots, runtime verifies saved pins.
 func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Slot) (bool, error), verify func(slotConfig, []byte) error) ([]slotConfig, error) {
 	if pins == nil && occupied == nil {
 		return cfg.Slots, nil
@@ -167,6 +168,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 	return resolved, nil
 }
 
+// verify is non-nil only at runtime; setup and unit tests pass nil.
 func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, verify func(slotConfig, []byte) error, allowRekey bool) (slotConfig, error) {
 	want := base.pqSuite()
 	for i, sc := range saved {
@@ -191,6 +193,7 @@ func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, veri
 	return slotConfig{}, nil
 }
 
+// occupied is a callback so resume can treat owned seeds as vacant and tests can stub it.
 func vacantAutoPQSlot(purpose SlotPurpose, reserved *[256]bool, occupied func(piv.Slot) (bool, error)) (piv.Slot, error) {
 	// Prefer standard slots; use vacant retired slots from high to low so
 	// existing credentials and low slots used by other tools are left alone.
