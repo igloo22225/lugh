@@ -18,4 +18,4 @@ require (
 require filippo.io/hpke v0.4.0 // indirect
 
 // Hardware build (v2pq).
-replace github.com/go-piv/piv-go/v2 => github.com/igloo22225/piv-go/v2 v2.0.0-20261207073243-2da45127b727
+replace github.com/go-piv/piv-go/v2 => github.com/igloo22225/piv-go/v2 v2.0.0-20261207073243-37ec58fc294a
