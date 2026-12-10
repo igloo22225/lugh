@@ -4,13 +4,11 @@
 
 On one YubiKey 5 NFC running firmware **5.2.4**, replacing or deleting an
 earlier-created PIV data object can remove that object and then fail when a
-later-created object exceeds **2,805 content bytes**. The results strongly
-support a device-side stored-object relocation defect, with firmware the leading
-explanation; they do not establish the internal mechanism.
+later-created object exceeds **2,805 content bytes**. 
 
 Setup uses **firmware before 5.3** as a conservative workaround boundary. The
-threshold was measured on 5.2.4: neither all older firmware nor a fix in 5.3
-has been established.
+threshold was measured on 5.2.4: 5.2.4 has it while 5.4.3 does not. It's possible 5.3 does, 
+though a yubikey with 5.3 wasn't available for testing.
 
 ### Minimal reproduction
 
@@ -154,21 +152,3 @@ Approval applies only to that object, card, and pending operation. During recove
 sensitive until successful completion. Setup preserves the identical key and all unknown fields and never
 generates a replacement for temporarily absent Iris. The ordinary need for a recovery file does not
 itself authorize Iris export.
-
-## Qualification and compatibility
-
-The exact boundary and normalization tests used one affected 5.2.4 physical key on a USB-forwarded Linux
-arm64 VM. Earlier macOS and native-Linux failures are supporting context, not repetitions of the same
-boundary test on every host. Integrated enrollment, rekey, and process-interruption recovery were also
-checked on that device with PIN-once/touch-never identities. Both hardware-enabled and default software
-builds were exercised; hybrids on this older device were software-backed, not native PQ operations.
-
-Qualification does not cover every touch policy, other reader stacks, physical power cuts, torn flash
-writes, arbitrary corruption or concurrent writers, full-capacity cards, or more than three oversized
-objects. Client process interruption is not a physical power cut. The exceptional oversized-Iris export
-path was not hardware-qualified.
-
-Legacy-agent compatibility covers the original upstream P-256-only agent, not experimental fixed,
-journal, or garbage-collection layouts. Foreign PIV objects and unknown C2SP entries must still be
-preserved. Setup owns cleanup of recognized obsolete agent metadata; foreign objects and unused PIV
-private keys are not garbage. The standalone `-collect-garbage` command has been removed.

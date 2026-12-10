@@ -754,8 +754,6 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 	if occupied {
 		return defaultSlotConfig(), nil
 	}
-	// age-plugin-yubikey owns no fixed slot, but can use any retired
-	// slot. Its presence is not a reason to block default signing.
 	for _, slot := range []piv.Slot{piv.SlotSignature, piv.SlotKeyManagement, piv.SlotCardAuthentication} {
 		occupied, err := slotOccupied(slot)
 		if err != nil {

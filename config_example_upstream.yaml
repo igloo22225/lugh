@@ -4,7 +4,7 @@
 # appended (for example yubikey-agent.sock-pq).
 #
 # Without a config, setup picks the first free slot (9c, 9d, 9e, then 95 down
-# to 82), leaving retired slots used by age-plugin-yubikey alone. This file
+# to 82), leaving retired slots alone. This file
 # fixes 9c: change piv-slot if 9c is in use. On firmware 6, the hardware build
 # also places the post-quantum half in a free slot, as it does without a config.
 #
