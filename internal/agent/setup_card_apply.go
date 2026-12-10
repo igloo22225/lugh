@@ -575,7 +575,7 @@ func generateSetupKeys(yk runtimeToken, device *setupDevice, deleter certificate
 				}
 				if _, err := yk.Certificate(slot); !errors.Is(err, piv.ErrNotFound) {
 					if err != nil {
-						return nil, fmt.Errorf("reading slot %s after certificate removal: %w", slot, err)
+						return nil, fmt.Errorf(setupMsgReadAfterCertificateRemoval, slot, err)
 					}
 					return nil, fmt.Errorf(setupMsgVerifyCertificateRemoval, slot)
 				}
@@ -584,7 +584,7 @@ func generateSetupKeys(yk runtimeToken, device *setupDevice, deleter certificate
 				var err error
 				pub, err = device.objects.generate(device.YubiKey, change.slot, authorize())
 				if err != nil {
-					return nil, fmt.Errorf("generating replacement PIV key in slot %s: %w", change.slot.Slot, err)
+					return nil, fmt.Errorf(setupMsgGenerateReplacementKey, change.slot.Slot, err)
 				}
 			} else {
 				pub = generate(change.slot)

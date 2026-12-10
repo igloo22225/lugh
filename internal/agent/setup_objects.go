@@ -37,7 +37,7 @@ func readSetupObject(card pqObjectReader, tag uint32) (setupObjectValue, error) 
 		return setupObjectValue{}, nil
 	}
 	if err != nil {
-		return setupObjectValue{}, fmt.Errorf("reading object %06x: %w", tag, err)
+		return setupObjectValue{}, fmt.Errorf(setupMsgReadObject, tag, err)
 	}
 	return setupObjectValue{true, data}, nil
 }
@@ -77,13 +77,13 @@ func (t *setupObjects) Certificate(slot piv.Slot) (*x509.Certificate, error) {
 func (t *setupObjects) queue(tag uint32, v setupObjectValue) error {
 	// Match the pinned WriteObject API before saving an impossible replacement.
 	if len(v.Data) > cardManifestObjectMax {
-		return fmt.Errorf("object %06x replacement has %d content bytes, exceeding the current WriteObject API limit of %d", tag, len(v.Data), cardManifestObjectMax)
+		return fmt.Errorf(setupMsgObjectReplacementExceedsWriteLimit, tag, len(v.Data), cardManifestObjectMax)
 	}
 	if tag < 0x5f0000 || tag > 0x5fffff {
-		return errors.New("cannot stage a non-writable PIV object ID")
+		return errors.New(setupMsgCannotStageNonWritableObject)
 	}
 	if t.b.Phase != "applying" {
-		return errors.New("object update outside setup apply phase")
+		return errors.New(setupMsgObjectUpdateOutsideApply)
 	}
 	obj := t.b.Objects[tag]
 	if obj == nil {
@@ -108,7 +108,7 @@ func (t *setupObjects) WriteObject(mgmt []byte, tag uint32, data []byte) error {
 			return err
 		}
 		if t.b.Phase != "applying" || len(data) > setupLargeObject {
-			return errors.New("Iris initialization must remain a small object during setup apply")
+			return errors.New(setupMsgIrisInitMustBeSmall)
 		}
 		// Initial Iris creation is verified before any seed depends on it.
 		// Save only its digest: ordinary sealing-key bytes never go to disk.
@@ -118,7 +118,7 @@ func (t *setupObjects) WriteObject(mgmt []byte, tag uint32, data []byte) error {
 		}
 		defer clear(old.Data)
 		if want, ok := t.b.Controls[tag]; !ok || objectDigest(old) != want {
-			return errors.New("Iris changed since its saved control; refusing initialization")
+			return errors.New(setupMsgIrisChangedBeforeInit)
 		}
 		if old.Present {
 			_, _, key, err := cardPQParseIris(old.Data)
@@ -126,13 +126,13 @@ func (t *setupObjects) WriteObject(mgmt []byte, tag uint32, data []byte) error {
 				return err
 			}
 			if key != nil {
-				return errors.New("refusing to replace the existing Iris sealing key")
+				return errors.New(setupMsgRefuseReplaceIrisKey)
 			}
 		}
 		digest := objectDigest(setupObjectValue{true, data})
 		if t.b.IrisExpected != nil {
 			if t.b.IrisRetries >= 1 {
-				return errors.New("Iris initialization made no progress after one retry")
+				return errors.New(setupMsgIrisInitNoProgress)
 			}
 			t.b.IrisRetries++
 		}
@@ -149,7 +149,7 @@ func (t *setupObjects) WriteObject(mgmt []byte, tag uint32, data []byte) error {
 		}
 		defer clear(got.Data)
 		if objectDigest(got) != digest {
-			return errors.New("Iris initialization failed verification")
+			return errors.New(setupMsgIrisInitFailedVerification)
 		}
 		t.b.Controls[tag] = digest
 		t.b.IrisExpected = nil
@@ -178,12 +178,12 @@ func (t *setupObjects) validateObjects() error {
 		if tag == cardPQIrisObject && t.b.IrisExpected != nil && got != *t.b.IrisExpected {
 			for _, seed := range t.b.Seeds {
 				if seed.Sealed {
-					return errors.New("saved seeds depend on the missing initial Iris key")
+					return errors.New(setupMsgSavedSeedsMissingIrisKey)
 				}
 			}
 		}
 		if got != want && (tag != cardPQIrisObject || t.b.IrisExpected == nil || got != *t.b.IrisExpected) {
-			return fmt.Errorf("recovery control object %06x changed", tag)
+			return fmt.Errorf(setupMsgRecoveryControlObjectChanged, tag)
 		}
 	}
 	for tag, obj := range t.b.Objects {
@@ -197,7 +197,7 @@ func (t *setupObjects) validateObjects() error {
 		}
 		clear(v.Data)
 		if !allowed {
-			return fmt.Errorf("unexpected contents at recovery object %06x; no further writes", tag)
+			return fmt.Errorf(setupMsgUnexpectedRecoveryObjectContents, tag)
 		}
 	}
 	return nil
@@ -220,7 +220,7 @@ func (t *setupObjects) validateInventory() error {
 			continue
 		}
 		if _, known := t.b.Controls[tag]; !known && t.b.Objects[tag] == nil {
-			return fmt.Errorf("new PIV object %06x appeared during interrupted setup; recovery retained", tag)
+			return fmt.Errorf(setupMsgNewPIVObjectDuringRecovery, tag)
 		}
 	}
 	return t.validateObjects()
@@ -242,10 +242,10 @@ func (t *setupObjects) reconcileIntent() error {
 		return t.save()
 	}
 	if !v.equal(t.b.Objects[i.Tag].Live) {
-		return errors.New("unexplained pending object contents")
+		return errors.New(setupMsgUnexplainedPendingObject)
 	}
 	if i.Retries >= 1 {
-		return errors.New("pending object write made no progress after one freshly validated retry")
+		return errors.New(setupMsgPendingObjectNoProgress)
 	}
 	i.Retries++
 	return t.save()
@@ -276,11 +276,11 @@ func (t *setupObjects) reconcileIris() error {
 		return nil
 	}
 	if got != t.b.Controls[cardPQIrisObject] {
-		return errors.New("unexpected Iris contents during initialization recovery")
+		return errors.New(setupMsgUnexpectedIrisDuringInitRecovery)
 	}
 	for _, seed := range t.b.Seeds {
 		if seed.Sealed {
-			return errors.New("Iris initialization is incomplete but saved seeds already depend on its key")
+			return errors.New(setupMsgIrisInitIncompleteWithSeeds)
 		}
 	}
 	return nil // Unsent initial write, with no dependent seed; bounded retry remains possible.
@@ -288,11 +288,11 @@ func (t *setupObjects) reconcileIris() error {
 
 func (t *setupObjects) mutate(mgmt []byte, tag uint32, want setupObjectValue) error {
 	if tag < 0x5f0000 || tag > 0x5fffff {
-		return errors.New("cannot mutate a non-writable PIV object ID")
+		return errors.New(setupMsgCannotMutateNonWritableObject)
 	}
 	obj := t.b.Objects[tag]
 	if obj == nil {
-		return errors.New("object mutation has no durable original")
+		return errors.New(setupMsgObjectMutationNoOriginal)
 	}
 	got, err := readSetupObject(t.card, tag)
 	if err != nil {
@@ -304,12 +304,12 @@ func (t *setupObjects) mutate(mgmt []byte, tag uint32, want setupObjectValue) er
 		return t.save()
 	}
 	if !got.equal(obj.Live) {
-		return fmt.Errorf("object %06x changed before mutation", tag)
+		return fmt.Errorf(setupMsgObjectChangedBeforeMutation, tag)
 	}
 	if t.b.Intent == nil {
 		t.b.Intent = &setupObjectIntent{Tag: tag, Value: want}
 	} else if t.b.Intent.Tag != tag || !t.b.Intent.Value.equal(want) {
-		return errors.New("another object intent is outstanding")
+		return errors.New(setupMsgAnotherObjectIntentOutstanding)
 	}
 	if err := t.save(); err != nil {
 		return err
@@ -328,7 +328,7 @@ func (t *setupObjects) mutate(mgmt []byte, tag uint32, want setupObjectValue) er
 	}
 	defer clear(check.Data)
 	if !check.equal(want) {
-		return fmt.Errorf("physical object %06x failed read-back", tag)
+		return fmt.Errorf(setupMsgPhysicalObjectReadBackFailed, tag)
 	}
 	obj.Live = want
 	t.b.Intent = nil
@@ -380,14 +380,14 @@ func (o setupAllocationOrder) valid(serial uint32) bool {
 
 func encodeSetupOrder(order setupAllocationOrder) ([]byte, error) {
 	if !order.valid(order.Serial) {
-		return nil, errors.New("invalid allocation-order metadata")
+		return nil, errors.New(setupMsgInvalidAllocationOrder)
 	}
 	data, err := json.Marshal(order)
 	if err != nil {
 		return nil, err
 	}
 	if len(data) > setupLargeObject {
-		return nil, errors.New("allocation-order metadata exceeds safe small-object limit")
+		return nil, errors.New(setupMsgAllocationOrderTooLarge)
 	}
 	return data, nil
 }
@@ -496,7 +496,7 @@ func (t *setupObjects) preparePublication() error {
 	if old.Present {
 		var prev setupAllocationOrder
 		if json.Unmarshal(old.Data, &prev) != nil || !prev.valid(metadata.Serial) {
-			return errors.New("foreign allocation-order object; refusing overwrite")
+			return errors.New(setupMsgForeignAllocationOrderOverwrite)
 		}
 	}
 	if err := t.queue(setupOrderObject, setupObjectValue{true, data}); err != nil {
@@ -534,7 +534,7 @@ func (t *setupObjects) publish(mgmt []byte) error {
 		}
 	}
 	if t.b.Phase != "restoring" && t.b.Phase != "complete" {
-		return errors.New("setup has no final objects to restore")
+		return errors.New(setupMsgNoFinalObjectsToRestore)
 	}
 	// Require an exact restored prefix followed by absent tags, even if a
 	// successful CREATE lost its response. Never overwrite an unexpected object.
@@ -549,7 +549,7 @@ func (t *setupObjects) publish(mgmt []byte) error {
 			continue
 		}
 		if absent || !v.equal(t.b.Objects[tag].Final) {
-			return fmt.Errorf("invalid restored prefix at %06x", tag)
+			return fmt.Errorf(setupMsgInvalidRestoredPrefix, tag)
 		}
 	}
 	for _, tag := range t.b.RestoreOrder {

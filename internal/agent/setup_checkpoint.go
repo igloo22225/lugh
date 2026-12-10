@@ -70,7 +70,7 @@ func (b *setupBackup) savePlan(s setupState, p setupReconciliation) error {
 		}
 		if existing := b.Keys[id]; existing != nil {
 			if !bytes.Equal(existing.Old, pub) {
-				return errors.New("approved original key changed in setup plan")
+				return errors.New(setupMsgApprovedKeyChanged)
 			}
 			continue
 		}
@@ -96,7 +96,7 @@ func (b *setupBackup) savePlan(s setupState, p setupReconciliation) error {
 			b.Keys[c.slot.Slot.Key] = k
 		}
 		if k.Started && (!c.generate || k.Target != c.slot.Key) {
-			return errors.New("cannot change a pending key generation approval")
+			return errors.New(setupMsgCannotChangePendingKeygen)
 		}
 		k.Generate, k.Target = c.generate, c.slot.Key
 	}
@@ -122,7 +122,7 @@ func (b *setupBackup) plan() (setupState, setupReconciliation, error) {
 	}
 	for id, k := range b.Keys {
 		if _, ok := lookupSlotID(id); !ok || k == nil {
-			return s, p, errors.New("invalid saved key slot")
+			return s, p, errors.New(setupMsgInvalidSavedKeySlot)
 		}
 		pub, err := parseSavedPublic(k.Old)
 		if err != nil {
@@ -207,7 +207,7 @@ func (t *setupObjects) seeds(slots []slotConfig, plan setupReconciliation, key [
 		}
 		if saved.Suite != sc.pqSuite() || saved.Sealed != sealed {
 			clearSetupPQInputs(inputs)
-			return nil, errors.New("saved seed does not match approved suite/policy")
+			return nil, errors.New(setupMsgSavedSeedPolicyMismatch)
 		}
 		var seed []byte
 		if sealed {
@@ -218,12 +218,12 @@ func (t *setupObjects) seeds(slots []slotConfig, plan setupReconciliation, key [
 			}
 			if len(saved.Data) < aead.NonceSize()+aead.Overhead() {
 				clearSetupPQInputs(inputs)
-				return nil, errors.New("truncated recovery seed")
+				return nil, errors.New(setupMsgTruncatedRecoverySeed)
 			}
 			seed, err = aead.Open(nil, saved.Data[:aead.NonceSize()], saved.Data[aead.NonceSize():], t.seedAAD(slot, saved.Suite))
 			if err != nil {
 				clearSetupPQInputs(inputs)
-				return nil, fmt.Errorf("opening recovery seed: %w", err)
+				return nil, fmt.Errorf(setupMsgOpenRecoverySeed, err)
 			}
 		} else {
 			seed = bytes.Clone(saved.Data)
@@ -251,7 +251,7 @@ func (b *setupBackup) keyNeedsVerification(id uint32) bool {
 	return b.Plan.DropPQ[byte(id)]
 }
 
-var errAmbiguousSetupKey = errors.New("uncheckpointed hardware key change is ambiguous")
+var errAmbiguousSetupKey = errors.New(setupMsgAmbiguousSetupKey)
 
 // Attestation proves device/slot/public key, not which operation generated it.
 // A saved intent plus matching policies cannot attribute an unrecorded key.
@@ -267,7 +267,7 @@ func (t *setupObjects) validateKeys(card runtimeToken) error {
 }
 
 func ambiguousSetupKey(id uint32) error {
-	return fmt.Errorf("%w in slot %02x: the generation reply/public checkpoint was lost, or another PIV writer replaced the key. Matching policies or attestation cannot distinguish these cases. Recovery file retained; explicit operator approval during -setup recovery is required to use this existing key", errAmbiguousSetupKey, id)
+	return fmt.Errorf(setupMsgAmbiguousSetupKeyDetail, errAmbiguousSetupKey, id)
 }
 
 // Collect candidates without adopting any. An unrelated mismatch must be found
@@ -284,7 +284,7 @@ func (t *setupObjects) checkKeys(card runtimeToken) (map[uint32][]byte, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("verifying recovery key %02x: %w", id, err)
+			return nil, fmt.Errorf(setupMsgVerifyRecoveryKey, id, err)
 		}
 		pub, err := publicDER(info.PublicKey)
 		if err != nil {
@@ -292,31 +292,31 @@ func (t *setupObjects) checkKeys(card runtimeToken) (map[uint32][]byte, error) {
 		}
 		if len(k.New) != 0 {
 			if !bytes.Equal(pub, k.New) || info.PINPolicy != k.Target.PINPolicy || info.TouchPolicy != k.Target.TouchPolicy {
-				return nil, fmt.Errorf("recorded replacement key %02x changed", id)
+				return nil, fmt.Errorf(setupMsgRecordedReplacementKeyChanged, id)
 			}
 			continue
 		}
 		if bytes.Equal(pub, k.Old) {
 			if k.KnownPolicy && (info.PINPolicy != k.OldPolicy.PINPolicy || info.TouchPolicy != k.OldPolicy.TouchPolicy) {
-				return nil, fmt.Errorf("key %02x policies changed", id)
+				return nil, fmt.Errorf(setupMsgRecoveryKeyPoliciesChanged, id)
 			}
 			continue
 		}
 		if k.Generate && k.Started {
 			if setupPublicAlgorithm(info.PublicKey) != k.Target.Algorithm || info.PINPolicy != k.Target.PINPolicy || info.TouchPolicy != k.Target.TouchPolicy {
-				return nil, fmt.Errorf("uncheckpointed key %02x does not match the approved algorithm and policies", id)
+				return nil, fmt.Errorf(setupMsgUncheckpointedKeyMismatch, id)
 			}
 			ambiguous[id] = pub
 			continue
 		}
-		return nil, fmt.Errorf("unexplained hardware key change in slot %02x; recovery retained", id)
+		return nil, fmt.Errorf(setupMsgUnexplainedKeyChange, id)
 	}
 	return ambiguous, nil
 }
 
 func setupPublicFingerprint(der []byte) string {
 	if len(der) == 0 {
-		return "none (no previous public key recorded)"
+		return setupMsgNoPreviousPublicKey
 	}
 	sum := sha256.Sum256(der)
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
@@ -327,7 +327,7 @@ func setupPublicFingerprint(der []byte) string {
 // until all controls, all other keys, and all confirmations have passed.
 func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, confirm func(string) (bool, error)) error {
 	if !firmwareBefore53(card.Version()) || card.Version() != t.b.Firmware {
-		return errors.New("generation-gap approval requires the affected card's saved firmware")
+		return errors.New(setupMsgGenerationGapFirmwareRequired)
 	}
 	ambiguous, err := t.checkKeys(card)
 	if err != nil {
@@ -340,7 +340,7 @@ func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, confirm func(stri
 		return nil
 	}
 	if t.b.Phase != "applying" || t.b.Intent != nil {
-		return errors.New("uncheckpointed key outside the saved key-generation phase; refusing approval")
+		return errors.New(setupMsgUncheckpointedKeyOutsidePhase)
 	}
 	var ids []uint32
 	for id := range ambiguous {
@@ -351,13 +351,13 @@ func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, confirm func(stri
 		if confirm == nil {
 			return ambiguousSetupKey(id)
 		}
-		question := fmt.Sprintf("YubiKey %d, slot %02x has an uncheckpointed changed key matching the approved algorithm and PIN/touch policies.\nPublic key fingerprints (SHA-256 of SPKI):\n  Previous: %s\n  Existing: %s\nThis could be this setup's generation with a lost reply/checkpoint, or a key generated by another application. Attestation cannot prove which operation generated it. Approving attributes this existing key to the saved setup; it will NOT be regenerated and the old private key cannot be restored.\nUse THIS EXISTING key to complete the saved setup? [y/N]: ", t.b.Serial, id, setupPublicFingerprint(t.b.Keys[id].Old), setupPublicFingerprint(ambiguous[id]))
+		question := fmt.Sprintf(promptSetupAmbiguousKeyQuestion, t.b.Serial, id, setupPublicFingerprint(t.b.Keys[id].Old), setupPublicFingerprint(ambiguous[id]))
 		approved, err := confirm(question)
 		if err != nil {
-			return fmt.Errorf("%w: approval unavailable: %v", ambiguousSetupKey(id), err)
+			return fmt.Errorf(setupMsgAmbiguousKeyApprovalUnavailable, ambiguousSetupKey(id), err)
 		}
 		if !approved {
-			return fmt.Errorf("%w: existing-key use not approved", ambiguousSetupKey(id))
+			return fmt.Errorf(setupMsgAmbiguousKeyNotApproved, ambiguousSetupKey(id))
 		}
 	}
 	// The exclusive card session remains held across the prompt. Still check
@@ -367,11 +367,11 @@ func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, confirm func(stri
 		return err
 	}
 	if len(current) != len(ambiguous) {
-		return errors.New("hardware keys changed during recovery confirmation")
+		return errors.New(setupMsgHardwareKeysChangedDuringConfirm)
 	}
 	for id, pub := range ambiguous {
 		if !bytes.Equal(current[id], pub) {
-			return fmt.Errorf("key %02x changed during recovery confirmation", id)
+			return fmt.Errorf(setupMsgKeyChangedDuringConfirm, id)
 		}
 	}
 	if err := t.validateObjects(); err != nil {
@@ -397,11 +397,11 @@ type setupKeyGenerator interface {
 func (t *setupObjects) generate(card setupKeyGenerator, sc setupSlot, mgmt []byte) (crypto.PublicKey, error) {
 	k := t.b.Keys[sc.Slot.Key]
 	if k == nil || !k.Generate || k.Target != sc.Key {
-		return nil, errors.New("key generation differs from saved approval")
+		return nil, errors.New(setupMsgKeyGenerationDiffersApproval)
 	}
 	if sc.isSplit() {
 		if _, ok := t.b.Seeds[byte(sc.Slot.Key)]; !ok {
-			return nil, errors.New("seed must be durable before key generation")
+			return nil, errors.New(setupMsgSeedMustBeDurable)
 		}
 	}
 	if len(k.New) != 0 {
@@ -412,7 +412,7 @@ func (t *setupObjects) generate(card setupKeyGenerator, sc setupSlot, mgmt []byt
 			return nil, err
 		}
 		if k.Retried {
-			return nil, errors.New("key generation made no progress; refusing repeated regeneration")
+			return nil, errors.New(setupMsgKeyGenerationNoProgress)
 		}
 		k.Retried = true
 	}

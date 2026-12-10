@@ -34,7 +34,7 @@ func (c *setupDevice) rememberPIN(pin []byte) {
 func (c *setupDevice) Close() error { clear(c.pin); return c.YubiKey.Close() }
 func (c *setupDevice) verifyPIN() error {
 	if len(c.pin) == 0 {
-		return errors.New("current PIN required for recovery inventory")
+		return errors.New(setupMsgPINRequiredForRecovery)
 	}
 	return c.YubiKey.VerifyPIN(string(c.pin))
 }
@@ -69,7 +69,7 @@ func parseSetupCertificate(data []byte) (*x509.Certificate, error) {
 	s := cryptobyte.String(data)
 	var der, info cryptobyte.String
 	if !s.ReadASN1(&der, 0x70) || !s.ReadASN1(&info, 0x71) || len(info) != 1 {
-		return nil, errors.New("invalid staged certificate object")
+		return nil, errors.New(setupMsgInvalidStagedCertificate)
 	}
 	if info[0]&1 != 0 {
 		r, err := gzip.NewReader(bytes.NewReader(der))
@@ -127,7 +127,7 @@ func finishSetupObjects(c *setupDevice, mgmt []byte) error {
 		match := v.equal(obj.Final)
 		clear(v.Data)
 		if !match {
-			return fmt.Errorf("final physical object %06x does not match checkpoint", tag)
+			return fmt.Errorf(setupMsgFinalPhysicalObjectMismatch, tag)
 		}
 	}
 	if err := t.validateObjects(); err != nil {
@@ -184,7 +184,7 @@ func finishSetupObjects(c *setupDevice, mgmt []byte) error {
 		return err
 	}
 	if err := removeSetupBackup(t.path); err != nil {
-		return fmt.Errorf("setup completed and verified, but its complete recovery checkpoint could not be removed: %w", err)
+		return fmt.Errorf(setupMsgRecoveryRemoveFailed, err)
 	}
 	c.objects = nil
 	return nil
@@ -256,10 +256,10 @@ func resumeSetup(c *setupDevice) (bool, error) {
 		return false, fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(path))
 	}
 	p.confirmPendingRekey = pendingRekeyConfirmation(os.Stdout, confirmSetupReplacement)
-	fmt.Fprintln(os.Stderr, "Interrupted setup detected. Restoring saved objects and completing the saved enrollment before considering any new configuration.")
+	fmt.Fprintln(os.Stderr, setupMsgInterruptedSetupDetected)
 	fmt.Fprintln(os.Stderr, setupRecoveryInstruction(path))
 	if b.IrisExportConsent {
-		fmt.Fprintln(os.Stderr, "This recovery file contains the explicitly authorized oversized Iris backup, including its shared sealing key, until recovery completes.")
+		fmt.Fprintln(os.Stderr, setupMsgRecoveryContainsIrisBackup)
 	}
 	c.objects = &setupObjects{card: c.YubiKey, path: path, b: b}
 	mgmt, err := recoveryManagementKey(c)
@@ -274,7 +274,7 @@ func resumeSetup(c *setupDevice) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	fmt.Fprintln(os.Stdout, "Saved setup completed and physically verified; recovery file removed. Rerun -setup to apply any new configuration.")
+	fmt.Fprintln(os.Stdout, setupMsgSavedSetupCompleted)
 	return true, nil
 }
 
@@ -312,18 +312,18 @@ func setupManagementKey(data []byte) ([]byte, error) {
 	s := cryptobyte.String(data)
 	var container cryptobyte.String
 	if !s.ReadASN1(&container, 0x88) {
-		return nil, errors.New("invalid saved protected management metadata")
+		return nil, errors.New(setupMsgInvalidProtectedManagementMetadata)
 	}
 	var key []byte
 	for !container.Empty() {
 		var field cryptobyte.String
 		var tag cryptobyte_asn1.Tag
 		if !container.ReadAnyASN1(&field, &tag) {
-			return nil, errors.New("invalid protected metadata field")
+			return nil, errors.New(setupMsgInvalidProtectedMetadataField)
 		}
 		if tag == 0x89 {
 			if key != nil || (len(field) != 16 && len(field) != 24 && len(field) != 32) {
-				return nil, errors.New("invalid protected management key")
+				return nil, errors.New(setupMsgInvalidProtectedManagementKey)
 			}
 			key = field
 		}

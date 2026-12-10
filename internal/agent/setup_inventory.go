@@ -15,11 +15,9 @@ import (
 	"golang.org/x/term"
 )
 
-const setupInventoryQuestion = "Due to firmware misbehavior on this version of Yubikey firmware, we're going to need to do some object shuffling before we can re-generate a key. We know about yubikey-agent generated keys. In order to do this correctly, we need to know if you've used other applications so that we can scan for them and handle them appropriately, which will take ~60 seconds. Have you used other non-yubikey agent applications with this Yubikey's PIV mode? [y/N]: "
-
 func setupConfirm(question string) (bool, error) {
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		return false, errors.New("setup confirmation requires an interactive terminal")
+		return false, errors.New(promptSetupConfirmTerminalError)
 	}
 	fmt.Fprint(os.Stderr, question)
 	answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -31,7 +29,7 @@ func setupConfirm(question string) (bool, error) {
 }
 
 func setupInventoryScope(confirm func(string) (bool, error)) (string, error) {
-	all, err := confirm(setupInventoryQuestion)
+	all, err := confirm(promptSetupInventoryQuestion)
 	if err != nil {
 		return "", err
 	}
@@ -72,7 +70,7 @@ func inventorySetupObjects(card pqObjectReader, scope string) (map[uint32]setupO
 			for _, v := range values {
 				clear(v.Data)
 			}
-			return fmt.Errorf("%s writable PIV object inventory incomplete: %w", scope, err)
+			return fmt.Errorf(setupMsgInventoryIncomplete, scope, err)
 		}
 		values[tag] = v // Include absent objects as well as present ones.
 		return nil
@@ -91,7 +89,7 @@ func inventorySetupObjects(card pqObjectReader, scope string) (map[uint32]setupO
 			}
 		}
 	default:
-		return nil, errors.New("invalid inventory scope")
+		return nil, errors.New(setupMsgInvalidInventoryScope)
 	}
 	return values, nil
 }
@@ -181,7 +179,7 @@ func setupCreatesOnlyObjects(values map[uint32]setupObjectValue, s setupState, p
 func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Version, s setupState, plan setupReconciliation,
 	confirm func(string) (bool, error)) (*setupObjects, error) {
 	if !firmwareBefore53(version) {
-		return nil, errors.New("object staging is only for firmware before 5.3")
+		return nil, errors.New(setupMsgStagingFirmwareOnly)
 	}
 	path, err := setupBackupPath(serial)
 	if err != nil {
@@ -191,7 +189,7 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 		if err != nil {
 			return nil, err
 		}
-		return nil, errors.New("an unresolved setup recovery file already exists; rerun -setup")
+		return nil, errors.New(setupMsgUnresolvedRecoveryExists)
 	}
 	b, err := newSetupBackup(serial, version)
 	if err != nil {
@@ -210,7 +208,7 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 	if raw := values[setupOrderObject]; raw.Present {
 		var order setupAllocationOrder
 		if len(raw.Data) > setupLargeObject || json.Unmarshal(raw.Data, &order) != nil || !order.valid(serial) {
-			return nil, errors.New("foreign allocation-order object; refusing setup before staging or key generation")
+			return nil, errors.New(setupMsgForeignAllocationOrderBeforeStage)
 		}
 	}
 	if !setupCreatesOnlyObjects(values, s, plan) {
@@ -220,13 +218,13 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 		}
 	}
 	if b.Scope == "agent-only" && inventoryHasForeignData(values, plan) {
-		fmt.Fprintln(os.Stderr, "Other applications' PIV data was found in the known-object inventory. A full scan is required to preserve it.")
+		fmt.Fprintln(os.Stderr, setupMsgForeignDataFullScanRequired)
 		b.Scope, err = setupInventoryScope(confirm)
 		if err != nil {
 			return nil, err
 		}
 		if b.Scope != "all-piv" {
-			return nil, errors.New("full PIV inventory declined; card objects unchanged")
+			return nil, errors.New(setupMsgFullInventoryDeclined)
 		}
 	}
 	if b.Scope == "all-piv" {
@@ -244,7 +242,7 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 	// that the firmware cannot contain larger objects written by other tools.
 	for tag, v := range values {
 		if len(v.Data) > cardManifestObjectMax {
-			return nil, fmt.Errorf("object %06x has %d content bytes, exceeding the current WriteObject restoration API limit of %d; refusing staging", tag, len(v.Data), cardManifestObjectMax)
+			return nil, fmt.Errorf(setupMsgObjectExceedsWriteLimitStaging, tag, len(v.Data), cardManifestObjectMax)
 		}
 	}
 	if err := preflightSetupOrder(serial, values, nil, plan); err != nil {
@@ -260,22 +258,22 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 			}
 		}
 		if needsExistingKey && key == nil {
-			return nil, errors.New("existing sealed entries require the original Iris key; refusing staging")
+			return nil, errors.New(setupMsgExistingSealedNeedsIrisKey)
 		}
 		// Allow space for C1 and growth of the BER length fields. Initialization
 		// must be physically verified before dependent seeds can be saved.
 		if key == nil && len(v.Data)+40 > setupLargeObject {
-			return nil, errors.New("Iris container is too large for safe initial sealing-key creation during staging")
+			return nil, errors.New(setupMsgIrisTooLargeForInit)
 		}
 	}
 	if v := values[cardPQIrisObject]; len(v.Data) > setupLargeObject {
-		question := fmt.Sprintf("The Iris object containing the shared encryption key that protects your PQ key material is abnormally large (%d bytes; normally 36), on YubiKey %d. Setup must temporarily back up that object, including the encryption key, to %s. This exposes the sealing key on disk, where access to it can compromise your sealed PQ material. The file is restricted to your user and removed after setup succeeds. If interrupted, it persists until you rerun setup and recovery finishes. Continue with this backup? [y/N]: ", len(v.Data), serial, path)
+		question := fmt.Sprintf(promptSetupIrisBackupQuestion, len(v.Data), serial, path)
 		b.IrisExportConsent, err = confirm(question)
 		if err != nil {
 			return nil, err
 		}
 		if !b.IrisExportConsent {
-			return nil, errors.New("Iris backup declined; no objects exported or staged")
+			return nil, errors.New(setupMsgIrisBackupDeclined)
 		}
 	}
 	// Preserve hardware identities outside the requested layout as well. A
@@ -296,14 +294,14 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 		}
 	}
 	if len(values[0x5fff01].Data) > setupLargeObject {
-		return nil, errors.New("oversized device attestation certificate cannot be staged while verifying hardware key transitions")
+		return nil, errors.New(setupMsgOversizedDeviceAttestation)
 	}
 	if err := b.savePlan(s, plan); err != nil {
 		return nil, err
 	}
 	for slot, key := range b.Keys {
 		if len(key.Old) != 0 && !key.KnownPolicy && (key.Generate || b.keyNeedsVerification(slot)) {
-			return nil, fmt.Errorf("cannot independently verify existing hardware key %02x on this firmware (imported keys have no slot attestation); refusing staging", slot)
+			return nil, fmt.Errorf(setupMsgCannotVerifyHardwareKey, slot)
 		}
 	}
 	changing := map[uint32]bool{cardManifestObject: true}

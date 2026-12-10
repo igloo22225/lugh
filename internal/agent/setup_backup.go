@@ -106,7 +106,7 @@ func regularPrivateFile(path string) error {
 		return err
 	}
 	if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
-		return fmt.Errorf("recovery file %s must be a regular file with mode 0600", path)
+		return fmt.Errorf(setupMsgRecoveryFilePermissions, path)
 	}
 	return nil
 }
@@ -124,63 +124,63 @@ func loadSetupBackup(path string, serial uint32, version piv.Version) (*setupBac
 	d := json.NewDecoder(io.LimitReader(f, 4<<20))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&b); err != nil {
-		return nil, fmt.Errorf("invalid setup recovery file: %w", err)
+		return nil, fmt.Errorf(setupMsgInvalidRecoveryFile, err)
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
-		return nil, errors.New("trailing recovery file data")
+		return nil, errors.New(setupMsgTrailingRecoveryData)
 	}
 	want := b.Digest
 	b.Digest = [32]byte{}
 	canonical, err := json.Marshal(&b)
 	b.Digest = want
 	if err != nil || sha256.Sum256(canonical) != want {
-		return nil, errors.New("recovery file checksum mismatch")
+		return nil, errors.New(setupMsgRecoveryChecksumMismatch)
 	}
 	if b.Version != 1 || serial == 0 || b.Serial != serial || b.Firmware != version || !firmwareBefore53(version) ||
 		len(b.Operation) != 32 || (b.Scope != "agent-only" && b.Scope != "all-piv") ||
 		b.Objects == nil || b.Controls == nil || b.Keys == nil || b.Seeds == nil {
-		return nil, errors.New("recovery file does not describe this card or a supported operation")
+		return nil, errors.New(setupMsgRecoveryCardMismatch)
 	}
 	if _, err := hex.DecodeString(b.Operation); err != nil {
 		return nil, err
 	}
 	if b.IrisRetries < 0 || b.IrisRetries > 1 {
-		return nil, errors.New("invalid Iris initialization retry count")
+		return nil, errors.New(setupMsgInvalidIrisRetryCount)
 	}
 	switch b.Phase {
 	case "removing", "applying", "publishing", "restoring", "complete":
 	default:
-		return nil, errors.New("invalid recovery phase")
+		return nil, errors.New(setupMsgInvalidRecoveryPhase)
 	}
 	for tag, obj := range b.Objects {
 		if tag < 0x5f0000 || tag > 0x5fffff || obj == nil {
-			return nil, errors.New("invalid saved object")
+			return nil, errors.New(setupMsgInvalidSavedObject)
 		}
 		if tag == cardPQIrisObject && !b.IrisExportConsent {
-			return nil, errors.New("unauthorized Iris export in recovery file")
+			return nil, errors.New(setupMsgUnauthorizedIrisExport)
 		}
 		for _, v := range []setupObjectValue{obj.Original, obj.Final, obj.Live} {
 			if len(v.Data) > cardManifestObjectMax {
-				return nil, fmt.Errorf("saved object %06x exceeds the current WriteObject restoration API limit of %d content bytes", tag, cardManifestObjectMax)
+				return nil, fmt.Errorf(setupMsgSavedObjectExceedsLimit, tag, cardManifestObjectMax)
 			}
 			if !v.Present && len(v.Data) != 0 {
-				return nil, errors.New("absent saved object has data")
+				return nil, errors.New(setupMsgAbsentSavedObjectHasData)
 			}
 		}
 	}
 	for tag := range b.Controls {
 		if tag < 0x5f0000 || tag > 0x5fffff {
-			return nil, errors.New("invalid saved control object ID")
+			return nil, errors.New(setupMsgInvalidSavedControlID)
 		}
 	}
 	if b.Intent != nil && (b.Objects[b.Intent.Tag] == nil || b.Intent.Retries < 0 || b.Intent.Retries > 1) {
-		return nil, errors.New("invalid outstanding object intent")
+		return nil, errors.New(setupMsgInvalidOutstandingIntent)
 	}
 	for _, order := range [][]uint32{b.RemoveOrder, b.RestoreOrder} {
 		seen := make(map[uint32]bool)
 		for _, tag := range order {
 			if tag < 0x5f0000 || tag > 0x5fffff || seen[tag] || b.Objects[tag] == nil {
-				return nil, errors.New("invalid recovery object order")
+				return nil, errors.New(setupMsgInvalidRecoveryOrder)
 			}
 			seen[tag] = true
 		}
@@ -269,7 +269,7 @@ func removeSetupBackup(path string) error {
 }
 
 func setupRecoveryInstruction(path string) string {
-	return fmt.Sprintf("If setup is interrupted, run `yubikey-agent -setup` again with this same YubiKey on this computer to restore saved objects and finish setup. Do not reset PIV or delete the recovery file: %s.", path)
+	return fmt.Sprintf(setupMsgRecoveryInstruction, path)
 }
 
 // Only concrete enrollment inconsistencies call this helper. Healthy runtime

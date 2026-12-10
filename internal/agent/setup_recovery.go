@@ -224,7 +224,7 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 			}
 		default:
 			clear(seed)
-			return nil, fmt.Errorf(setupMsgAuthenticatePendingHybrid, slot, errors.New("unsupported stored PQ suite"))
+			return nil, fmt.Errorf(setupMsgAuthenticatePendingHybrid, slot, errors.New(setupMsgUnsupportedStoredPQSuite))
 		}
 		record, err := deriveSetupPQRecord(stored, public, seed)
 		clear(seed)

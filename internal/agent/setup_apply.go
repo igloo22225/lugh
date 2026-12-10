@@ -184,7 +184,7 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 // install the same approval behavior without replanning from current YAML.
 func pendingRekeyConfirmation(out io.Writer, confirm func() error) func(slotConfig, string) error {
 	return func(slot slotConfig, oldSuite string) error {
-		if _, err := fmt.Fprintf(out, "\nSlot %02x still holds the original %s identity after interrupted setup. Replacing it with %s will destroy that key.\n", slot.Slot.Key, oldSuite, slot.pqSuite()); err != nil {
+		if _, err := fmt.Fprintf(out, setupMsgPendingRekeyWarning, slot.Slot.Key, oldSuite, slot.pqSuite()); err != nil {
 			return err
 		}
 		return confirm()
