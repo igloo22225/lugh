@@ -63,12 +63,10 @@ func verifyKEM(client agent.ExtendedAgent, key *pqwire.KEMPublicKey) error {
 	}
 	defer clear(response.Blob)
 	defer clear(response.Rest)
-	// Compare the complete canonical response: two SSH strings, in PQ/classical
-	// order. A match of only one component must never qualify a hybrid KEM.
-	want := ssh.Marshal(struct{ PQ, Classical []byte }{pqSecret, classicalSecret})
+	want := key.CombineSecrets(pqSecret, classicalSecret, ephemeral.PublicKey())
 	defer clear(want)
 	if response.Format != key.Type() || len(response.Rest) != 0 || subtle.ConstantTimeCompare(response.Blob, want) != 1 {
-		return errors.New("KEM response did not match BOTH expected shared secrets")
+		return errors.New("KEM response did not match expected combined shared secret")
 	}
 	return nil
 }
@@ -117,7 +115,7 @@ func verify(socket, publicFile string, timeout time.Duration) error {
 	var operation string
 	switch key := key.(type) {
 	case *pqwire.KEMPublicKey:
-		operation = "hybrid KEM (both shared secrets)"
+		operation = "hybrid KEM (combined shared secret)"
 		err = verifyKEM(client, key)
 	case *pqwire.CompositePublicKey:
 		operation = "hybrid signature (both components)"

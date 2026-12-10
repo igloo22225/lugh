@@ -3,6 +3,7 @@ package pqwire
 import (
 	"crypto/ecdh"
 	"crypto/mlkem"
+	"crypto/sha3"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -72,6 +73,23 @@ func (k *KEMPublicKey) PQ() *mlkem.EncapsulationKey768 { return k.pq }
 
 func (k *KEMPublicKey) Classical() *ecdh.PublicKey { return k.classical }
 
+// CombineSecrets binds the ML-KEM and ECDH shared secrets to the sender's
+// ephemeral public key and the recipient's classical public key.
+func (k *KEMPublicKey) CombineSecrets(pqSecret, classicalSecret []byte, ephemeral *ecdh.PublicKey) []byte {
+	label := `\.//^\` // X-Wing
+	if k.classical.Curve() == ecdh.P384() {
+		label = "MLKEM768-P384" // draft-ietf-lamps-pq-composite-kem
+	}
+	h := sha3.New256()
+	defer h.Reset()
+	h.Write(pqSecret)
+	h.Write(classicalSecret)
+	h.Write(ephemeral.Bytes())
+	h.Write(k.classical.Bytes())
+	h.Write([]byte(label))
+	return h.Sum(nil)
+}
+
 type ecdhKeyAgreement interface {
 	ECDH(*ecdh.PublicKey) ([]byte, error)
 }
@@ -114,15 +132,18 @@ func ParseKEMRequest(pub *KEMPublicKey, data []byte, flags agent.SignatureFlags)
 	return req, nil
 }
 
-// DecapsulateKEM returns one SSH string per raw shared secret. The request
-// must come from ParseKEMRequest; hybrid ECDH runs before software unlock.
+// DecapsulateKEM returns the 32-byte QSF/SHA3-256 combined shared secret.
+// The request must come from ParseKEMRequest; classical ECDH runs first so
+// hardware touch/PIN gates software PQ seed unlock.
 func DecapsulateKEM(pub *KEMPublicKey, pq interface{ Decapsulate([]byte) ([]byte, error) }, classical ecdhKeyAgreement, req KEMRequest) (*ssh.Signature, error) {
 	if pq == nil {
 		return nil, errors.New("missing ML-KEM-768 private key")
 	}
-
 	if pub == nil || pub.classical == nil {
 		return nil, errors.New("missing hybrid KEM classical public key")
+	}
+	if req.peer == nil {
+		return nil, errors.New("missing hybrid KEM ECDH peer")
 	}
 	curve := pub.classical.Curve()
 	name, secretSize := "X25519", x25519Size
@@ -158,6 +179,5 @@ func DecapsulateKEM(pub *KEMPublicKey, pq interface{ Decapsulate([]byte) ([]byte
 		return nil, fmt.Errorf("invalid ML-KEM-768 shared secret length %d", len(pqSecret))
 	}
 
-	blob := ssh.Marshal(struct{ PQ, Classical []byte }{pqSecret, classicalSecret})
-	return &ssh.Signature{Format: pub.Type(), Blob: blob}, nil
+	return &ssh.Signature{Format: pub.Type(), Blob: pub.CombineSecrets(pqSecret, classicalSecret, req.peer)}, nil
 }

@@ -151,7 +151,8 @@ Keys made available for key exchange will be unavailable for signing, even if th
 
 For existing P-256 keys, ECDH requests should be sent using SSH agent flag `0x40000000`. Configure the keys as `ecdh-classical` identities.
 
-ML-KEM identities answer decapsulation requests the same way, with flag `0x20000000` for `mlkem768x25519` and `0x10000000` for `mlkem768p384`. Hybrids return both shared secrets; combining them is up to the client.
+For hybrid decapsulation, use flag `0x20000000` for `mlkem768x25519` ([X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)) or `0x10000000` for `mlkem768p384` ([LAMPS ML-KEM-768 + P-384](https://datatracker.ietf.org/doc/html/draft-ietf-lamps-pq-composite-kem-24#section-6)).
+The SSH signature blob is the 32-byte combined shared secret. Use it directly; do not decode two SSH strings or combine the result again.
 
 ### Changing PIN and PUK
 

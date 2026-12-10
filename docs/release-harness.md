@@ -42,7 +42,8 @@ HOME-relative files may need adjustment.
 That is **8 signatures and 5 decapsulations**. Each stage gets an independent
 configless `-dump` and one daemon shared by its identity sockets. The verifier
 requires exactly one identity on each socket, matches it to the saved public
-key, and verifies both signature components or both expected KEM shared secrets.
+key, and checks both signature components for signing or the combined shared
+secret for decapsulation.
 Each operation has a three-minute deadline for PIN entry and touch; policies
 are PIN-once and touch-always.
 

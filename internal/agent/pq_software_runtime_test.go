@@ -20,7 +20,6 @@ import (
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"github.com/igloo22225/lugh/internal/pqwire"
-	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
 
@@ -252,10 +251,9 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var secrets struct{ MLKEM, X25519 []byte }
-	if err := ssh.Unmarshal(reply.Blob, &secrets); err != nil || reply.Format != pqwire.KeyAlgoMLKEM768X25519 ||
-		!bytes.Equal(secrets.MLKEM, ss) || !bytes.Equal(secrets.X25519, xss) {
-		t.Fatalf("wrong decapsulation reply: %v", err)
+	wantSecret := hybrid.CombineSecrets(ss, xss, peer.PublicKey())
+	if reply.Format != pqwire.KeyAlgoMLKEM768X25519 || !bytes.Equal(reply.Blob, wantSecret) {
+		t.Fatalf("wrong decapsulation reply: %v", reply)
 	}
 
 	other := *card
@@ -430,10 +428,9 @@ func testSplitCurveAgent(t *testing.T, curve elliptic.Curve, ecdhCurve ecdh.Curv
 	if err != nil {
 		t.Fatal(err)
 	}
-	var secrets struct{ MLKEM, Classical []byte }
-	if err := ssh.Unmarshal(sig.Blob, &secrets); err != nil || sig.Format != keyType ||
-		!bytes.Equal(secrets.MLKEM, expectedPQ) || !bytes.Equal(secrets.Classical, expectedClassical) {
-		t.Fatalf("incorrect hybrid reply: %v", err)
+	wantSecret := kem.CombineSecrets(expectedPQ, expectedClassical, peer.PublicKey())
+	if sig.Format != keyType || !bytes.Equal(sig.Blob, wantSecret) {
+		t.Fatalf("incorrect hybrid reply: %v", sig)
 	}
 }
 

@@ -81,7 +81,8 @@ func TestKEMRequiresBothSecrets(t *testing.T) {
 					if corrupt == "classical" {
 						classicalSecret[0] ^= 1
 					}
-					sig := &ssh.Signature{Format: key.Type(), Blob: ssh.Marshal(struct{ PQ, Classical []byte }{pqSecret, classicalSecret})}
+					blob := key.CombineSecrets(pqSecret, classicalSecret, peer)
+					sig := &ssh.Signature{Format: key.Type(), Blob: blob}
 					if corrupt == "format" {
 						sig.Format = "wrong-format"
 					}

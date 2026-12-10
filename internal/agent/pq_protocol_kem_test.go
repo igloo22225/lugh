@@ -104,9 +104,9 @@ func TestKEMSidecarContract(t *testing.T) {
 		response  []byte
 	}{
 		{"mlkem768x25519", hybrid, append(pqPublic.Bytes(), x.PublicKey().Bytes()...), hybridData, 0x20000000, x,
-			ssh.Marshal(struct{ PQ, X []byte }{wantPQ, wantX})},
+			hybrid.CombineSecrets(wantPQ, wantX, peer.PublicKey())},
 		{"mlkem768p384", p384Hybrid, append(pqPublic.Bytes(), p384.PublicKey().Bytes()...), p384Data, 0x10000000, p384,
-			ssh.Marshal(struct{ PQ, P384 []byte }{wantPQ, wantP384})},
+			p384Hybrid.CombineSecrets(wantPQ, wantP384, p384Peer.PublicKey())},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wantPublic := ssh.Marshal(struct {
@@ -183,7 +183,7 @@ func TestKEMSidecarContract(t *testing.T) {
 		agreement := &fixedAgreement{secret: secret}
 		keys.calls = 0
 		sig, err := pqwire.DecapsulateKEM(p384Hybrid, keys, agreement, p384Req)
-		want := ssh.Marshal(struct{ PQ, P384 []byte }{wantPQ, secret})
+		want := p384Hybrid.CombineSecrets(wantPQ, secret, p384Peer.PublicKey())
 		if err != nil || sig == nil || sig.Format != pqwire.KeyAlgoMLKEM768P384 || !bytes.Equal(sig.Blob, want) || agreement.calls != 1 || keys.calls != 1 {
 			t.Fatalf("P-384 zero-prefixed secret was not preserved: %v", err)
 		}

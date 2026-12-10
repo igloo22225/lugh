@@ -853,11 +853,15 @@ func TestNativeP384Pairs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		pub, err := pqwire.NewKEMPublicKey(pq.EncapsulationKey(), p384.PublicKey())
+		if err != nil {
+			t.Fatal(err)
+		}
 		wantPQ, ciphertext := pq.EncapsulationKey().Encapsulate()
 		sig, err := client.SignWithFlags(keys[0], append(ciphertext, peer.PublicKey().Bytes()...), pqwire.SignatureFlagMLKEM768P384)
-		want := ssh.Marshal(struct{ PQ, P384 []byte }{wantPQ, wantP384})
+		want := pub.CombineSecrets(wantPQ, wantP384, peer.PublicKey())
 		if err != nil || keys[0].Type() != pqwire.KeyAlgoMLKEM768P384 || sig.Format != pqwire.KeyAlgoMLKEM768P384 || !bytes.Equal(sig.Blob, want) {
-			t.Fatalf("native P-384 reply differs from the existing wire format: %v", err)
+			t.Fatalf("incorrect native P-384 KEM reply: %v", err)
 		}
 	}
 }
@@ -1051,7 +1055,7 @@ func TestNativeMLKEMDecapsulationPolicies(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := ssh.Marshal(struct{ PQ, Classical []byte }{secret, classicalSecret})
+			want := public.CombineSecrets(secret, classicalSecret, peer.PublicKey())
 			if card.privateCalls != before+2 || sig == nil || sig.Format != pqwire.KeyAlgoMLKEM768X25519 || !bytes.Equal(sig.Blob, want) {
 				t.Fatalf("valid policy failed decapsulation: calls=%d, signature=%v", card.privateCalls-before, sig)
 			}

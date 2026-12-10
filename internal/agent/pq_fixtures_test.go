@@ -9,7 +9,6 @@ import (
 	"crypto/mldsa"
 	"crypto/mlkem"
 	"crypto/sha256"
-	"crypto/sha3"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -229,21 +228,10 @@ func TestPQH1Fixtures(t *testing.T) {
 		t.Fatalf("%s reply mismatch: %v", v.Type, err)
 	}
 	fixtureAgentExchange(t, pub, v.Ciphertext, v.Flags, v.Request, v.Reply, v.Type, sig.Blob)
-	var hybridSecrets struct{ MLKEM, X25519 []byte }
-	if err := ssh.Unmarshal(sig.Blob, &hybridSecrets); err != nil {
-		t.Fatal(err)
-	}
-
-	// An age plugin combines the hybrid reply into X-Wing; the native age
-	// identity for the same seed must accept the resulting stanza.
-	peer := f.Hybrid.Ciphertext[mlkem.CiphertextSize768:]
-	xwingInput := append(bytes.Clone(hybridSecrets.MLKEM), hybridSecrets.X25519...)
-	xwingInput = append(xwingInput, peer...)
-	xwingInput = append(xwingInput, x.PublicKey().Bytes()...)
-	xwingInput = append(xwingInput, 0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c)
-	xwing := sha3.Sum256(xwingInput)
-	if !bytes.Equal(xwing[:], f.Hybrid.XWingSecret) || !bytes.Equal(fixtureAgeBody(t, xwing[:], f.Age.FileKey), f.Age.Body) {
-		t.Fatal("agent reply does not combine into the frozen X-Wing secret and age body")
+	// The agent reply is the combined X-Wing secret; feed it straight into
+	// age's HPKE schedule and confirm the native age identity unwraps it.
+	if !bytes.Equal(sig.Blob, f.Hybrid.XWingSecret) || !bytes.Equal(fixtureAgeBody(t, sig.Blob, f.Age.FileKey), f.Age.Body) {
+		t.Fatal("agent reply does not match the frozen X-Wing secret and age body")
 	}
 	recipient, err := plugin.EncodeHybridRecipient(kemKey.EncapsulationKey(), x.PublicKey())
 	if err != nil || recipient != f.Age.Recipient {
@@ -259,5 +247,41 @@ func TestPQH1Fixtures(t *testing.T) {
 	fileKey, err := identity.Unwrap([]*age.Stanza{{Type: "mlkem768x25519", Args: []string{f.Age.Argument}, Body: f.Age.Body}})
 	if err != nil || !bytes.Equal(fileKey, f.Age.FileKey) {
 		t.Fatalf("native age stanza unwrap failed: %v", err)
+	}
+}
+
+// draft-ietf-lamps-pq-composite-kem-24, Appendix G: id-MLKEM768-ECDH-P384-SHA3-256.
+// The fixture splits dk into its ML-KEM seed and P-384 scalar; ciphertext and secret are c and k.
+func TestLAMPSP384Decapsulation(t *testing.T) {
+	data, err := os.ReadFile("testdata/lamps-mlkem768-p384.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ MLKEMSeed, P384Scalar, Ciphertext, Secret []byte }
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	pq, err := mlkem.NewDecapsulationKey768(v.MLKEMSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classical, err := ecdh.P384().NewPrivateKey(v.P384Scalar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := pqwire.NewKEMPublicKey(pq.EncapsulationKey(), classical.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := pqwire.ParseKEMRequest(pub, v.Ciphertext, pqwire.SignatureFlagMLKEM768P384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := pqwire.DecapsulateKEM(pub, pq, classical, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(sig.Blob, v.Secret) {
+		t.Fatalf("P-384 decapsulation: got %x, want %x", sig.Blob, v.Secret)
 	}
 }
