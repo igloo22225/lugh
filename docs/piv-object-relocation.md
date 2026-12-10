@@ -59,24 +59,29 @@ API.
 
 ### Foreign PIV inventory
 
-Fresh, create-only enrollment with empty destinations and no existing enrollment metadata, large objects,
-or foreign-data evidence skips the shuffling question and full scan. It still saves recovery checkpoints
-and publishes large certificates and the final root last. Adding an identity to a populated card can
-rewrite metadata, so an Add is not necessarily create-only.
+Setup first runs a fast known-object check covering agent-related tags (original upstream P-256
+enrollment, supported slot certificates and C2SP data, enrollment metadata, allocation order, and
+required shared objects):
 
-When shuffling is needed, setup asks a **default-No** question about other applications' PIV use. The
-full scan is estimated at about 60 seconds, not a timeout:
+* **Foreign PIV data found** (such as an unselected slot certificate, an unowned or unrecognized C2SP
+  entry, or a foreign tag recorded in allocation-order metadata): setup does not ask whether other
+  applications were used. Because another PIV application may also have written oversized objects at
+  unknown tags, setup reports the foreign data and asks once (**default-No**) to run the full scan of
+  all 65,536 writable IDs in `0x5F0000`–`0x5FFFFF` (estimated at about 60 seconds, not a timeout).
+  Declining stops before backup or staging.
+* **Fresh, create-only enrollment** (empty destinations and no existing enrollment metadata, large
+  objects, or foreign-data evidence): setup skips the shuffling question and full scan. It still saves
+  recovery checkpoints and publishes large certificates and the final root last. Adding an identity to
+  a populated card can rewrite metadata, so an Add is not necessarily create-only.
+* **Other shuffling with no detected foreign data:** setup asks a **default-No** question about other
+  applications' PIV use (the ~60-second full scan estimate is not a timeout):
+  * **No or empty:** reuse the known-object inventory. This assumes no other PIV data exists outside
+    those tags; it does not prove that none exists.
+  * **Yes:** scan all 65,536 writable IDs in `0x5F0000`–`0x5FFFFF`, including foreign and protected
+    objects, and preserve foreign contents exactly. An unreadable or access-denied object is not treated
+    as absent.
 
-* **No or empty:** inspect known agent-related objects, including original upstream P-256 enrollment,
-  supported slot certificates/data, enrollment metadata, and required shared objects. This assumes no
-  other PIV data; it does not prove that none exists.
-* **Yes:** scan all 65,536 writable IDs in `0x5F0000`–`0x5FFFFF`, including foreign and protected
-  objects, and preserve foreign contents exactly. An unreadable or access-denied object is not treated
-  as absent.
-
-If the known-object check finds evidence of foreign PIV data, including recorded foreign tags or an
-unowned C2SP hybrid, setup explains the mismatch and asks for the full scan again. Declining stops before
-staging. The choice applies to the pending operation and is reused for recovery, not cached for future
+The chosen scope applies to the pending operation and is reused for recovery, not cached for future
 setups. FIDO2, OTP, OATH, or OpenPGP use alone does not require a PIV scan. Healthy runtime, unaffected
 firmware, and no-op setup do not perform this scan or ask the question.
 

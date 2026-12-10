@@ -492,6 +492,7 @@ func TestSetupInventoryQuestionAndForeignEscalation(t *testing.T) {
 		{"replacement", nil, false, true},
 		{"foreign-order", map[uint32][]byte{setupOrderObject: order, 0x5f4567: foreign}, true, false},
 		{"foreign-hybrid", map[uint32][]byte{cardPQDataTag(0x9c): diagnosticHybridObject(t, cert.PublicKey, false)}, true, false},
+		{"foreign-cert", map[uint32][]byte{0x5fc10d: []byte("foreign certificate")}, true, false},
 		{"owned-hybrid", map[uint32][]byte{cardPQDataTag(0x9c): diagnosticHybridObject(t, cert.PublicKey, true)}, false, false},
 	}
 	for _, tc := range cases {
@@ -505,26 +506,31 @@ func TestSetupInventoryQuestionAndForeignEscalation(t *testing.T) {
 				plan.changes[0].replace = tc.replacement
 				card := &setupObjectFake{data: tc.data}
 				calls := 0
-				tx, err := prepareSetupObjects(card, 1234, setupTestVersion, setupState{serial: 1234}, plan, func(string) (bool, error) { calls++; return calls > 1 && approve, nil })
+				var prompt string
+				tx, err := prepareSetupObjects(card, 1234, setupTestVersion, setupState{serial: 1234}, plan, func(q string) (bool, error) {
+					calls++
+					prompt = q
+					return approve, nil
+				})
 				if tc.foreign && !approve {
 					path, _ := setupBackupPath(1234)
-					if err == nil || tx != nil || calls != 2 {
-						t.Fatal("foreign evidence did not require escalation")
+					if err == nil || tx != nil || calls != 1 || prompt != promptSetupForeignInventoryQuestion {
+						t.Fatal("foreign evidence did not prompt once for required full scan")
 					}
 					if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 						t.Fatal("declined escalation saved a checkpoint")
 					}
 				} else {
 					mustSetup(t, err)
-					wantScope, wantCalls := "agent-only", 1
+					wantScope, wantCalls, wantPrompt := "agent-only", 1, promptSetupInventoryQuestion
 					switch {
 					case tc.foreign:
-						wantScope, wantCalls = "all-piv", 2
+						wantScope, wantCalls, wantPrompt = "all-piv", 1, promptSetupForeignInventoryQuestion
 					case tc.name == "owned-hybrid":
-						wantCalls = 0
+						wantCalls, wantPrompt = 0, ""
 					}
-					if calls != wantCalls || tx.b.Scope != wantScope {
-						t.Fatalf("wrong inventory scope or prompt count: %d, %s", calls, tx.b.Scope)
+					if calls != wantCalls || tx.b.Scope != wantScope || prompt != wantPrompt {
+						t.Fatalf("wrong inventory scope, prompt count, or prompt: %d, %s, %q", calls, tx.b.Scope, prompt)
 					}
 					if tc.name == "foreign-order" && !bytes.Equal(tx.b.Objects[0x5f4567].Original.Data, foreign) {
 						t.Fatal("foreign object omitted from full backup")

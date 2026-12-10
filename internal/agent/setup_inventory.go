@@ -211,20 +211,19 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 			return nil, errors.New(setupMsgForeignAllocationOrderBeforeStage)
 		}
 	}
-	if !setupCreatesOnlyObjects(values, s, plan) {
-		b.Scope, err = setupInventoryScope(confirm)
+	if inventoryHasForeignData(values, plan) {
+		ok, err := confirm(promptSetupForeignInventoryQuestion)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if b.Scope == "agent-only" && inventoryHasForeignData(values, plan) {
-		fmt.Fprintln(os.Stderr, setupMsgForeignDataFullScanRequired)
-		b.Scope, err = setupInventoryScope(confirm)
-		if err != nil {
-			return nil, err
-		}
-		if b.Scope != "all-piv" {
+		if !ok {
 			return nil, errors.New(setupMsgFullInventoryDeclined)
+		}
+		b.Scope = "all-piv"
+	} else if !setupCreatesOnlyObjects(values, s, plan) {
+		b.Scope, err = setupInventoryScope(confirm)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if b.Scope == "all-piv" {
