@@ -46,3 +46,24 @@ jobs:
       - run: make hardware
       - run: codesign -dv lugh 2>&1 | grep -F 'flags=0x10002(adhoc,runtime)'
       - run: go test -modfile=hardware.mod -tags=pivpqc ./...
+
+  nix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # cachix/install-nix-action v32.1.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      - run: nix build -L --no-update-lock-file
+      - if: runner.os == 'macOS'
+        run: |
+          codesign --verify --strict result/bin/lugh
+          codesign -dv result/bin/lugh 2>&1 \
+            | grep -F 'flags=0x10002(adhoc,runtime)'
