@@ -181,7 +181,7 @@ finish() {
                 printf 'Then resume setup (not reset), keeping this HOME and configuration:\n'
                 printf '  HOME=%q GNUPGHOME=%q GPG_TTY=%q %q -setup -config %q\n' \
                     "$scratch/home" "$gnupg_home" "${GPG_TTY:-}" "$binary" "$active_config"
-                printf 'Recovery may finish a saved operation before applying the config; inspect -dump before continuing.\n'
+                printf 'Recovery may finish a saved operation before applying the config; inspect -dump -config= before continuing.\n'
             fi
         else
             rm -rf -- "$scratch"
@@ -370,7 +370,7 @@ snapshot() {
     detail "public snapshot $name"
     check_card
     # Configless dump also tests that the layout was durably saved on the token.
-    agent -dump 2>> "$log_file" | tee "$scratch/$name.dump" >> "$log_file"
+    agent -dump -config= 2>> "$log_file" | tee "$scratch/$name.dump" >> "$log_file"
     detail "public snapshot $name/main"
     extract_key "$scratch/$name.dump" "$main_label" "$main_alg" "$scratch/$name.main.pub"
     if [[ $count == 3 ]]; then
@@ -415,7 +415,7 @@ crypto() {
     check_card
     # Launch the binary directly: $! must be its PID, not a background function's
     # subshell (killing that subshell could leave a card-locking orphan behind).
-    HOME="$scratch/home" GNUPGHOME="$gnupg_home" "$binary" -l "$scratch/sock" >> "$log_file" 2>&1 &
+    HOME="$scratch/home" GNUPGHOME="$gnupg_home" "$binary" -l "$scratch/sock" -config= >> "$log_file" 2>&1 &
     agent_pid=$!
     for role in "$@"; do
         detail "crypto $name/$role"

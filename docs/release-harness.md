@@ -28,6 +28,7 @@ present: the pinentry library reads `$HOME/.gnupg/gpg-agent.conf` even when
 `GNUPGHOME` is set. The agent uses the existing GNUPGHOME or defaults to the real
 `~/.gnupg`; display and XDG settings are retained. Custom PIN helpers using other
 HOME-relative files may need adjustment.
+The harness passes each stage's config to `-setup` and uses `-config=` for `-dump` and the daemon to ignore your default config.
 
 ## Five stages, thirteen cryptographic checks
 

@@ -36,6 +36,36 @@ import (
 	"golang.org/x/term"
 )
 
+func defaultConfigPath() string {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(dir) {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return ""
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "lugh", "config.yaml")
+}
+
+// loadCLIConfig reports whether a file was loaded, even if it lists no
+// identities. An explicit -config= disables discovery.
+func loadCLIConfig(path string, explicit bool) (parsedConfig, bool, error) {
+	if !explicit {
+		path = defaultConfigPath()
+	}
+	if path != "" {
+		cfg, err := loadConfig(path)
+		if err == nil {
+			return cfg, true, nil
+		}
+		if explicit || !errors.Is(err, os.ErrNotExist) {
+			return parsedConfig{}, false, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	return parsedConfig{Slots: defaultSlotConfig()}, false, nil
+}
+
 // Run starts the command-line agent.
 func Run() {
 	flag.Usage = func() {
@@ -108,10 +138,15 @@ func Run() {
 		return
 	}
 
-	cfg := parsedConfig{Slots: defaultSlotConfig()}
-	if *configPath != "" && !*setupFlag {
+	// Setup loads config only after attempting recovery.
+	var cfg parsedConfig
+	if !*setupFlag {
+		if !*dumpFlag && !verifyRequested && *socketPath == "" {
+			flag.Usage()
+			os.Exit(1)
+		}
 		var err error
-		cfg, err = loadConfig(*configPath)
+		cfg, _, err = loadCLIConfig(*configPath, visited["config"])
 		if err != nil {
 			log.Fatalln(cliConfigLoadFailed, err)
 		}
@@ -164,12 +199,10 @@ func Run() {
 		} else if recovered {
 			return
 		}
-		if *configPath != "" {
-			var err error
-			cfg, err = loadConfig(*configPath)
-			if err != nil {
-				log.Fatalln(cliConfigLoadFailed, err)
-			}
+		cfg, hasConfigFile, err := loadCLIConfig(*configPath, visited["config"])
+		if err != nil {
+			card.Close()
+			log.Fatalln(cliConfigLoadFailed, err)
 		}
 		selected, err := selectSetupSlots(yk, cfg)
 		if err != nil {
@@ -184,15 +217,11 @@ func Run() {
 				plan[i].keepPolicy = true
 			}
 		}
-		if err := runSetupReconciliation(card, plan, cfg, *configPath != ""); err != nil {
+		if err := runSetupReconciliation(card, plan, cfg, hasConfigFile); err != nil {
 			card.Close()
 			log.Fatal(err)
 		}
 	} else {
-		if *socketPath == "" {
-			flag.Usage()
-			os.Exit(1)
-		}
 		if memoryErr != nil {
 			log.Printf(daemonSwapWarning, memoryErr)
 		}

@@ -3,6 +3,14 @@ package agent
 // Command-line help and validation.
 const cliUsageIntro = `Usage of lugh:
 
+  Configuration:
+	Setup, dump, the agent, and offline verification use
+	$XDG_CONFIG_HOME/lugh/config.yaml if present. If XDG_CONFIG_HOME
+	is unset, empty, or relative, the path is $HOME/.config/lugh/config.yaml.
+	Use -config FILE to require a specific file or -config= to use none.
+	Storage and PIV reset do not read config or accept -config.
+	The examples below assume no default file.
+
   Setup:
 	lugh -setup
 		Provision PQ signing on a fresh supported token; KEM requires explicit YAML configuration.
@@ -59,7 +67,7 @@ const cliUsageDetails = `
 
 const (
 	cliHelpSocket     = "agent: path of the UNIX socket to listen on"
-	cliHelpConfig     = "agent/setup: path to YAML config file"
+	cliHelpConfig     = "path to YAML config file (empty disables discovery)"
 	cliHelpReset      = "setup: reset the PIV applet"
 	cliHelpSetup      = "setup: configure a new YubiKey"
 	cliHelpDump       = "dump: show all public keys on the connected YubiKey"
