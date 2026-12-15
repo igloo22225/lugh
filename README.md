@@ -24,6 +24,25 @@ You may optionally build directly using `go build`, though you may miss some add
 
 On systemd-based Linux systems, follow [the manual installation instructions](systemd.md).
 
+### Nix
+
+The flake packages the default software build for Apple Silicon macOS and ARM64 or x86-64 Linux.
+From this checkout with flakes enabled:
+
+```sh
+nix build
+./result/bin/lugh -help
+nix profile add .#lugh
+```
+
+For declarative installs, use the flake's `packages.<system>.lugh` output.
+On Linux, use [the systemd setup instructions](systemd.md) with the packaged user unit.
+Nothing is enabled by installing the package.
+
+To refresh the Go dependencies after changing `go.mod` or `go.sum`, set `vendorHash = lib.fakeHash;` in `package.nix` and run `nix build --no-link .#lugh.goModules`.
+Use the hash reported as `got:` and run `nix build -L` to build and test the package.
+Use `nix flake update nixpkgs` to update the Nixpkgs and Go toolchain pin.
+
 ## Post-quantum keys
 
 On a fresh YubiKey, `lugh -setup` generates one hybrid SSH key on the base socket. A hybrid combines a classical key with a post-quantum one, so it stays secure as long as either half does.
