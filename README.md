@@ -27,21 +27,21 @@ On systemd-based Linux systems, follow [the manual installation instructions](sy
 ### Nix
 
 The flake packages the default software build for Apple Silicon macOS and ARM64 or x86-64 Linux.
-From this checkout with flakes enabled:
+From this checkout with flakes enabled (use `path:$PWD` because Nix's `libgit2` does not yet support SHA-256 Git repositories):
 
 ```sh
-nix build
+nix build "path:$PWD"
 ./result/bin/lugh -help
-nix profile add .#lugh
+nix profile add "path:$PWD#lugh"
 ```
 
 For declarative installs, use the flake's `packages.<system>.lugh` output.
 On Linux, use [the systemd setup instructions](systemd.md) with the packaged user unit.
 Nothing is enabled by installing the package.
 
-To refresh the Go dependencies after changing `go.mod` or `go.sum`, set `vendorHash = lib.fakeHash;` in `package.nix` and run `nix build --no-link .#lugh.goModules`.
-Use the hash reported as `got:` and run `nix build -L` to build and test the package.
-Use `nix flake update nixpkgs` to update the Nixpkgs and Go toolchain pin.
+To refresh the Go dependencies after changing `go.mod` or `go.sum`, set `vendorHash = lib.fakeHash;` in `package.nix` and run `nix build --no-link "path:$PWD#lugh.goModules"`.
+Use the hash reported as `got:` and run `nix build -L "path:$PWD"` to build and test the package.
+Use `nix flake update nixpkgs --flake "path:$PWD"` to update the Nixpkgs and Go toolchain pin.
 
 ## Post-quantum keys
 

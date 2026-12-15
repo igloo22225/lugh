@@ -61,7 +61,8 @@ jobs:
           persist-credentials: false
       # cachix/install-nix-action v32.1.1
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
-      - run: nix build -L --no-update-lock-file
+      # Use path: until Nix's libgit2 supports SHA-256 Git repositories.
+      - run: nix build -L --no-update-lock-file "path:$PWD"
       - if: runner.os == 'macOS'
         run: |
           codesign --verify --strict result/bin/lugh
