@@ -33,21 +33,28 @@ type setupChange struct {
 }
 
 func (c setupChange) replacementCertificate() *x509.Certificate {
-	if c.staleCertificate || (c.generate && c.replace && c.newPQ) {
+	if c.staleCertificate || (c.generate && c.replace && (c.newPQ || c.slot.isClassicalP384())) {
 		return c.certificate
 	}
 	return nil
 }
 
+func (c setupChange) replacesOwnedHybrid() bool {
+	return c.slot.isClassicalP384() && c.staleCertificate &&
+		c.certificate != nil && declaresPIVHybrid(c.certificate)
+}
+
 type setupReconciliation struct {
-	slots               []slotConfig
-	changes             []setupChange
-	dropPQ              map[byte]bool
-	cardSlots           map[uint32]setupCardSlot
-	recoverPQ           map[byte]int
-	recoveringManifest  bool
-	pendingChecked      bool
-	confirmPendingRekey func(slotConfig, string) error
+	slots                []slotConfig
+	changes              []setupChange
+	dropPQ               map[byte]bool
+	prevSealed           map[byte]bool
+	cardSlots            map[uint32]setupCardSlot
+	recoverPQ            map[byte]int
+	omittedClassicalP384 []piv.Slot
+	recoveringManifest   bool
+	pendingChecked       bool
+	confirmPendingRekey  func(slotConfig, string) error
 }
 
 // checkSetupLayout checks the merged layout, not just each input layout: a
@@ -214,6 +221,14 @@ func setupPublicEqual(a, b crypto.PublicKey) bool {
 	}
 }
 
+func setupCertificatePublicKey(cert *x509.Certificate) (crypto.PublicKey, error) {
+	if cert.PublicKey != nil {
+		return cert.PublicKey, nil
+	}
+	// ParseCertificate leaves X25519 PublicKey nil even though its SPKI is valid.
+	return x509.ParsePKIXPublicKey(cert.RawSubjectPublicKeyInfo)
+}
+
 func pqPublicClassical(pub ssh.PublicKey) (crypto.PublicKey, error) {
 	switch p := pub.(type) {
 	case *pqwire.CompositePublicKey:
@@ -301,6 +316,18 @@ func pinnedHardwarePair(oldSlots []slotConfig, sc slotConfig) bool {
 	return false
 }
 
+func pinnedClassicalP384(oldSlots []slotConfig, sc slotConfig) bool {
+	if !sc.isClassicalP384() {
+		return false
+	}
+	for _, old := range oldSlots {
+		if old.Slot == sc.Slot && old.isClassicalP384() {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesNativeReplacement(r nativeReplacement, sc slotConfig) bool {
 	if sc.Provider != "hardware" || sc.Purpose != r.Purpose ||
 		normalizeKEMCurve(sc.KEMCurve) != normalizeKEMCurve(r.KEMCurve) ||
@@ -326,6 +353,17 @@ func pendingNativeReplacement(pins *enrollmentPins, sc slotConfig) bool {
 		}
 	}
 	return false
+}
+
+func pendingClassicalReplacement(pins *enrollmentPins, sc slotConfig) (classicalReplacement, bool) {
+	if pins != nil && pins.Pending && sc.isClassicalP384() {
+		for _, r := range pins.PendingClassical {
+			if uint32(r.Slot) == sc.Slot.Key {
+				return r, true
+			}
+		}
+	}
+	return classicalReplacement{}, false
 }
 
 func pendingOwnedPQSeed(yk runtimeToken, states map[uint32]setupCardSlot, slot byte) (bool, error) {
@@ -429,7 +467,7 @@ func (p *setupPlanner) validateInputs(selected []setupSlot) error {
 		p.selectedSlots[s.Slot.Key] = true
 	}
 	if p.old != nil && p.old.Pending && len(p.old.Slots) == 0 && len(p.old.Records) == 0 &&
-		len(p.old.NativeReplacements) == 0 && len(p.old.ExternalReplacements) == 0 {
+		len(p.old.NativeReplacements) == 0 && len(p.old.PendingClassical) == 0 && len(p.old.ExternalReplacements) == 0 {
 		if p.old.Serial != p.serial || p.old.Version != 1 {
 			return errors.New(setupMsgInvalidPendingPins)
 		}
@@ -453,6 +491,17 @@ func (p *setupPlanner) validateInputs(selected []setupSlot) error {
 			return fmt.Errorf(setupMsgInvalidPinnedLayout, err)
 		}
 	}
+	for _, s := range selected {
+		if !s.isClassicalP384() {
+			continue
+		}
+		for _, previous := range p.oldSlots {
+			if previous.Provider == "hardware" && previous.isPaired() &&
+				(previous.Slot == s.Slot || previous.PairedSlot == s.Slot) {
+				return fmt.Errorf(setupMsgCannotReplaceNativeHalf, s.Slot)
+			}
+		}
+	}
 	if p.pending && p.old != nil {
 		for _, r := range p.old.NativeReplacements {
 			var pqMatch, classicalMatch bool
@@ -468,10 +517,20 @@ func (p *setupPlanner) validateInputs(selected []setupSlot) error {
 				return fmt.Errorf(setupMsgInterruptedNativePair, r.Classical, r.PQ)
 			}
 		}
+		for _, r := range p.old.PendingClassical {
+			if !slices.ContainsFunc(selected, func(s setupSlot) bool {
+				return s.isClassicalP384() && s.Slot.Key == uint32(r.Slot)
+			}) {
+				return fmt.Errorf(setupMsgInterruptedPendingClassical, r.Slot, r.Slot)
+			}
+		}
 		for _, r := range p.old.ExternalReplacements {
 			if !slices.ContainsFunc(selected, func(s setupSlot) bool {
-				return s.Slot.Key == uint32(r.Slot) && s.isSplit()
+				return s.Slot.Key == uint32(r.Slot) && (s.isSplit() || s.isClassicalP384() && r.CertificateOnly)
 			}) {
+				if r.CertificateOnly {
+					return fmt.Errorf(setupMsgInterruptedPendingCert, r.Slot, r.Slot)
+				}
 				return fmt.Errorf(setupMsgInterruptedExternalHybrid, r.Slot)
 			}
 		}
@@ -621,8 +680,14 @@ func (p *setupPlanner) preserveUnselectedSlots() error {
 		pub, err := getCryptoPublicKey(p.yk, sc.Slot)
 		if err == nil {
 			if _, err := unpairedPublicKey(sc, pub); err == nil {
+				state, err := p.stateFor(sc.Slot)
+				if err != nil {
+					return err
+				}
+				if !setupPublicEqual(state.info.PublicKey, pub) {
+					return fmt.Errorf(setupMsgUnselectedKeyChanged, sc.Slot)
+				}
 				p.plan.slots = append(p.plan.slots, sc)
-				p.states[sc.Slot.Key] = setupCardSlot{info: piv.KeyInfo{PublicKey: pub}, occupied: true}
 			}
 		} else if !errors.Is(err, piv.ErrNotFound) {
 			return fmt.Errorf(setupMsgCheckLegacyIdentity, err)
@@ -656,8 +721,18 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 	}
 	change.certificate = cert
 	hybridCert := cert != nil && declaresPIVHybrid(cert)
-	if p.pending && s.isSplit() && cert != nil && cert.PublicKey != nil && !setupPublicEqual(state.info.PublicKey, cert.PublicKey) {
-		change.staleCertificate, err = p.pendingCertificateAllowed(s.Slot, cert)
+	var certPublic crypto.PublicKey
+	if cert != nil {
+		certPublic = cert.PublicKey
+	}
+	if p.pending && (s.isSplit() || s.isClassicalP384()) && hybridCert && certPublic == nil {
+		certPublic, err = setupCertificatePublicKey(cert)
+		if err != nil {
+			return fmt.Errorf(setupMsgReadHybrid, s.Slot, err)
+		}
+	}
+	if p.pending && (s.isSplit() || s.isClassicalP384()) && certPublic != nil && !setupPublicEqual(state.info.PublicKey, certPublic) {
+		change.staleCertificate, err = p.pendingCertificateAllowed(s.Slot, cert, certPublic)
 		if err != nil {
 			return err
 		}
@@ -690,7 +765,7 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 			change.previous = change.adopt
 		}
 	}
-	if !s.isSplit() && !s.isPaired() {
+	if !s.isSplit() && !s.isPaired() && !s.isClassicalP384() {
 		return p.planLegacySlot(change, state, algorithm, record, cert)
 	}
 	sc := s.slotConfig
@@ -701,7 +776,7 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 		compatibleAlgorithm = false
 	}
 	migratingSplit := record != nil && s.isPaired() && tokenSupportsNativePQ(p.yk.Version())
-	if s.keepPolicy && !migratingSplit && !pendingNativeReplacement(p.old, s.slotConfig) && (s.isSplit() || s.isPaired()) && !p.changedBinding[s.Slot.Key] && state.knownPolicy {
+	if s.keepPolicy && !migratingSplit && !pendingNativeReplacement(p.old, s.slotConfig) && (s.isSplit() || s.isPaired() || s.isClassicalP384()) && !p.changedBinding[s.Slot.Key] && state.knownPolicy {
 		change.slot.PINPolicy = state.info.PINPolicy
 		change.slot.TouchPolicy = state.info.TouchPolicy
 	}
@@ -716,7 +791,7 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 		_, signing := pub.(*pqwire.CompositePublicKey)
 		roleChanged = signing != (s.Purpose == PurposeSignature)
 	}
-	if roleChanged || migratingSplit {
+	if roleChanged || migratingSplit || (record != nil && s.isClassicalP384()) {
 		compatible = false
 	}
 	compatibleRecord := false
@@ -767,6 +842,33 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 		change.newPQ = !compatibleRecord && change.adopt == nil
 	} else if s.isPaired() {
 		canKeep = canKeep && !pendingNativeReplacement(p.old, s.slotConfig) && pinnedHardwarePair(p.oldSlots, s.slotConfig) && !p.changedBinding[s.PairedSlot.Key]
+	} else if s.isClassicalP384() {
+		canKeep = canKeep && record == nil && pinnedClassicalP384(p.oldSlots, s.slotConfig)
+		if canKeep && cert != nil {
+			canKeep = !declaresPIVHybrid(cert) && setupPublicEqual(cert.PublicKey, state.info.PublicKey)
+		}
+		if canKeep {
+			if card, ok := p.yk.(pqObjectReader); ok {
+				obj, readErr := readCardPQObjectBound(card, byte(s.Slot.Key), cardSlotBinding(p.states, byte(s.Slot.Key)), true)
+				if readErr != nil && !errors.Is(readErr, piv.ErrNotFound) && !errors.Is(readErr, errForeignCardPQObject) {
+					return readErr
+				}
+				canKeep = obj == nil || obj.hybrid < 0
+				clearCardPQObject(obj)
+			}
+		}
+		if r, ok := pendingClassicalReplacement(p.old, s.slotConfig); p.pending && ok &&
+			compatible && record == nil && !change.staleCertificate &&
+			r.PINPolicy == change.slot.PINPolicy && r.TouchPolicy == change.slot.TouchPolicy {
+			if card, ok := p.yk.(pqObjectReader); ok {
+				canKeep, err = matchesClassicalP384Enrollment(p.yk, card,
+					setupState{serial: p.serial, pins: p.old, store: p.store}, &p.plan,
+					s.Slot, state, cert, r.PINPolicy, r.TouchPolicy)
+				if err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if canKeep {
 		change.public = state.info.PublicKey
@@ -781,6 +883,8 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 				change.reason = setupMsgMigrateSplitReason
 			case roleChanged:
 				change.reason = setupMsgChangedRoleReason
+			case record != nil && s.isClassicalP384():
+				change.reason = setupMsgIncompatibleEncryptedIdentity
 			case change.replaceExternalHybrid:
 				change.reason = setupMsgReplaceExternalHybridReason
 			case !state.knownPolicy:
@@ -817,7 +921,7 @@ func (p *setupPlanner) hasPendingExternalBinding(slot piv.Slot) bool {
 	return false
 }
 
-func (p *setupPlanner) pendingCertificateAllowed(slot piv.Slot, cert *x509.Certificate) (bool, error) {
+func (p *setupPlanner) pendingCertificateAllowed(slot piv.Slot, cert *x509.Certificate, certPublic crypto.PublicKey) (bool, error) {
 	if p.old == nil {
 		return false, nil
 	}
@@ -828,7 +932,7 @@ func (p *setupPlanner) pendingCertificateAllowed(slot piv.Slot, cert *x509.Certi
 		if r.CertificateOnly {
 			return r.Binding == sha256.Sum256(cert.Raw), nil
 		}
-		binding, err := cardKeyBinding(cert.PublicKey)
+		binding, err := cardKeyBinding(certPublic)
 		return bytes.Equal(r.Binding[:], binding), err
 	}
 	return false, nil
@@ -932,10 +1036,22 @@ func (p *setupPlanner) checkGeneratedSlots() error {
 				return err
 			}
 			if obj != nil {
+				foreign := false
+				if state.occupied && state.info.PublicKey != nil {
+					for i := range obj.entries {
+						if i != obj.hybrid && i != obj.owner {
+							foreign = true
+							break
+						}
+					}
+				}
 				hasHybrid := obj.hybrid >= 0 && record == nil &&
 					!(p.pending && obj.ownsHybrid() && (change.previous != nil || pendingNativeReplacement(p.old, change.slot.slotConfig))) &&
 					state.occupied && state.info.PublicKey != nil
 				clearCardPQObject(obj)
+				if foreign {
+					return fmt.Errorf(setupMsgC2SPForeignEntries, slot)
+				}
 				if hasHybrid {
 					return fmt.Errorf(setupMsgC2SPHybridData, slot)
 				}

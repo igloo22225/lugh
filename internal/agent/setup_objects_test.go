@@ -539,6 +539,8 @@ func TestFreshSetupSkipsInventoryQuestionButKeepsRecovery(t *testing.T) {
 			if len(card.writes) != 0 {
 				t.Fatal("fresh drain mutated card")
 			}
+			pending := &enrollmentPins{Version: 1, Serial: 1234, Pending: true}
+			mustSetup(t, writeEnrollmentPins(tx, nil, pending, false))
 			key, err := ensureCardPQKey(tx, nil)
 			mustSetup(t, err)
 			defer clear(key)
@@ -552,14 +554,17 @@ func TestFreshSetupSkipsInventoryQuestionButKeepsRecovery(t *testing.T) {
 			_, pins, _ := manifestTestPins(t)
 			pins.Serial = 1234
 			mustSetup(t, tx.WriteObject(nil, piv.SlotSignature.Object, bytes.Repeat([]byte{3}, 2885)))
-			mustSetup(t, writeEnrollmentPins(tx, nil, pins, false))
+			mustSetup(t, writeEnrollmentPins(tx, nil, pins, true))
 			if _, ok := card.data[piv.SlotSignature.Object]; ok {
 				t.Fatal("large certificate escaped the setup view")
 			}
 			mustSetup(t, tx.preparePublication())
 			mustSetup(t, tx.publish(nil))
-			if len(card.data[piv.SlotSignature.Object]) != 2885 || card.writes[len(card.writes)-1] != cardManifestObject || string(card.data[0x5fc109]) != "protected metadata" {
-				t.Fatal("fresh publication changed controls or failed to publish root last")
+			if len(card.writes) == 0 || slices.Index(card.writes, cardManifestObject) != len(card.writes)-1 {
+				t.Fatal("the only physical root write must be the final create")
+			}
+			if len(card.data[piv.SlotSignature.Object]) != 2885 || string(card.data[0x5fc109]) != "protected metadata" {
+				t.Fatal("fresh publication lost the certificate or changed protected metadata")
 			}
 		})
 	}

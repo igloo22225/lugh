@@ -1,16 +1,25 @@
-# PIV object relocation and setup recovery
+# PIV setup and recovery on older YubiKeys
 
-## Observed defect
+## Observed defect (before firmware 5.4.3)
 
-On one YubiKey 5 NFC running firmware **5.2.4**, replacing or deleting an
-earlier-created PIV data object can remove that object and then fail when a
-later-created object exceeds **2,805 content bytes**. 
+On tested YubiKey firmware **5.2.4** (YubiKey 5 NFC) and **5.4.2** (YubiKey 5C Nano FIPS),
+replacing an earlier-created PIV data object (`PUT DATA`) could leave it missing when a
+later-created object exceeded **2,805 content bytes**. Deletion of the earlier-created object
+also failed on `5.2.4`. The same writes passed on tested firmware **5.4.3** (YubiKey 5C Nano FIPS).
 
-Setup uses **firmware before 5.3** as a conservative workaround boundary. The
-threshold was measured on 5.2.4: 5.2.4 has it while 5.4.3 does not. It's possible 5.3 does, 
-though a yubikey with 5.3 wasn't available for testing.
+This brackets the observed fix between adjacent patch releases (`5.4.2` vs `5.4.3`) on the
+5C Nano FIPS. It does not date when the defect was introduced, qualify every model, or establish
+results for untested firmware (including `5.3.x`). Lugh conservatively stages writes on all
+**firmware before 5.4.3** ([`needsSetupObjectStaging`](../internal/agent/setup_backup.go)).
 
-### Minimal reproduction
+Note: this application-object write defect (`PUT DATA` followed by `GET DATA` returning `6A82`)
+is unrelated to the separate documented **5.3** boundary for `GET METADATA`
+([`supportsKeyInfo`](../internal/agent/main.go)). On `4.3–5.2.x`, Lugh falls back to verified
+slot attestation ([`splitKeyInfo`](../internal/agent/attestation.go)) for managed keys; firmware
+`5.3–5.4.2` supports `GET METADATA` directly and is conservatively staged (object loss was observed
+on 5.4.2; 5.3.x is untested).
+
+### Known behavior and minimal reproduction
 
 On an isolated, reset PIV fixture after management authentication, these public dummy-data writes
 reproduce the failure. The tags can contain real data on a populated card; this is not a repair recipe.
@@ -23,26 +32,42 @@ PUT_DATA(B, public_bytes(2806))  # create the large neighbor second
 PUT_DATA(A, public_bytes(195))   # replace A: transport failure
 ```
 
-The last write reports `SCARD_E_NOT_TRANSACTED` (`0x80100016`). A fresh session finds A absent
-and B unchanged. Sizes are object-content bytes, excluding the object selector and outer `0x53` TLV,
-not APDU or necessarily certificate DER lengths. With B at 2,805 bytes the update passed; creating B
-before A also passed. Changing B's tag did not remove the failure, while splitting its contents among
-smaller objects did. Identical rewrites and deletion of A could also fail.
-
-An ML-DSA-87/P-384 certificate object measured 2,885 bytes, so a much smaller seed or metadata update
-can trigger the problem. Allocation order and the existing large neighbor matter, not just the current write.
-
-The boundary reproduced through both short/chained and extended APDUs. The allocation-order controls
-and absent-target/intact-neighbor readback favor a device-side defect, but do not prove a firmware crash
-or exclude residual protocol state. A separate reader re-registration failure can prevent reconnecting
-after USB re-enumeration without explaining the missing object.
+* **Threshold and units:** Sizes are object-content bytes, excluding the object selector and outer
+  `0x53` TLV (not APDU or necessarily certificate DER lengths). With `B` at **2,805** bytes the
+  replacement passed; at **2,806** bytes it failed and erased `A`.
+* **Allocation order, not tag order:** Creating `B` (2,806 bytes) *before* `A` passes with identical
+  tags, contents, total volume, and final write request. "Later" means created later in allocation
+  order, not numerically higher tag.
+* **Other controls:** On `5.2.4`, changing `B`'s tag did not prevent failure, whereas splitting `B`'s
+  contents across smaller objects did. Identical rewrites and deletion of `A` could also fail.
+  The boundary reproduced with both short/chained and extended APDUs.
+* **Effect on Lugh enrollments:** An ML-DSA-87/P-384 hybrid certificate object is ~2,885 bytes
+  (above 2,805), so creating a pending enrollment root (`0x5FA200`), writing hybrid certificates,
+  and then replacing `0x5FA200` to publish triggers the defect and leaves the root (`0x5FA200`)
+  missing while slot data, certificates, and public shards remain intact.
+* **Transport errors vs fresh readback:** The failing write surfaced as a host PC/SC transport error
+  (`SCARD_E_NOT_TRANSACTED` (`0x80100016`) on `5.2.4`; `SCARD_E_READER_UNAVAILABLE` (`0x80100017`)
+  on `5.4.2`, sometimes with USB re-enumeration on the same port without manual replug). Host PC/SC
+  errors alone cannot show whether the card committed the write; a fresh session returning PIV status
+  `6A82` (object not found) for the replaced object while neighboring objects retain their bytes is
+  what distinguishes object loss from a transient reader or lost-reply error. Neither re-enumeration
+  nor transport errors prove a firmware crash or identify an internal allocator bug. A separate
+  reader re-registration failure can prevent reconnecting after USB re-enumeration without explaining
+  the missing object.
+* **Diagnosing an affected card:** Capture `lugh -storage` and `lugh -dump` first (and optionally
+  check `0x5FA200` independently with `ykman piv objects export 5fa200 /dev/null`) to distinguish
+  object-not-found from an access or reader error. Note that `lugh -storage` reports scanned content
+  bytes as a lower bound, not free space or proof that private keys or sealed seeds are intact. Do
+  not reset PIV or rerun setup merely to reproduce a refusal.
 
 ## Setup and staging
 
-Setup owns cleanup and recovery on affected firmware. It saves the necessary objects and operation
-state before destructive changes, stages oversized objects out, completes small-object updates, and
-recreates large final objects in a canonical order before publishing the final manifest. It verifies
-final card contents and key bindings before completing. It does not export PIV private keys.
+Setup owns cleanup and recovery on affected firmware ([`setup_objects.go`](../internal/agent/setup_objects.go)).
+It saves the necessary objects and operation state before destructive changes, drains oversized
+objects before removing an existing root, keeps the pending root in the setup view rather than on
+the card, completes small-object updates, recreates large final objects in a canonical order, and
+creates the final manifest once without performing the failing replacement. It verifies final card
+contents and key bindings before completing. It does not export PIV private keys.
 
 In tested known-order staging, large objects were removed newest first and restored as fresh creates
 oldest first. Numeric tag order is not allocation order. Inventory can recover contents, but not physical
@@ -108,6 +133,16 @@ crashes, fails, or is interrupted, replug the YubiKey if needed and simply run
 manually. Do not reset PIV or delete the recovery file; retain it until setup
 and recovery complete. Avoid changing the card with other PIV applications
 while recovery is pending.
+
+If an older setup left **owned hybrid seeds but no recovery file or public
+manifest**, rerun setup with the original, complete configuration. Setup must
+account for every owned seed on affected firmware and authenticate the hybrid
+identities against their certificates and live slot keys. It also preserves matching configured
+standalone P-384 slots and prompts before excluding an omitted slot holding an unsigned P-384
+certificate matching Lugh's format. It reuses matching public shards or selects another bank,
+then creates the missing manifest. It refuses a repair requiring key generation, replacement or
+removal. It does not stage or rewrite certificates, seeds, Iris or credentials. If setup proposes
+key changes instead of metadata recovery, stop.
 
 The private recovery file contains the originals, intended results, and intent needed for the pending
 operation, not every object inspected. It is saved durably before destructive operations; an unresolved

@@ -68,8 +68,10 @@ type setupBackup struct {
 	IrisRetries       int
 }
 
-func firmwareBefore53(v piv.Version) bool {
-	return v.Major != 0 && (v.Major < 5 || v.Major == 5 && v.Minor < 3)
+// Replacement failed on 5.2.4 and 5.4.2 but passed on 5.4.3. The 5.3
+// boundary for slot metadata does not apply to object writes.
+func needsSetupObjectStaging(v piv.Version) bool {
+	return v.Major != 0 && (v.Major < 5 || v.Major == 5 && (v.Minor < 4 || v.Minor == 4 && v.Patch < 3))
 }
 
 func setupBackupPath(serial uint32) (string, error) {
@@ -82,7 +84,7 @@ func setupBackupPath(serial uint32) (string, error) {
 
 func findSetupBackup(card runtimeToken) (string, *setupBackup, error) {
 	version := card.Version()
-	if !firmwareBefore53(version) {
+	if !needsSetupObjectStaging(version) {
 		return "", nil, nil
 	}
 	serial, err := card.Serial()
@@ -136,7 +138,7 @@ func loadSetupBackup(path string, serial uint32, version piv.Version) (*setupBac
 	if err != nil || sha256.Sum256(canonical) != want {
 		return nil, errors.New(setupMsgRecoveryChecksumMismatch)
 	}
-	if b.Version != 1 || serial == 0 || b.Serial != serial || b.Firmware != version || !firmwareBefore53(version) ||
+	if b.Version != 1 || serial == 0 || b.Serial != serial || b.Firmware != version || !needsSetupObjectStaging(version) ||
 		len(b.Operation) != 32 || (b.Scope != "agent-only" && b.Scope != "all-piv") ||
 		b.Objects == nil || b.Controls == nil || b.Keys == nil || b.Seeds == nil {
 		return nil, errors.New(setupMsgRecoveryCardMismatch)
@@ -272,10 +274,9 @@ func setupRecoveryInstruction(path string) string {
 	return fmt.Sprintf(setupMsgRecoveryInstruction, path)
 }
 
-// Only concrete enrollment inconsistencies call this helper. Healthy runtime
-// and all firmware >=5.3 have no local recovery-file dependency.
+// Only concrete enrollment inconsistencies check for a recovery file.
 func setupRecoveryHint(card runtimeToken, cause error) error {
-	if !firmwareBefore53(card.Version()) {
+	if !needsSetupObjectStaging(card.Version()) {
 		return cause
 	}
 	serial, err := card.Serial()

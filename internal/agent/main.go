@@ -317,6 +317,9 @@ func (s *ykSession) listen(sc slotConfig) error {
 	s.listeners = append(s.listeners, l)
 
 	log.Printf(daemonListening, agentSocketPath, slotDisplayName(sc))
+	if sc.isClassicalP384() {
+		log.Printf(daemonNonPQWarning, agentSocketPath, slotDisplayName(sc))
+	}
 
 	go func() {
 		for {
@@ -357,6 +360,9 @@ func (s *ykSession) adopt(yk agentToken) error {
 		}
 		i := slices.IndexFunc(s.agents, func(a *Agent) bool { return a.slotConfig.Name == sc.Name })
 		if i >= 0 {
+			if sc.isClassicalP384() && !s.agents[i].slotConfig.isClassicalP384() {
+				log.Printf(daemonNonPQWarning, socketPathForSlot(s.socketPath, sc), slotDisplayName(sc))
+			}
 			s.agents[i].slotConfig = sc
 		} else if err := s.listen(sc); err != nil {
 			return err
@@ -599,9 +605,13 @@ func unpairedPublicKey(sc slotConfig, pubKey crypto.PublicKey) (ssh.PublicKey, e
 	if _, ok := pubKey.(*mldsa.PublicKey); ok {
 		return nil, errors.New(daemonMLDSANeedsPair)
 	}
+	wantCurve, wantName := elliptic.P256(), "P-256"
+	if sc.isClassicalP384() {
+		wantCurve, wantName = elliptic.P384(), "P-384"
+	}
 	p, ok := pubKey.(*ecdsa.PublicKey)
-	if !ok || p == nil || p.Curve != elliptic.P256() || p.X == nil || p.Y == nil || !p.Curve.IsOnCurve(p.X, p.Y) {
-		return nil, fmt.Errorf(daemonUnsupportedClassicalKey, pubKey)
+	if !ok || p == nil || p.Curve != wantCurve || p.X == nil || p.Y == nil || !p.Curve.IsOnCurve(p.X, p.Y) {
+		return nil, fmt.Errorf(daemonUnsupportedClassicalKey, pubKey, wantName)
 	}
 	pk, err := ssh.NewPublicKey(pubKey)
 	if err != nil {
@@ -718,7 +728,17 @@ func (a *Agent) signer(pk ssh.PublicKey, index *pqIndex) (ssh.AlgorithmSigner, e
 		return nil, fmt.Errorf(daemonKeyTypeCannotSign, pk.Type())
 	}
 	public := cryptoKey.CryptoPublicKey()
-	priv, err := a.privateKey(a.slotConfig.Slot, public)
+	var priv crypto.PrivateKey
+	var err error
+	if a.slotConfig.isClassicalP384() {
+		info, infoErr := a.splitSlotInfo(a.slotConfig.Slot)
+		if infoErr != nil {
+			return nil, infoErr
+		}
+		priv, err = a.privateKeyWithPolicy(a.slotConfig.Slot, public, info.PINPolicy, nil)
+	} else {
+		priv, err = a.privateKey(a.slotConfig.Slot, public)
+	}
 	if err != nil {
 		return nil, fmt.Errorf(daemonPreparePrivateKeyFailed, err)
 	}

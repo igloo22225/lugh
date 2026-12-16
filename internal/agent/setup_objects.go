@@ -346,7 +346,7 @@ func (t *setupObjects) drainDelete(mgmt []byte, tag uint32) error {
 	if err == nil || t.reconnect == nil {
 		return err
 	}
-	// On affected firmware (<5.3), deleting an earlier-allocated object while a
+	// On affected firmware, deleting an earlier-allocated object while a
 	// later-allocated >2805-byte neighbor exists can fail the transport even
 	// though the target object was deleted. Reconnect once for this tag and
 	// continue only if the card proves forward progress (target is now absent).

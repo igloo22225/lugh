@@ -34,6 +34,26 @@ func TestUpstreamUpgradeDefaultsToNo(t *testing.T) {
 	}
 }
 
+func TestReadNonPQConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		ok          bool
+	}{
+		{"exact", "YESNONPQ\n", true},
+		{"empty", "\n", false},
+		{"lowercase", "yesnonpq\n", false},
+		{"extra whitespace", "YESNONPQ \n", false},
+		{"unfinished line", "YESNONPQ", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := readNonPQConfirmation(strings.NewReader(tc.input), io.Discard, nil)
+			if (err == nil) != tc.ok {
+				t.Fatalf("confirmation error = %v, want acceptance=%t", err, tc.ok)
+			}
+		})
+	}
+}
+
 func TestUnverifiedPre53RequiresExactConfirmation(t *testing.T) {
 	for _, tc := range []struct {
 		name, input string

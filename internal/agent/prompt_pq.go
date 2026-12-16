@@ -24,6 +24,15 @@ func confirmSetupReplacement() error {
 	return readSetupReplacementConfirmation(tty, tty)
 }
 
+func confirmNonPQGeneration(slots []slotConfig) error {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf(promptNonPQTerminalError, err)
+	}
+	defer tty.Close()
+	return readNonPQConfirmation(tty, tty, slots)
+}
+
 func confirmUnverifiedPre53Slots(slots []slotConfig, hasConfigFile bool) error {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
@@ -88,6 +97,29 @@ func readSetupReplacementConfirmation(input io.Reader, output io.Writer) error {
 	answer, err := bufio.NewReaderSize(input, 64).ReadSlice('\n')
 	if err != nil || !bytes.Equal(answer, []byte("YESIMSUREIWANTTOWIPEKEYS\n")) {
 		return errors.New(promptReplacementNotConfirmed)
+	}
+	return nil
+}
+
+func readNonPQConfirmation(input io.Reader, output io.Writer, slots []slotConfig) error {
+	if err := printDestructiveWarning(output,
+		promptNonPQWarningTitle,
+		promptNonPQWarningNoPQ,
+		promptNonPQWarningCompat,
+		promptNonPQWarningCompat2); err != nil {
+		return err
+	}
+	names := make([]string, len(slots))
+	for i, sc := range slots {
+		names[i] = slotDisplayName(sc)
+	}
+	slotNames := strings.Join(names, ", ")
+	if _, err := fmt.Fprintf(output, promptNonPQQuestion, slotNames); err != nil {
+		return err
+	}
+	answer, err := bufio.NewReaderSize(input, 64).ReadSlice('\n')
+	if err != nil || !bytes.Equal(answer, []byte("YESNONPQ\n")) {
+		return errors.New(promptNonPQNotConfirmed)
 	}
 	return nil
 }

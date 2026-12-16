@@ -21,36 +21,42 @@ README's PC/SC headers; macOS builds also need codesign. A Go build is required
 even with `--binary`, for the verifier.
 
 Interactive stdin and a controlling terminal are required; stdout and stderr may
-be captured. PIN entry, touch requests, inventory questions and replacement
-approvals remain interactive. The harness selects a UTF-8 locale for Unicode
+be captured. PIN entry, touch requests, inventory questions, the `YESNONPQ`
+classical P-384 confirmation and replacement approvals remain interactive. The harness selects a UTF-8 locale for Unicode
 PIN prompts. It isolates the agent's HOME, but links the real `~/.gnupg` if
 present: the pinentry library reads `$HOME/.gnupg/gpg-agent.conf` even when
 `GNUPGHOME` is set. The agent uses the existing GNUPGHOME or defaults to the real
 `~/.gnupg`; display and XDG settings are retained. Custom PIN helpers using other
 HOME-relative files may need adjustment.
 
-## Five stages, thirteen cryptographic checks
+## Five stages, seventeen cryptographic checks
 
 | Stage | Checked operations | Public identity assertions |
 | --- | --- | --- |
 | Fresh signing enrollment | main signing | Read independently without a config |
-| Expand with signing and KEM controls | main/control signing, kem decapsulation | main unchanged |
-| Identical setup | main/control signing, kem decapsulation | All three unchanged |
-| Replace main signing with KEM | main/kem decapsulation, control signing | Both siblings unchanged; main has KEM type |
-| Replace main KEM with signing | main/control signing, kem decapsulation | Both siblings unchanged; new main differs from original signing key |
+| Expand with signing, KEM and classical P-384 controls | main/control/p384 signing, kem decapsulation | main unchanged |
+| Identical setup | main/control/p384 signing, kem decapsulation | All four unchanged |
+| Replace main signing with KEM | main/kem decapsulation, control/p384 signing | All three siblings unchanged; main has KEM type |
+| Replace main KEM with signing | main/control/p384 signing, kem decapsulation | All three siblings unchanged; new main differs from original signing key |
 
-That is **8 signatures and 5 decapsulations**. Each stage gets an independent
-configless `-dump` and one daemon shared by its identity sockets. The verifier
-requires exactly one identity on each socket, matches it to the saved public
-key, and checks both signature components for signing or the combined shared
-secret for decapsulation.
+That is **8 hybrid signatures, 5 hybrid decapsulations, and 4 classical P-384 signatures**.
+Each stage gets an independent configless `-dump` and one daemon shared by its identity sockets.
+The verifier requires exactly one identity on each socket, matches it to the saved public
+key, and checks both signature components for hybrid signing, the combined shared
+secret for decapsulation, or the ECDSA signature for standalone classical P-384 (`ecdsa-sha2-nistp384`).
 Each operation has a three-minute deadline for PIN entry and touch; policies
 are PIN-once and touch-always.
+
+On firmware 6+ (or development firmware 0.0.1), `--profile native` exercises
+Ed25519/X25519 hardware PQ hybrids (P-384 hybrids on FIPS models) and
+`--profile native-p384` explicitly exercises hardware PQ with P-384 hybrids
+(`ssh-mldsa87-p384` and `mlkem768p384`) on any 6+ / 0.0.1 token. Both native
+profiles also enroll the standalone classical P-384 identity in retired slot 82.
 
 Storage is scanned **only after expansion and identical setup**, and the two
 reports must match. Reports are scanned lower bounds, not exact free-space
 measurements or proof of allocator correctness. Storage and its equality check
-are skipped for the native profile (firmware 6+ or development firmware 0.0.1).
+are skipped for native profiles (`native` / `native-p384`, firmware 6+ or development firmware 0.0.1).
 
 ## Output, logs and failures
 
@@ -87,9 +93,9 @@ the card during the run.
 
 This linear exercise does not qualify physical interruptions, foreign-object
 inventory, oversized-Iris export, full capacity or third-party OpenSSH
-interoperability. Its final state is three test identities: new signing main in
-9a, signing control in 9c, and KEM control in 9d (with paired PQ slots in native
-mode).
+interoperability. Its final state is four test identities: new signing main in
+9a, signing control in 9c, KEM control in 9d (with paired PQ slots in native
+mode), and standalone classical P-384 control in retired slot 82.
 
 ## Hardware-free regression checks
 

@@ -53,6 +53,8 @@ func isMLDSAAlgorithm(algorithm piv.Algorithm) bool {
 // zero when the slot follows the legacy firmware-dependent selection.
 func configuredSlotAlgorithm(sc slotConfig) piv.Algorithm {
 	switch {
+	case sc.isClassicalP384():
+		return piv.AlgorithmEC384
 	case sc.SignatureAlgorithm == pqwire.KeyAlgoMLDSA87P384:
 		if sc.PostQuantum == PostQuantumPQ {
 			return algorithmMLDSA87
@@ -79,7 +81,7 @@ func setupAlgorithm(version piv.Version, sc slotConfig) (piv.Algorithm, error) {
 	if !sc.validSignatureProfile(sc.SignatureAlgorithm) {
 		return 0, errors.New(setupMsgInvalidSignatureAlgorithm)
 	}
-	if !sc.isSplit() && !sc.isPaired() {
+	if !sc.isSplit() && !sc.isPaired() && !sc.isClassicalP384() {
 		return 0, nil
 	}
 	if !supportsSlotAttestation(version) {
@@ -357,6 +359,15 @@ func printSetupProviderWarnings(out io.Writer, version piv.Version, slots []slot
 		}
 		fmt.Fprintln(out, setupMsgSoftwarePQTrust)
 		fmt.Fprintln(out, setupMsgSoftwarePQClassical)
+	}
+	if slices.ContainsFunc(slots, func(sc slotConfig) bool { return sc.isClassicalP384() }) {
+		fmt.Fprintln(out, setupMsgNonPQWarning)
+		for _, sc := range slots {
+			if sc.isClassicalP384() {
+				fmt.Fprintf(out, setupMsgNonPQSlot, slotDisplayName(sc))
+			}
+		}
+		fmt.Fprint(out, setupMsgNonPQExplanation)
 	}
 }
 

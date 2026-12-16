@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -346,12 +347,63 @@ func TestStagedHybridCannotFallBackToUpstreamP256(t *testing.T) {
 		t.Fatalf("foreign object blocked runtime or caused mutation: %v", err)
 	}
 	mustSetup(t, os.WriteFile(path, []byte("corrupt checkpoint"), 0600))
-	card.version, card.serialErr = piv.Version{Major: 5, Minor: 3}, errors.New("serial must not be read")
+	card.version, card.serialErr = piv.Version{Major: 5, Minor: 4, Patch: 3}, errors.New("serial must not be read")
 	if path, b, err := findSetupBackup(card); err != nil || path != "" || b != nil || setupRecoveryHint(card, cause) != cause {
 		t.Fatalf("newer firmware consulted recovery: %v", err)
 	}
 	if _, err := prepareSetupObjects(&setupObjectFake{}, 1234, card.version, setupState{}, setupReconciliation{}, func(string) (bool, error) { t.Fatal("newer setup prompted"); return false, nil }); err == nil {
 		t.Fatal("newer firmware accepted staging")
+	}
+}
+
+func TestNeedsSetupObjectStaging(t *testing.T) {
+	for _, tc := range []struct {
+		version piv.Version
+		want    bool
+	}{
+		{piv.Version{Patch: 1}, false},
+		{piv.Version{Major: 4, Minor: 2}, true},
+		{piv.Version{Major: 4, Minor: 3, Patch: 7}, true},
+		{piv.Version{Major: 5, Minor: 2, Patch: 4}, true},
+		{piv.Version{Major: 5, Minor: 3}, true},
+		{piv.Version{Major: 5, Minor: 4, Patch: 2}, true},
+		{piv.Version{Major: 5, Minor: 4, Patch: 3}, false},
+		{piv.Version{Major: 5, Minor: 5}, false},
+		{piv.Version{Major: 6}, false},
+	} {
+		t.Run(fmt.Sprintf("%d.%d.%d", tc.version.Major, tc.version.Minor, tc.version.Patch), func(t *testing.T) {
+			if got := needsSetupObjectStaging(tc.version); got != tc.want {
+				t.Fatalf("needsSetupObjectStaging(%v) = %v, want %v", tc.version, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetupStagesAndFindsCheckpointOn542(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	card := newRecoveryTestToken()
+	card.version = piv.Version{Major: 5, Minor: 4, Patch: 2}
+	const largeCert = 2885
+	fake := &setupObjectFake{data: map[uint32][]byte{
+		piv.SlotAuthentication.Object: bytes.Repeat([]byte{0x41}, 2805),
+		piv.SlotSignature.Object:      bytes.Repeat([]byte{0x42}, largeCert),
+	}}
+	state := setupState{serial: card.serial}
+	tx, err := prepareSetupObjects(fake, card.serial, card.version, state, setupReconciliation{}, func(string) (bool, error) {
+		return true, nil
+	})
+	mustSetup(t, err)
+	path, saved, err := findSetupBackup(card)
+	mustSetup(t, err)
+	if path != tx.path || saved == nil || !slices.Equal(saved.RemoveOrder, []uint32{piv.SlotSignature.Object}) ||
+		!bytes.Equal(saved.Objects[piv.SlotSignature.Object].Original.Data, fake.data[piv.SlotSignature.Object]) {
+		t.Fatal("setup did not checkpoint the oversized original for staged recovery")
+	}
+	_, slotCert := legacyAttestationFixture(t)
+	card.objects[cardPQDataTag(byte(piv.SlotSignature.Key))] = diagnosticHybridObject(t, slotCert.PublicKey, true)
+	cfg := parsedConfig{ExplicitSlots: true, Slots: defaultSlotConfig()}
+	if _, err := resolveRuntimeSlots(card, cfg); !errors.Is(err, errUnpinnedPQSeed) {
+		t.Fatalf("explicit classical configuration accepted an orphaned PQ seed: %v", err)
 	}
 }
 

@@ -56,6 +56,63 @@ func knownSetupTags() []uint32 {
 	return slices.Compact(tags)
 }
 
+type stagingCredentialCard interface {
+	pqObjectReader
+	VerifyPIN(string) error
+}
+
+// PIN-protected PIV objects return 0x6982 before PIN verification even when absent.
+var stagingPINProtectedTags = []uint32{0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisObject}
+
+// Initializing default credentials writes protected metadata (0x5fc109) before
+// staging can inventory and protect existing large objects. Run this only when
+// the card still has the default management key so existing cards with custom
+// management keys take their normal read-only retrieval path.
+func checkStagingDefaultCredentials(card stagingCredentialCard) error {
+	for _, tag := range knownSetupTags() {
+		if slices.Contains(stagingPINProtectedTags, tag) {
+			continue
+		}
+		data, err := card.ReadObject(tag)
+		large := len(data) > setupLargeObject
+		clear(data)
+		if err != nil && !errors.Is(err, piv.ErrNotFound) {
+			return fmt.Errorf(setupMsgReadObject, tag, err)
+		}
+		if large {
+			return errors.New(setupMsgStagingDefaultCredentialsPopulated)
+		}
+	}
+	if err := card.VerifyPIN(piv.DefaultPIN); err != nil {
+		var authErr piv.AuthErr
+		if errors.As(err, &authErr) && authErr.Retries > 0 {
+			return errors.New(setupMsgStagingDefaultCredentialsPopulated)
+		}
+		return err
+	}
+	for _, tag := range stagingPINProtectedTags {
+		data, err := card.ReadObject(tag)
+		large := len(data) > setupLargeObject
+		clear(data)
+		if tag == 0x5fc109 {
+			if err == nil {
+				return errors.New(setupMsgStagingDefaultCredentialsPopulated)
+			}
+			if !errors.Is(err, piv.ErrNotFound) {
+				return fmt.Errorf(setupMsgReadObject, tag, err)
+			}
+			continue
+		}
+		if err != nil && !errors.Is(err, piv.ErrNotFound) {
+			return fmt.Errorf(setupMsgReadObject, tag, err)
+		}
+		if large {
+			return errors.New(setupMsgStagingDefaultCredentialsPopulated)
+		}
+	}
+	return nil
+}
+
 // Inventory every application-writable three-byte PIV object. Unsupported and
 // protected reads are errors, never absence. Yubico's commands table lists
 // Discovery (7e) as fixed/PUT not allowed (18 bytes), and BITGT (7f61) as small
@@ -180,7 +237,7 @@ func setupCreatesOnlyObjects(values map[uint32]setupObjectValue, s setupState, p
 // confirm is injected so setup staging tests can stub interactive prompts.
 func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Version, s setupState, plan setupReconciliation,
 	confirm func(string) (bool, error)) (*setupObjects, error) {
-	if !firmwareBefore53(version) {
+	if !needsSetupObjectStaging(version) {
 		return nil, errors.New(setupMsgStagingFirmwareOnly)
 	}
 	path, err := setupBackupPath(serial)

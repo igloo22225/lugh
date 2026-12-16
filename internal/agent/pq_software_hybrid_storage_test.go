@@ -153,7 +153,7 @@ func TestHybridCertificateRoundTrip(t *testing.T) {
 		if cert.Version != 3 || len(cert.Signature) != 0 || len(cert.Extensions) != 1 || !cert.Extensions[0].Critical || !cert.Extensions[0].Id.Equal(hybridExtensionOID) {
 			t.Fatal("incorrect unsigned certificate")
 		}
-		var outer hybridUnsignedCertificate
+		var outer unsignedSlotCertificateDER
 		if rest, err := asn1.Unmarshal(cert.Raw, &outer); err != nil || len(rest) != 0 || !outer.SignatureAlgorithm.Algorithm.Equal(hybridUnsignedOID) || len(outer.SignatureAlgorithm.Parameters.FullBytes) != 0 || outer.Signature.BitLength != 0 {
 			t.Fatal("incorrect RFC 9925 signature")
 		}
@@ -172,19 +172,19 @@ func TestHybridCertificateRejectsInvalidExtensions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var outer hybridUnsignedCertificate
+	var outer unsignedSlotCertificateDER
 	if _, err := asn1.Unmarshal(cert.Raw, &outer); err != nil {
 		t.Fatal(err)
 	}
-	var tbs hybridTBSCertificate
+	var tbs unsignedSlotTBSCertificate
 	if _, err := asn1.Unmarshal(outer.TBS.FullBytes, &tbs); err != nil {
 		t.Fatal(err)
 	}
 	slot := piv.SlotAuthentication
-	for name, mutate := range map[string]func(*hybridTBSCertificate){
-		"missing":     func(v *hybridTBSCertificate) { v.Extensions = nil },
-		"noncritical": func(v *hybridTBSCertificate) { v.Extensions[0].Critical = false },
-		"wrong algorithm": func(v *hybridTBSCertificate) {
+	for name, mutate := range map[string]func(*unsignedSlotTBSCertificate){
+		"missing":     func(v *unsignedSlotTBSCertificate) { v.Extensions = nil },
+		"noncritical": func(v *unsignedSlotTBSCertificate) { v.Extensions[0].Critical = false },
+		"wrong algorithm": func(v *unsignedSlotTBSCertificate) {
 			v.Extensions[0].Value = []byte{0x30, 0x08, 0x30, 0x03, 0x06, 0x01, 0x2a, 0x03, 0x01, 0x00}
 		},
 	} {

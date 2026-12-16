@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
@@ -56,10 +57,14 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	mutates := len(plan.dropPQ) != 0
 	var replacements bool
 	var hardwarePQ bool
+	var newNonPQ []slotConfig
 	for _, change := range plan.changes {
 		mutates = mutates || change.generate || change.newPQ || change.adopt != nil
 		replacements = replacements || change.replace
 		sc := change.slot
+		if change.generate && sc.isClassicalP384() {
+			newNonPQ = append(newNonPQ, sc.slotConfig)
+		}
 		hardwarePQ = hardwarePQ || sc.isPaired()
 		migratingSplit := s.pins != nil && sc.isPaired() && slices.ContainsFunc(s.pins.Slots, func(old enrollmentSlot) bool {
 			return old.Provider == "split" && (old.Slot == sc.Slot.Key || old.Slot == sc.PairedSlot.Key)
@@ -72,7 +77,7 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 			return fmt.Errorf(setupMsgKEMConfigurationRequired, slotDisplayName(sc.slotConfig))
 		}
 	}
-	if setupOnlySkipped(plan, s.pins, mutates) {
+	if len(plan.omittedClassicalP384) == 0 && setupOnlySkipped(plan, s.pins, mutates) {
 		return nil
 	}
 	storeChange := len(plan.dropPQ) != 0 || slices.ContainsFunc(plan.changes, func(change setupChange) bool { return change.newPQ })
@@ -95,13 +100,36 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		return err
 	}
 	printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
-	if !cfg.ExplicitSlots && s.pins == nil && len(slots) > 1 && slots[0].slotConfig == upstreamLegacySlot {
+	if len(plan.omittedClassicalP384) != 0 {
+		names := make([]string, 0, len(plan.omittedClassicalP384))
+		for _, slot := range plan.omittedClassicalP384 {
+			names = append(names, slot.String())
+		}
+		confirmed, err := setupConfirm(fmt.Sprintf(setupMsgOmittedClassicalP384Prompt, strings.Join(names, ", ")))
+		if err != nil {
+			return err
+		}
+		if !confirmed {
+			return errors.New(setupMsgOmittedClassicalP384Declined)
+		}
+		if setupOnlySkipped(plan, s.pins, mutates) {
+			return nil
+		}
+	}
+	if plan.recoveringManifest {
+		fmt.Println(setupMsgRecoveringManifest)
+	} else if !cfg.ExplicitSlots && s.pins == nil && len(slots) > 1 && slots[0].slotConfig == upstreamLegacySlot {
 		if err := confirmUpstreamUpgrade(); err != nil {
 			return err
 		}
 	}
 	if replacements {
 		if err := confirmSetupReplacement(); err != nil {
+			return err
+		}
+	}
+	if len(newNonPQ) > 0 {
+		if err := confirmNonPQGeneration(newNonPQ); err != nil {
 			return err
 		}
 	}
@@ -135,7 +163,12 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	}
 	plan.confirmPendingRekey = pendingRekeyConfirmation(os.Stdout, confirmSetupReplacement)
 	var index *pqIndex
-	if firmwareBefore53(version) {
+	if needsSetupObjectStaging(version) && !plan.recoveringManifest {
+		if (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
+			if err := checkStagingDefaultCredentials(yk.YubiKey); err != nil {
+				return err
+			}
+		}
 		// Credential initialization precedes the recoverable object phase.
 		mgmt := authorize()
 		if err := yk.verifyPIN(); err != nil {
@@ -254,6 +287,12 @@ func printSetupIdentities(out io.Writer, yk attestationToken, index *pqIndex, ch
 					return err
 				}
 			}
+		case sc.isClassicalP384():
+			if change.generate {
+				if err := printConfiguredPublicKey(out, yk, sc.slotConfig, attestation); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if len(configured) != 0 {
@@ -325,6 +364,9 @@ func printSetupChange(out io.Writer, change *setupChange, hasConfigFile bool) {
 		}
 	} else {
 		name = slotDisplayName(sc)
+		if sc.isClassicalP384() {
+			detail = setupMsgClassicalP384Detail
+		}
 	}
 	switch {
 	case change.replace:
