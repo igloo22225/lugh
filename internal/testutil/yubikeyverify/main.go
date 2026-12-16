@@ -1,5 +1,5 @@
 // yubikeyverify checks one release-test agent socket against a saved public key.
-// It uses no PIV APIs and works with software and native hybrid providers alike.
+// It uses no PIV APIs and works with software, native hybrid, and classical P-384 identities.
 package main
 
 import (
@@ -33,7 +33,10 @@ func verifySigning(client agent.ExtendedAgent, key ssh.PublicKey) error {
 	if sig == nil {
 		return errors.New("missing signature response")
 	}
-	// pqwire verifies both the classical and ML-DSA signature components.
+	if sig.Format != key.Type() {
+		return fmt.Errorf("unexpected signature format %q, want %q", sig.Format, key.Type())
+	}
+	// For composite keys, pqwire verifies both the classical and ML-DSA components.
 	return key.Verify(challenge, sig)
 }
 
@@ -71,6 +74,31 @@ func verifyKEM(client agent.ExtendedAgent, key *pqwire.KEMPublicKey) error {
 	return nil
 }
 
+func parsePublicKey(keyType string, blob []byte) (ssh.PublicKey, error) {
+	switch keyType {
+	case ssh.KeyAlgoECDSA384:
+		key, err := ssh.ParsePublicKey(blob)
+		if err != nil {
+			return nil, err
+		}
+		if key.Type() != ssh.KeyAlgoECDSA384 || !bytes.Equal(key.Marshal(), blob) {
+			return nil, errors.New("public key type does not match its encoding")
+		}
+		return key, nil
+	case pqwire.KeyAlgoMLDSA44ED25519, pqwire.KeyAlgoMLDSA87P384, pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P384:
+		key, err := pqwire.ParsePublicKey(blob)
+		if err != nil {
+			return nil, err
+		}
+		if key.Type() != keyType {
+			return nil, errors.New("public key type does not match its encoding")
+		}
+		return key, nil
+	default:
+		return nil, fmt.Errorf("unsupported public key type %q", keyType)
+	}
+}
+
 func verify(socket, publicFile string, timeout time.Duration) error {
 	data, err := os.ReadFile(publicFile)
 	if err != nil {
@@ -85,12 +113,9 @@ func verify(socket, publicFile string, timeout time.Duration) error {
 	if err != nil {
 		return errors.New("invalid public key base64")
 	}
-	key, err := pqwire.ParsePublicKey(blob)
+	key, err := parsePublicKey(fields[0], blob)
 	if err != nil {
 		return err
-	}
-	if key.Type() != fields[0] {
-		return errors.New("public key type does not match its encoding")
 	}
 	conn, err := net.DialTimeout("unix", socket, 3*time.Second)
 	if err != nil {
@@ -121,7 +146,11 @@ func verify(socket, publicFile string, timeout time.Duration) error {
 		operation = "hybrid signature (both components)"
 		err = verifySigning(client, key)
 	default:
-		return errors.New("unsupported non-hybrid public key")
+		if key.Type() != ssh.KeyAlgoECDSA384 {
+			return errors.New("unsupported public key")
+		}
+		operation = "classical P-384 signature"
+		err = verifySigning(client, key)
 	}
 	if err != nil {
 		return err

@@ -113,7 +113,7 @@ const (
 	daemonReachFailed               = "could not reach YubiKey: %w"
 	daemonSplitNeedsRecord          = "split identity requires a bound on-card PQ record"
 	daemonMissingPQIdentity         = "slot %s does not contain the configured PQ identity"
-	daemonMLDSANeedsPair            = "an ML-DSA SSH identity requires a configured ML-DSA-44/Ed25519 pair"
+	daemonMLDSANeedsPair            = "an ML-DSA SSH identity requires a configured ML-DSA-44/Ed25519 or ML-DSA-87/P-384 pair"
 	daemonUnsupportedClassicalKey   = "unsupported classical public key %T (only %s is supported)"
 	daemonProcessPublicKeyFailed    = "failed to process public key: %w"
 	daemonMetadataMissingPublicKey  = "key metadata has no public key"
@@ -195,7 +195,7 @@ const (
 	msgAttestBothHardwareComponents      = "; both hardware components"
 	msgAttestClassicalComponentOnly      = "; classical component only"
 	msgAttestReport                      = "\nAttestation (%s): %s\n"
-	msgAttestMetadataRequired            = "split PIV keys require slot metadata or attestation"
+	msgAttestMetadataRequired            = "managed PIV keys require slot metadata or attestation"
 	msgAttestDeviceCertificateMissing    = "device attestation certificate (slot f9) is missing"
 	msgAttestBadSignature                = "slot certificate was not signed by the card attestation key"
 	msgAttestTokenSlotMismatch           = "slot attestation does not match this token and slot"
@@ -299,13 +299,14 @@ const (
 	setupMsgSoftwarePQExplanation   = `
     This helps protect against attacks from future quantum computers
     or against advances in traditional cryptanalysis.
-    Your YubiKey keeps the post-quantum part of your key encrypted.
-    After you unlock the YubiKey with your PIV PIN, your computer reads
-    that part to sign or decrypt.`
+    For identities requiring a PIN, your YubiKey keeps the post-quantum
+    part of your key encrypted; after you unlock it with your PIV PIN,
+    your computer reads that part to sign or decrypt. Identities with
+    pin-policy: never store it unencrypted without requiring a PIN.`
 	setupMsgSoftwarePQFirmware = "    YubiKeys with firmware 6 or later can do this themselves,\n    but this one is running an earlier firmware.\n"
 	setupMsgSoftwarePQTrust    = `
-    Your computer could copy that part of your key. Only enter your PIN
-    on a computer you trust.`
+    Your computer could copy that part of your key. Only use this
+    YubiKey and enter your PIN on a computer you trust.`
 	setupMsgSoftwarePQClassical = `
     For hybrid keys, your YubiKey still handles the classical part of
     signing or encryption.
@@ -323,7 +324,7 @@ const (
 	setupMsgUnsupportedSplitSignature = "unsupported split signature algorithm"
 	setupMsgWrongKEMCurve             = "slot %s uses the wrong KEM curve"
 	setupMsgSplitPublicKey            = "\n🔑 Slot %s split public key:\n"
-	setupMsgPQMetadataSaved           = "🔐 Encrypted PQ seeds and public enrollment metadata saved on the YubiKey."
+	setupMsgPQMetadataSaved           = "🔐 PQ seeds and public enrollment metadata saved on the YubiKey."
 
 	setupMsgNonPQWarning                 = "\n⚠️  WARNING: The following identities use classical P-384 ONLY (NOT post-quantum):"
 	setupMsgNonPQSlot                    = "    • %s\n"
@@ -370,7 +371,7 @@ const (
 	setupMsgKEMConfigurationRequired = "generating KEM for %s requires the original or an explicit YAML configuration"
 	setupMsgAlreadyComplete          = "✅ Setup is already complete; no keys or enrollment metadata changed."
 	setupMsgExistingDevice           = "Existing device configuration detected."
-	setupMsgSkippedClassical         = "⚠️  %s: Non-PQ safe key generation is no longer supported.\n"
+	setupMsgSkippedClassical         = "⚠️  %s: P-256 key generation is no longer supported.\n"
 	setupMsgExistingEnrollment       = "Existing enrollment found; keeping matching identities."
 	setupMsgPairedBaseIdentity       = "🔗 %s (paired identity on the base socket)\n"
 	setupMsgPairedNamedIdentity      = "🔗 %s (paired %s identity)\n"
@@ -443,7 +444,7 @@ const (
 	setupMsgUnownedHybridCertificate          = "slot %s has an unowned PIV hybrid certificate; refusing to replace it"
 	setupMsgReadHybrid                        = "reading PIV hybrid in slot %s: %w"
 	setupMsgHybridBindingMismatch             = "PIV hybrid certificate in slot %s does not match the current card key"
-	setupMsgIncompatibleEncryptedIdentity     = "existing encrypted PQ identity is incompatible"
+	setupMsgIncompatibleEncryptedIdentity     = "existing software PQ identity is incompatible"
 	setupMsgReplaceExternalHybridReason       = "the existing PIV hybrid does not match the requested key or policy; its key and seed will be replaced"
 	setupMsgChangedBindingReason              = "the card no longer matches the saved public key or its policy"
 	setupMsgMigrateSplitReason                = "the software PQ identity must be replaced with an on-card pair"
@@ -452,7 +453,7 @@ const (
 	setupMsgAlgorithmMismatchReason           = "the key algorithm does not match the requested setup"
 	setupMsgCannotReuseKeyReason              = "setup will not reuse an existing key in a new identity"
 	setupMsgPolicyMismatchReason              = "the PIN or touch policy does not match the requested setup"
-	setupMsgPairedReplacementReason           = "the paired PQ slot is being replaced; both halves will be regenerated"
+	setupMsgPairedReplacementReason           = "the paired slot is being replaced; both halves will be regenerated"
 	setupMsgC2SPHybridData                    = "slot %s has C2SP hybrid data; refusing to replace the key"
 	setupMsgC2SPForeignEntries                = "slot %s has bound C2SP data from another application; refusing to replace the key"
 
@@ -480,18 +481,18 @@ const (
 	setupMsgGenerateReplacementKey      = "generating replacement PIV key in slot %s: %w"
 	setupMsgUnsupportedStoredPQSuite    = "unsupported stored PQ suite"
 
-	setupMsgInventoryIncomplete               = "%s writable PIV object inventory incomplete: %w"
-	setupMsgInvalidInventoryScope             = "invalid inventory scope"
-	setupMsgStagingFirmwareOnly               = "object staging is only for affected YubiKey firmware (before 5.4.3)"
-	setupMsgUnresolvedRecoveryExists          = "an unresolved setup recovery file already exists; rerun -setup"
-	setupMsgForeignAllocationOrderBeforeStage = "foreign allocation-order object; refusing setup before staging or key generation"
-	setupMsgFullInventoryDeclined             = "full PIV inventory declined; card objects unchanged"
-	setupMsgObjectExceedsWriteLimitStaging    = "object %06x has %d content bytes, exceeding the current WriteObject restoration API limit of %d; refusing staging"
-	setupMsgExistingSealedNeedsIrisKey        = "existing sealed entries require the original Iris key; refusing staging"
-	setupMsgIrisTooLargeForInit               = "Iris container is too large for safe initial sealing-key creation during staging"
-	setupMsgIrisBackupDeclined                = "Iris backup declined; no objects exported or staged"
-	setupMsgOversizedDeviceAttestation        = "oversized device attestation certificate cannot be staged while verifying hardware key transitions"
-	setupMsgCannotVerifyHardwareKey           = "cannot independently verify existing hardware key %02x on this firmware (imported keys have no slot attestation); refusing staging"
+	setupMsgInventoryIncomplete                = "%s writable PIV object inventory incomplete: %w"
+	setupMsgInvalidInventoryScope              = "invalid inventory scope"
+	setupMsgStagingFirmwareOnly                = "object staging is only for affected YubiKey firmware (before 5.4.3)"
+	setupMsgUnresolvedRecoveryExists           = "an unresolved setup recovery file already exists; rerun -setup"
+	setupMsgForeignAllocationOrderBeforeStage  = "foreign allocation-order object; refusing setup before staging or key generation"
+	setupMsgFullInventoryDeclined              = "full PIV inventory declined; card objects unchanged"
+	setupMsgObjectExceedsWriteLimitStaging     = "object %06x has %d content bytes, exceeding the current WriteObject restoration API limit of %d; refusing staging"
+	setupMsgExistingSealedNeedsIrisKey         = "existing sealed entries require the original Iris key; refusing staging"
+	setupMsgIrisTooLargeForInit                = "Iris container is too large for safe initial sealing-key creation during staging"
+	setupMsgIrisBackupDeclined                 = "Iris backup declined; no objects exported or staged"
+	setupMsgOversizedDeviceAttestation         = "oversized device attestation certificate cannot be staged while verifying hardware key transitions"
+	setupMsgCannotVerifyHardwareKey            = "cannot independently verify existing hardware key %02x on this firmware (imported keys have no slot attestation); refusing staging"
 	setupMsgStagingDefaultCredentialsPopulated = "refusing to initialize default PIV credentials on affected firmware before staging because existing protected metadata or oversized PIV objects are present"
 
 	setupMsgRecoveryFilePermissions  = "recovery file %s must be a regular file with mode 0600"
@@ -656,7 +657,7 @@ Then provision new keys:
 
 	wslListDevicesError    = "WSL: failed to list USB devices"
 	wslAttachDeviceError   = "WSL: failed to attach USB device (busid: %s)"
-	wslNoSharedDeviceError = "WSL: no YubiKey shared or attached, please run `usbpid bind --force --busid <busid>` on Windows as administrator"
+	wslNoSharedDeviceError = "WSL: no YubiKey shared or attached, please run `usbipd bind --force --busid <busid>` on Windows as administrator"
 	wslDetachDeviceError   = "WSL: failed to detach USB device (busid: %s)\n"
 )
 

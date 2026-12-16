@@ -18,13 +18,14 @@ there is no automatic-yes option.
 Options:
   --serial SERIAL          Required decimal serial, exactly one connected YubiKey
   --build software|hardware Build in scratch (default: software below firmware 6,
-                           hardware on 6+ or with the native profile)
+                           hardware on 6+ or with a native profile)
   --binary PATH            Test an existing current binary instead of building
                            the agent; mutually exclusive with --build
-  --profile auto|p384|modern|native
+  --profile auto|p384|modern|native|native-p384
                            auto: P-384 on 4.3..5.6, modern on 5.7+, native on 6+
-                           FIPS models use P-384 hybrids; explicit modern is rejected
-                           0.0.1 needs explicit native and a hardware build/binary;
+                           native-p384: hardware PQ with P-384 hybrids on 6+ / 0.0.1
+                           FIPS models use P-384 hybrids (native-p384 on 6+); explicit modern is rejected
+                           0.0.1 needs explicit native or native-p384 and a hardware build/binary;
                            independently confirm native capability first
   --keep-scratch           Retain the log, public snapshots, configs and build
   -h, --help               Print help without accessing hardware
@@ -64,7 +65,7 @@ while (($#)); do
 done
 [[ $serial =~ ^[1-9][0-9]*$ ]] || die 'Provide --serial SERIAL (nonzero decimal; see --help).'
 case $build in ''|software|hardware) ;; *) die 'Invalid --build.' ;; esac
-case $profile in auto|p384|modern|native) ;; *) die 'Invalid --profile.' ;; esac
+case $profile in auto|p384|modern|native|native-p384) ;; *) die 'Invalid --profile.' ;; esac
 [[ -z $build || -z $binary ]] || die '--build and --binary are mutually exclusive.'
 [[ -t 0 ]] || die 'Interactive terminal stdin is required (stdout/stderr may be captured).'
 ( : </dev/tty ) || die 'A controlling terminal is required for agent approval/PIN prompts.'
@@ -73,9 +74,9 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 real_home=${HOME:?HOME must be set}
 gnupg_home=${GNUPGHOME:-$real_home/.gnupg}
 scratch= log_file= agent_pid= active_config= firmware= model= reader= final_state='not modified'
-is_fips=false ykman_has_reader=false
+is_fips=false is_native=false ykman_has_reader=false
 stage=preflight check=preflight stage_index=-1
-stage_names=('fresh setup' 'expand signing + KEM' 'identical setup / idempotence' 'replace 9a signing with KEM' 'replace 9a KEM with signing')
+stage_names=('fresh setup' 'expand signing + KEM + classical P-384' 'identical setup / idempotence' 'replace 9a signing with KEM' 'replace 9a KEM with signing')
 stage_results=('NOT RUN' 'NOT RUN' 'NOT RUN' 'NOT RUN' 'NOT RUN')
 preflight_status='NOT RUN' reset_status='NOT RUN'
 coverage_gaps=('interruption/foreign-object/Iris-export/full-capacity testing: outside this linear release exercise')
@@ -116,7 +117,7 @@ print_status_board() {
         printf 'Failed check: %s\n' "$check"
         printf 'Result: FAILED (exit %s); later stages were not run.\n' "$rc"
     else
-        printf 'Result: OK — all five lifecycle stages and 13 hybrid crypto checks (exit 0).\n'
+        printf 'Result: OK — all five lifecycle stages and 17 crypto checks (exit 0).\n'
     fi
     for gap in "${coverage_gaps[@]}"; do printf 'SKIP %s\n' "$gap"; done
 }
@@ -292,7 +293,7 @@ show_setup_output() {
         line+=$char
         printf '%s' "$char"
         case $line in
-            'ssh-mldsa44-ed25519 '|'ssh-mldsa87-p384 '|'mlkem768x25519 '|'mlkem768p384 ')
+            'ssh-mldsa44-ed25519 '|'ssh-mldsa87-p384 '|'mlkem768x25519 '|'mlkem768p384 '|'ecdsa-sha2-nistp384 ')
                 rest=
                 IFS= read -r rest || true
                 log "$line$rest"
@@ -306,10 +307,14 @@ show_setup_output() {
 # These explicit profiles are intentionally small, with no YAML parsing. Native
 # PQ slots are pinned outside the three classical slots, including on first setup.
 identity() {
-    local name=$1 algorithm=$2 slot=$3 pqslot=$4
+    local name=$1 algorithm=$2 slot=$3 pqslot=${4:-}
     printf '  - name: %s\n    algorithm: %s\n    piv-slot: "%s"\n' "$name" "$algorithm" "$slot"
     printf '    pin-policy: once\n    touch-policy: always\n'
-    if [[ $profile == native ]]; then printf '    pq-slot: "%s"\n' "$pqslot"; fi
+    if [[ $algorithm == ecdsa-sha2-nistp384 ]]; then
+        printf '    allow-non-pq: true\n'
+    elif [[ $is_native == true ]]; then
+        printf '    pq-slot: "%s"\n' "$pqslot"
+    fi
 }
 
 write_configs() {
@@ -318,12 +323,14 @@ write_configs() {
         cat "$scratch/fresh.yaml"
         identity control "$sign_alg" 9c 94
         identity kem "$kem_alg" 9d 93
+        identity p384 ecdsa-sha2-nistp384 82
     } > "$scratch/expanded.yaml"
     {
         printf 'attestation: false\nidentities:\n'
         identity main "$kem_alg" 9a 95
         identity control "$sign_alg" 9c 94
         identity kem "$kem_alg" 9d 93
+        identity p384 ecdsa-sha2-nistp384 82
     } > "$scratch/replaced.yaml"
     printf '\nLab policies: PIN once, touch ALWAYS. Touch when prompted.\n'
     for config in fresh expanded replaced; do
@@ -373,18 +380,20 @@ snapshot() {
     agent -dump 2>> "$log_file" | tee "$scratch/$name.dump" >> "$log_file"
     detail "public snapshot $name/main"
     extract_key "$scratch/$name.dump" "$main_label" "$main_alg" "$scratch/$name.main.pub"
-    if [[ $count == 3 ]]; then
+    if [[ $count == 4 ]]; then
         detail "public snapshot $name/control"
         extract_key "$scratch/$name.dump" "$control_label" "$sign_alg" "$scratch/$name.control.pub"
         detail "public snapshot $name/kem"
         extract_key "$scratch/$name.dump" "$kem_label" "$kem_alg" "$scratch/$name.kem.pub"
+        detail "public snapshot $name/p384"
+        extract_key "$scratch/$name.dump" "$p384_label" ecdsa-sha2-nistp384 "$scratch/$name.p384.pub"
     fi
     final_state="$name: $count public identities read; 9a=$main_alg"
 }
 
 storage() {
     local name=$1 rc=0
-    [[ $profile != native ]] || return 0
+    [[ $is_native != true ]] || return 0
     detail "storage $name"
     check_card
     printf 'Checking %s storage (PIN may be requested)...\n' "$name"
@@ -428,7 +437,7 @@ crypto() {
         [[ -S $socket ]] || die 'Test agent did not create its socket within 5 seconds.'
         printf 'Verifying %s/%s: use PIN entry normally and touch when requested (3 minute deadline).\n' "$name" "$role"
         logged "$scratch/yubikeyverify" "$socket" "$scratch/$name.$role.pub"
-        pass "$name/$role hybrid crypto verified against saved public identity"
+        pass "$name/$role crypto verified against saved public identity"
     done
     stop_agent
 }
@@ -494,22 +503,25 @@ detail 'preflight card selection'
 check_card
 detail 'preflight profile compatibility'
 if [[ $is_fips == true && $profile == modern ]]; then
-    die 'Explicit modern profile uses X25519, unsupported on FIPS; use auto/P-384 (native on 6+). Refused BEFORE PIV reset.'
+    die 'Explicit modern profile uses X25519, unsupported on FIPS; use auto/p384 (native-p384 on 6+). Refused BEFORE PIV reset.'
 fi
 base_firmware=${firmware%%-*}
 IFS=. read -r major minor patch _ <<< "$base_firmware"
 major=$((10#$major)); minor=$((10#$minor)); patch=$((10#$patch))
 base_firmware="$major.$minor.$patch"
 if [[ $base_firmware == 0.0.1 ]]; then
-    [[ $profile == native ]] || die '0.0.1 is unresolved: confirm native capability independently, then use --profile native --build hardware (or a hardware --binary).'
-    printf 'DEVELOPMENT: native profile explicitly requested; real firmware is not resolved by this script.\n'
+    [[ $profile == native || $profile == native-p384 ]] || die '0.0.1 is unresolved: confirm native capability independently, then use --profile native or --profile native-p384 with --build hardware (or a hardware --binary).'
+    printf 'DEVELOPMENT: %s profile explicitly requested; real firmware is not resolved by this script.\n' "$profile"
 elif ((major < 4 || (major == 4 && minor < 3))); then
     die 'Firmware before 4.3 cannot generate current keys; refused BEFORE PIV reset.'
 elif ((major >= 6)); then
-    [[ $profile == auto || $profile == native ]] || die 'Firmware 6+ requires the native profile.'
-    profile=native
-elif [[ $profile == native ]]; then
-    die 'Native profile requires firmware 6+ (or explicitly asserted development hardware).'
+    if [[ $profile == auto ]]; then
+        if [[ $is_fips == true ]]; then profile=native-p384; else profile=native; fi
+    elif [[ $profile != native && $profile != native-p384 ]]; then
+        die 'Firmware 6+ requires the native or native-p384 profile.'
+    fi
+elif [[ $profile == native || $profile == native-p384 ]]; then
+    die 'Native profiles require firmware 6+ (or explicitly asserted development hardware).'
 elif [[ $profile == auto ]]; then
     if [[ $is_fips == true ]] || ((major < 5 || (major == 5 && minor < 7))); then
         profile=p384
@@ -520,15 +532,19 @@ fi
 if [[ $profile == modern ]] && ((major < 5 || (major == 5 && minor < 7))); then
     die 'Modern curves require firmware 5.7+.'
 fi
+if [[ $profile == native || $profile == native-p384 ]]; then
+    is_native=true
+fi
 sign_alg=ssh-mldsa44-ed25519 kem_alg=mlkem768x25519
-if [[ $profile == p384 || $is_fips == true ]]; then
+if [[ $profile == p384 || $profile == native-p384 || $is_fips == true ]]; then
     sign_alg=ssh-mldsa87-p384
     kem_alg=mlkem768p384
 fi
-main_label='Authentication / main' control_label='Signature / control' kem_label='KeyManagement / kem'
-if [[ $profile == native ]]; then
+main_label='Authentication / main' control_label='Signature / control' kem_label='KeyManagement / kem' p384_label='Retired(82) / p384'
+if [[ $is_native == true ]]; then
     # Native identities are printed under their PQ slot; classical halves are
     # component-only and deliberately absent from the public identity dump.
+    # Standalone classical P-384 stays on its classical slot (82).
     main_label='Retired(95) / main' control_label='Retired(94) / control' kem_label='Retired(93) / kem'
 fi
 
@@ -545,9 +561,9 @@ if [[ -n $binary ]]; then
     cp -- "$binary" "$scratch/lugh"
 else
     if [[ -z $build ]]; then
-        if [[ $profile == native ]]; then build=hardware; else build=software; fi
+        if [[ $is_native == true ]]; then build=hardware; else build=software; fi
     fi
-    [[ $profile != native || $build == hardware ]] || die 'Native PQ requires --build hardware.'
+    [[ $is_native != true || $build == hardware ]] || die 'Native PQ requires --build hardware.'
     if [[ $build == hardware ]]; then
         (cd "$repo" && logged go build -mod=readonly -modfile=hardware.mod -tags=pivpqc -o "$scratch/lugh" .)
     else
@@ -570,8 +586,8 @@ actual_build=software
 if [[ $help_text == *'On-token PQ requires compatible firmware 6+'* ]]; then actual_build=hardware; fi
 [[ -z $build || $build == "$actual_build" ]] || die 'Built binary does not match requested build flavor.'
 build=$actual_build
-[[ $profile != native || $build == hardware ]] || die 'Selected binary is not hardware-enabled; refused BEFORE reset.'
-printf '\nBuilding hybrid crypto verifier from the checkout (no device access)...\n'
+[[ $is_native != true || $build == hardware ]] || die 'Selected binary is not hardware-enabled; refused BEFORE reset.'
+printf '\nBuilding crypto verifier from the checkout (no device access)...\n'
 detail 'preflight verifier build'
 if [[ $build == hardware ]]; then
     (cd "$repo" && logged go build -mod=readonly -modfile=hardware.mod -tags=pivpqc -o "$scratch/yubikeyverify" ./internal/testutil/yubikeyverify)
@@ -583,7 +599,7 @@ logged openssl dgst -sha256 "$scratch/yubikeyverify"
 logged go version -m "$scratch/yubikeyverify"
 logged "$scratch/yubikeyverify" -help
 printf 'Selected profile: %s | actual build: %s | firmware: %s\n' "$profile" "$build" "$firmware"
-printf 'Selected model: %s | FIPS model: %s | signing: %s | KEM: %s\n' "$model" "$is_fips" "$sign_alg" "$kem_alg"
+printf 'Selected model: %s | FIPS model: %s | signing: %s | KEM: %s | classical: ecdsa-sha2-nistp384\n' "$model" "$is_fips" "$sign_alg" "$kem_alg"
 write_configs
 pass 'preflight and build identification'
 preflight_status=OK
@@ -615,7 +631,7 @@ printf 'Setup will prompt for your new PIN. No PIN is supplied by this script.\n
 printf 'For pre-5.4.3 inventory questions, this freshly reset PIV contains only test objects: No is appropriate.\n'
 printf 'Never automatically approve oversized-Iris export; review any such prompt independently.\n'
 
-if [[ $profile == native ]]; then
+if [[ $is_native == true ]]; then
     skip 'storage and storage idempotence: firmware 6+/unresolved development firmware unsupported by -storage'
     printf 'Storage coverage: skipped on native firmware.\n'
 else
@@ -630,50 +646,50 @@ crypto fresh main
 finish_stage
 
 begin_stage
+printf 'This adds signing control (9c), KEM control (9d), and standalone classical P-384 (82).\n'
+printf 'Review and answer the agent\x27s non-PQ confirmation (YESNONPQ) below.\n'
 setup "$scratch/expanded.yaml"
-snapshot expanded "$sign_alg" 3
+snapshot expanded "$sign_alg" 4
 storage expanded
 same_key fresh expanded main
-pass 'expansion to three identities'
-crypto expanded main control kem
+pass 'expansion to four identities (including classical P-384)'
+crypto expanded main control kem p384
 finish_stage
 
 begin_stage
 setup "$scratch/expanded.yaml"
-snapshot repeated "$sign_alg" 3
+snapshot repeated "$sign_alg" 4
 storage repeated
-for role in main control kem; do same_key expanded repeated "$role"; done
-if [[ $profile != native ]]; then
+for role in main control kem p384; do same_key expanded repeated "$role"; done
+if [[ $is_native != true ]]; then
     detail 'storage equality expanded -> repeated'
     cmp -s "$scratch/expanded.storage" "$scratch/repeated.storage" || die 'Storage report changed on identical setup.'
     pass 'identical setup storage unchanged (one repeat; not allocator/free-space proof)'
 fi
 pass 'idempotent setup'
-crypto repeated main control kem
+crypto repeated main control kem p384
 finish_stage
 
 begin_stage
-printf 'This overwrites the 9a test signing identity; control 9c and KEM 9d must remain unchanged.\n'
-if [[ $profile == native ]]; then printf 'The 9a PQ half in slot 95 is also replaced.\n'; fi
+printf 'This overwrites the 9a test signing identity; control 9c, KEM 9d and classical P-384 82 must remain unchanged.\n'
+if [[ $is_native == true ]]; then printf 'The 9a PQ half in slot 95 is also replaced.\n'; fi
 printf 'Review and answer the agent\x27s explicit replacement approval below.\n'
 setup "$scratch/replaced.yaml"
-snapshot replaced "$kem_alg" 3
-same_key repeated replaced control
-same_key repeated replaced kem
+snapshot replaced "$kem_alg" 4
+for role in control kem p384; do same_key repeated replaced "$role"; done
 pass 'signing -> KEM replacement'
-crypto replaced main control kem
+crypto replaced main control kem p384
 finish_stage
 
 begin_stage
 printf 'This destroys the 9a test KEM recipient. Data encrypted only to it becomes unrecoverable.\n'
 printf 'Review and answer the agent\x27s explicit replacement approval below.\n'
 setup "$scratch/expanded.yaml"
-snapshot restored "$sign_alg" 3
+snapshot restored "$sign_alg" 4
 changed_key fresh restored
-same_key replaced restored control
-same_key replaced restored kem
+for role in control kem p384; do same_key replaced restored "$role"; done
 pass 'KEM -> fresh signing replacement'
-crypto restored main control kem
+crypto restored main control kem p384
 finish_stage
-printf 'Final keys: 9a signing (new), 9c signing control, 9d KEM control; PIN once / touch always.\n'
+printf 'Final keys: 9a signing (new), 9c signing control, 9d KEM control, 82 classical P-384 control; PIN once / touch always.\n'
 success=true

@@ -9,6 +9,7 @@ import (
 	"crypto/mldsa"
 	"crypto/mlkem"
 	"crypto/rand"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,5 +164,122 @@ func TestVerifyRejectsPlainEd25519BeforeConnecting(t *testing.T) {
 	}
 	if err := verify("unused-socket", path, time.Second); err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("expected unsupported-key rejection before dialing: %v", err)
+	}
+}
+
+func TestVerifyClassicalP384EndToEnd(t *testing.T) {
+	private, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(private.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyring := agent.NewKeyring()
+	if err := keyring.Add(agent.AddedKey{PrivateKey: private}); err != nil {
+		t.Fatal(err)
+	}
+	dir := shortSocketDir(t)
+	socket := filepath.Join(dir, "p384.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = agent.ServeAgent(keyring, c)
+			}(conn)
+		}
+	}()
+	pubPath := filepath.Join(dir, "p384.pub")
+	if err := os.WriteFile(pubPath, ssh.MarshalAuthorizedKey(key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(socket, pubPath, 5*time.Second); err != nil {
+		t.Fatalf("expected classical P-384 verification to pass: %v", err)
+	}
+}
+
+// shortSocketDir returns a temporary directory short enough to hold UNIX
+// sockets. t.TempDir() is too long on macOS, where socket paths are limited
+// to 103 bytes and $TMPDIR alone is ~49.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "lugh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func TestVerifySigningClassicalP384RejectsCorruptionAndBadFormat(t *testing.T) {
+	private, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := signer.PublicKey()
+	for _, tc := range []string{"none", "corrupt", "bad-format", "nil"} {
+		t.Run(tc, func(t *testing.T) {
+			client := testAgent{sign: func(_ ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+				if tc == "nil" {
+					return nil, nil
+				}
+				sig, err := signer.Sign(rand.Reader, data)
+				if err != nil {
+					return nil, err
+				}
+				switch tc {
+				case "corrupt":
+					sig.Blob[len(sig.Blob)-1] ^= 1
+				case "bad-format":
+					sig.Format = "ssh-ed25519"
+				}
+				return sig, nil
+			}}
+			if err := verifySigning(client, key); (err == nil) != (tc == "none") {
+				t.Fatalf("unexpected verification result for %s: %v", tc, err)
+			}
+		})
+	}
+}
+
+func TestVerifyRejectsECDSA256AndMismatchedP384BeforeConnecting(t *testing.T) {
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Key, err := ssh.NewPublicKey(p256.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	p256Path := filepath.Join(dir, "p256.pub")
+	if err := os.WriteFile(p256Path, ssh.MarshalAuthorizedKey(p256Key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify("unused-socket", p256Path, time.Second); err == nil || !strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("expected P-256 rejection before dialing: %v", err)
+	}
+	// Mismatched prefix claiming ecdsa-sha2-nistp384 with a P-256 key blob.
+	parts := strings.Fields(string(ssh.MarshalAuthorizedKey(p256Key)))
+	mismatchPath := filepath.Join(dir, "mismatch.pub")
+	if err := os.WriteFile(mismatchPath, []byte(ssh.KeyAlgoECDSA384+" "+parts[1]+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify("unused-socket", mismatchPath, time.Second); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("expected key-type mismatch rejection before dialing: %v", err)
 	}
 }
