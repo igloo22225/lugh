@@ -328,7 +328,7 @@ func setupPublicFingerprint(der []byte) string {
 // verifyPIN restores PIN verification after pre-5.3 attestation calls;
 // confirm is injected so recovery tests can stub interactive approval prompts.
 func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, verifyPIN func() error, confirm func(string) (bool, error)) error {
-	if !firmwareBefore53(card.Version()) || card.Version() != t.b.Firmware {
+	if !needsSetupObjectStaging(card.Version()) || card.Version() != t.b.Firmware {
 		return errors.New(setupMsgGenerationGapFirmwareRequired)
 	}
 	ambiguous, err := t.checkKeys(card)

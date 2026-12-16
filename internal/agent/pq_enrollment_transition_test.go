@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -247,5 +248,133 @@ func TestUpstreamConfiglessUpgrade(t *testing.T) {
 		if len(got) != 3 || got[0] != upstreamLegacySlot || got[1].Slot != piv.SlotSignature || got[2].Slot != piv.SlotKeyManagement || got[2].Name != "pq" {
 			t.Fatalf("firmware 6 upgrade: %+v", got)
 		}
+	}
+}
+
+func TestUpstreamConfiglessUpgradeLostManifest(t *testing.T) {
+	enrollmentTestEnv(t)
+	token := upstreamTestToken(t, piv.Version{Major: 5, Minor: 4, Patch: 2})
+	configless := parsedConfig{Slots: defaultSlotConfig()}
+	want := []slotConfig{upstreamLegacySlot, {Slot: piv.SlotSignature, Name: "pq", Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384}}
+	slots := upstreamTestSelect(t, token, configless)
+	if !slices.Equal(slots, want) {
+		t.Fatalf("initial upgrade selected %+v", slots)
+	}
+	state, plan, err := recoveryTestPlan(t, token, slots)
+	mustSetup(t, err)
+	token.failPublication, token.loseManifest = true, true
+	if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
+		t.Fatal("publication was not interrupted")
+	}
+	if _, present := token.objects[cardManifestObject]; present {
+		t.Fatal("manifest survived interrupted publication")
+	}
+	owned, err := ownsCardPQSeed(token, piv.SlotSignature)
+	if err != nil || !owned {
+		t.Fatalf("missing owned signature seed: %v", err)
+	}
+	seed := bytes.Clone(token.objects[cardPQDataTag(0x9c)])
+	iris := bytes.Clone(token.objects[cardPQIrisObject])
+
+	// Add a second valid, independently bound seed under the same Iris key.
+	records, seeds := hybridTestRecords(t)
+	extra := records[2]
+	extra.Slot = 0x95
+	extraSlot := reconcileRetired(t, 0x95)
+	pub, err := extra.publicKey()
+	mustSetup(t, err)
+	classical, err := pqPublicClassical(pub)
+	mustSetup(t, err)
+	token.infos[extraSlot] = reconcileInfo(classical, piv.AlgorithmEC384)
+	token.certs[extraSlot], err = hybridCertificate(extra)
+	mustSetup(t, err)
+	key, err := readCardPQKey(token)
+	mustSetup(t, err)
+	err = writeCardPQRecord(token, nil, key, extra, seeds[2], nil, true, false, nil)
+	clear(key)
+	mustSetup(t, err)
+	owned, err = ownsCardPQSeed(token, extraSlot)
+	if err != nil || !owned {
+		t.Fatalf("missing extra owned seed: %v", err)
+	}
+	token.failPublication, token.verified, token.writes = false, false, nil
+	generations, certMutations := token.generations, token.certMutations
+	_, err = selectSetupForToken(token, configless, func(slot piv.Slot) (bool, error) {
+		_, ok := token.infos[slot]
+		return ok, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), setupMsgUntrackedPQSeeds) {
+		t.Fatalf("ambiguous owned seeds were not rejected: %v", err)
+	}
+	if len(token.writes) != 0 || token.generations != generations || token.certMutations != certMutations {
+		t.Fatal("refused recovery modified the card")
+	}
+
+	delete(token.objects, cardPQDataTag(0x95))
+	delete(token.infos, extraSlot)
+	delete(token.certs, extraSlot)
+	slots = upstreamTestSelect(t, token, configless)
+	if !slices.Equal(slots, want) {
+		t.Fatalf("resume selected %+v", slots)
+	}
+	state, plan, err = recoveryTestPlan(t, token, slots)
+	mustSetup(t, err)
+	_, err = recoveryTestApply(t, token, state, plan, false)
+	mustSetup(t, err)
+	if token.generations != generations || token.certMutations != certMutations || !slices.Equal(token.writes, []uint32{cardManifestObject}) {
+		t.Fatalf("recovery changed keys or certificates, or wrote unexpected objects: %x", token.writes)
+	}
+	if !bytes.Equal(seed, token.objects[cardPQDataTag(0x9c)]) || !bytes.Equal(iris, token.objects[cardPQIrisObject]) {
+		t.Fatal("recovery changed the seed or Iris key")
+	}
+	token.verified = false
+	pins, err := readEnrollmentPins(token, token.serial)
+	mustSetup(t, err)
+	recovered, err := pins.configs()
+	if err != nil || pins.Pending || !slices.Equal(recovered, want) {
+		t.Fatalf("recovered enrollment: %+v, %v", recovered, err)
+	}
+}
+
+func TestUpstreamUpgradeResumeUsesOwnedSlotBeforeVacancy(t *testing.T) {
+	enrollmentTestEnv(t)
+	token := upstreamTestToken(t, piv.Version{Major: 5, Minor: 4, Patch: 2})
+	occupiedKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mustSetup(t, err)
+	token.infos[piv.SlotSignature] = reconcileInfo(occupiedKey.Public(), piv.AlgorithmEC256)
+	configless := parsedConfig{Slots: defaultSlotConfig()}
+	want := []slotConfig{upstreamLegacySlot, {Slot: piv.SlotKeyManagement, Name: "pq", Purpose: PurposeSignature, Provider: "split", SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384}}
+	slots := upstreamTestSelect(t, token, configless)
+	if !slices.Equal(slots, want) {
+		t.Fatalf("initial upgrade selected %+v", slots)
+	}
+	state, plan, err := recoveryTestPlan(t, token, slots)
+	mustSetup(t, err)
+	token.failPublication = true
+	if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
+		t.Fatal("publication was not interrupted")
+	}
+	token.failPublication, token.verified, token.writes = false, false, nil
+	delete(token.infos, piv.SlotSignature)
+	delete(token.certs, piv.SlotSignature)
+
+	// Both pending and lost-manifest retries must find the seed in 9d,
+	// even though the earlier candidate 9c is now vacant.
+	if slots = upstreamTestSelect(t, token, configless); !slices.Equal(slots, want) {
+		t.Fatalf("pending resume selected %+v", slots)
+	}
+	delete(token.objects, cardManifestObject)
+	if slots = upstreamTestSelect(t, token, configless); !slices.Equal(slots, want) {
+		t.Fatalf("lost-manifest resume selected %+v", slots)
+	}
+	seed := bytes.Clone(token.objects[cardPQDataTag(0x9d)])
+	generations, certMutations := token.generations, token.certMutations
+	state, plan, err = recoveryTestPlan(t, token, slots)
+	mustSetup(t, err)
+	_, err = recoveryTestApply(t, token, state, plan, false)
+	mustSetup(t, err)
+	if token.generations != generations || token.certMutations != certMutations ||
+		!bytes.Equal(seed, token.objects[cardPQDataTag(0x9d)]) {
+		t.Fatal("recovery changed the existing hybrid key")
 	}
 }

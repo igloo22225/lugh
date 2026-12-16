@@ -153,7 +153,7 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		return nil, err
 	}
 	r.enrollment = len(root)
-	if firmwareBefore53(v) {
+	if needsSetupObjectStaging(v) {
 		order, err := read(setupOrderObject)
 		if err != nil {
 			return nil, err

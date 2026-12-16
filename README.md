@@ -67,6 +67,8 @@ Everything the agent needs is stored on the YubiKey, so to use it on another mac
 
 Software hybrids are implemented in accordance with the [C2SP piv-hybrid specification](https://github.com/C2SP/C2SP/pull/402). 
 
+If setup reports PQ seeds without enrollment metadata (or missing public enrollment metadata), replug the YubiKey if needed and rerun `lugh -setup` with the same complete configuration (including the same `-config` file, if used). Setup can republish the layout once it verifies the existing hybrid certificates and seeds. It will not generate keys or change credentials to recover a missing layout. After setup succeeds, run `lugh -dump` to check the identities. Do not reset PIV to recover a missing layout.
+
 ### Hardware mode (beta keys)
 
 Follow the [hardware build instructions](#building-from-source). This build keeps the post-quantum key on the YubiKey, so signing/key exchange operations take place on the yubikey itself and key material is not exposed to the host. Because PQ support is dependent on Yubikey firmware and such yubikeys are not generally available at the moment, hardware PQ functionality is only enabled in the hardware build. 
@@ -85,11 +87,11 @@ If your YubiKey was set up by the original yubikey-agent, the agent keeps servin
 
 ### Firmware support
 
-Lugh has been tested with Yubikeys on a variety of firmware versions (5.2.4, 5.4.3 FIPS, 5.7.4, 5.7.4 FIPS, and the PQ beta). Each sub-version has brought fairly substancial change.
+Lugh has been tested with Yubikeys on a variety of firmware versions (5.2.4, 5.4.2 FIPS, 5.4.3 FIPS, 5.7.4, 5.7.4 FIPS, and the PQ beta). Each sub-version has brought fairly substancial change.
 Some firmware versions may still be incompatible. Some functionality (ex. embedding the PQ keys) doesn't play well with older firmware; some creative workarounds have been required.
 If you experience odd behaivor, it is critical that you include your firmware version in whatever bug report you file. 
 
-You can acquire your current Yubikey firmware version via `ykman info`. If you've got a spare yubikey on the firmware revision that is showing the error, provide output from debug_and_test_yubikey_functionality.sh. 
+Run `ykman info` to check your firmware version and see [PIV setup on older firmware](#piv-setup-on-older-firmware) below. If you've got a spare YubiKey on the affected firmware, provide output from `debug_and_test_yubikey_functionality.sh`. **Use only a disposable test key: the script resets PIV.**
 
 ### Coexisting with other `ssh-agent`s
 
@@ -281,11 +283,13 @@ Compared to yubikey-agent, Lugh:
 
 While it has more features, it's also considerably more code. Unfortunately, some of this is an inevitible consequence of software-hardware hybrid keys, or indeed PQ keys in general. 
 
-#### PIV enrollment on firmware before 5.3
+#### PIV setup on older firmware
 
-On the tested YubiKey 5.2.4, updating or removing a different PIV object after adding an object larger than 2805 bytes causes the Yubikey to crash. To work around the issue, when a user's requested change would run into the issue, we temporarily copy all 2805+ byte objects off, remove them from the yubikey, then re-add them all. To avoid loss of key material in the event of a crash (either of the yubikey or in the agent), all seeds are saved locally to `~/.ssh/lugh-piv-objects-<serial>` before removal begins.
+On tested YubiKey firmware 5.2.4 and 5.4.2, updating an older PIV object after writing a large (>2,805-byte) certificate can erase the updated object; this was not observed on tested 5.4.3. Lugh conservatively stages setup on firmware before **5.4.3** by temporarily removing large objects, applying small updates, restoring the large objects, and writing the enrollment record last. Initial normalization of unknown allocation order can itself trigger the defect, so setup saves a recovery file (`~/.ssh/lugh-piv-objects-<serial>`) and reconnects or resumes as needed.
 
-Setup owns cleanup and recovery on affected firmware. Initial normalization of unknown allocation order can still trigger the defect: setup tries a short in-process reconnect when draining oversized objects, but cannot handle every failure mode (such as a wedged reader). If setup crashes or fails, replug the YubiKey if needed and simply rerun `lugh -setup` with the same YubiKey on the same computer to resume manually, retaining the recovery file until completion. See [PIV object relocation and recovery](docs/piv-object-relocation.md) for the evidence, foreign-PIV inventory question, shared sealing-key safeguards, and qualification limits.
+If setup stops, keep any recovery file, replug the YubiKey if needed and rerun `lugh -setup` on the same computer with the same configuration. **Do not reset PIV.** See [setup and recovery](docs/piv-setup-and-recovery.md#recovery).
+
+*(Note: firmware 4.3 through 5.2.x also lacks `GET METADATA`, so Lugh verifies slot attestation for managed keys on those devices; firmware 5.3–5.4.2 supports `GET METADATA` directly and still uses the pre-5.4.3 write staging above.)*
 
 ### Disclaimer
 

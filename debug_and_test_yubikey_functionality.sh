@@ -612,7 +612,7 @@ final_state='PIV reset completed; no test identities yet'
 pass 'selected PIV reset'
 reset_status=OK
 printf 'Setup will prompt for your new PIN. No PIN is supplied by this script.\n'
-printf 'For pre-5.3 inventory questions, this freshly reset PIV contains only test objects: No is appropriate.\n'
+printf 'For pre-5.4.3 inventory questions, this freshly reset PIV contains only test objects: No is appropriate.\n'
 printf 'Never automatically approve oversized-Iris export; review any such prompt independently.\n'
 
 if [[ $profile == native ]]; then

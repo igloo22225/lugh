@@ -349,7 +349,11 @@ const (
 	setupMsgGenerateKeyFailed          = "Could not generate the requested key in PIV slot %s: %v. Setup stopped without switching algorithms."
 
 	setupMsgReadSerial               = "reading YubiKey serial: %w"
-	setupMsgUntrackedPQSeeds         = "the YubiKey has sealed PQ seeds without enrollment metadata; refusing to replace its keys"
+	setupMsgUntrackedPQSeeds         = "the YubiKey has PQ seeds without enrollment metadata; rerun -setup with the original complete configuration. Recovery will not generate or replace keys"
+	setupMsgUntrackedPQSeedsSlot     = "slot %02x: %s"
+	setupMsgRecoveryRefusedSlot      = "slot %s (%s): %s"
+	setupMsgRecoveryRefusedLayout    = "%s: %s"
+	setupMsgRecoveringManifest       = "Recovering missing public enrollment metadata; existing keys and credentials will not be changed."
 	setupMsgKEMConfigurationRequired = "generating KEM for %s requires the original or an explicit YAML configuration"
 	setupMsgAlreadyComplete          = "✅ Setup is already complete; no keys or enrollment metadata changed."
 	setupMsgExistingDevice           = "Existing device configuration detected."
@@ -437,11 +441,13 @@ const (
 	setupMsgPolicyMismatchReason              = "the PIN or touch policy does not match the requested setup"
 	setupMsgPairedReplacementReason           = "the paired PQ slot is being replaced; both halves will be regenerated"
 	setupMsgC2SPHybridData                    = "slot %s has C2SP hybrid data; refusing to replace the key"
+	setupMsgC2SPForeignEntries                = "slot %s has bound C2SP data from another application; refusing to replace the key"
 
 	setupMsgParsePQData                    = "parsing PQ data for slot %02x: %w"
 	setupMsgInterruptedPQReplacement       = "interrupted replacement of pinned PQ record %02x cannot be resumed safely"
 	setupMsgInterruptedIdentityReplacement = "interrupted replacement of pinned identity %s cannot be resumed safely"
 	setupMsgInterruptedExternalHybrid      = "interrupted external hybrid replacement in slot %02x; select the slot with its hybrid configuration to retry"
+	setupMsgInterruptedPendingCert         = "interrupted replacement in slot %02x; rerun setup with the original configuration naming slot %02x"
 	setupMsgUnownedC2SPHybridData          = "slot %02x has unowned C2SP hybrid data; refusing to replace the key"
 	setupMsgUnselectedPendingSeed          = "pending enrollment has an unselected PQ seed in slot %02x; retry with the original YAML configuration"
 	setupMsgInterruptedHybrid              = "slot %02x has an interrupted hybrid; retry with its hybrid configuration"
@@ -462,7 +468,7 @@ const (
 
 	setupMsgInventoryIncomplete               = "%s writable PIV object inventory incomplete: %w"
 	setupMsgInvalidInventoryScope             = "invalid inventory scope"
-	setupMsgStagingFirmwareOnly               = "object staging is only for firmware before 5.3"
+	setupMsgStagingFirmwareOnly               = "object staging is only for affected YubiKey firmware (before 5.4.3)"
 	setupMsgUnresolvedRecoveryExists          = "an unresolved setup recovery file already exists; rerun -setup"
 	setupMsgForeignAllocationOrderBeforeStage = "foreign allocation-order object; refusing setup before staging or key generation"
 	setupMsgFullInventoryDeclined             = "full PIV inventory declined; card objects unchanged"
@@ -472,6 +478,7 @@ const (
 	setupMsgIrisBackupDeclined                = "Iris backup declined; no objects exported or staged"
 	setupMsgOversizedDeviceAttestation        = "oversized device attestation certificate cannot be staged while verifying hardware key transitions"
 	setupMsgCannotVerifyHardwareKey           = "cannot independently verify existing hardware key %02x on this firmware (imported keys have no slot attestation); refusing staging"
+	setupMsgStagingDefaultCredentialsPopulated = "refusing to initialize default PIV credentials on affected firmware before staging because existing protected metadata or oversized PIV objects are present"
 
 	setupMsgRecoveryFilePermissions  = "recovery file %s must be a regular file with mode 0600"
 	setupMsgInvalidRecoveryFile      = "invalid setup recovery file: %w"
@@ -669,6 +676,7 @@ const (
 	enrollmentCheckAuthenticationFailed    = "checking authentication slot: %w"
 	enrollmentCheckPQDataFailed            = "checking on-card PQ data: %w"
 	enrollmentSeedWithoutMetadata          = "on-card PQ seed has no enrollment metadata; refusing to infer a layout"
+	enrollmentSeedWithoutMetadataRetry     = "%w; rerun -setup with the original complete configuration"
 	enrollmentNativeSigningNeedsLayout     = "native ML-DSA requires a current on-card enrollment"
 	enrollmentCheckLayoutFailed            = "checking existing token layout: %w"
 	enrollmentPossibleSplitWithoutMetadata = "token has a possible split enrollment without on-card public metadata"
@@ -681,6 +689,8 @@ const (
 	enrollmentCheckFreshSlotFailed         = "checking slot %s before fresh setup: %w"
 	enrollmentFreshSlotOccupied            = "slot %s is occupied; use explicit slot configuration instead of fresh inference"
 	enrollmentNoFreePQSlot                 = "no free slot for a post-quantum key next to the existing Authentication key"
+
+	enrollmentPendingNeedsConfig          = "incomplete enrollment provisioning in progress; rerun lugh -setup with your original -config (or, for a configless setup, pass a -config naming the interrupted slot)"
 )
 
 // Hardware provider and signers.

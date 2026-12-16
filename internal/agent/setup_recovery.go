@@ -5,15 +5,18 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"github.com/igloo22225/lugh/internal/pqwire"
 )
 
-// Read the binding before parsing a new slot's entries, since stale data is
-// ignored even when its entries are malformed.
+
+// Ignore stale data before parsing its entries, except for tracked records and
+// missing manifests on staging firmware. Interrupted staging can leave an
+// owned seed without its original binding.
 func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation, slot byte) (*cardPQObject, error) {
-	if setupPQRecord(s.store, slot) != nil {
+	if setupPQRecord(s.store, slot) != nil || (s.pins == nil && needsSetupObjectStaging(yk.Version())) {
 		return readCardPQObject(card, slot)
 	}
 	data, err := card.ReadObject(cardPQDataTag(slot))
@@ -64,8 +67,7 @@ func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState
 	return obj, nil
 }
 
-// Inventory owned seeds before authorization. Without a manifest, only
-// republishing a single existing hybrid identity is safe.
+
 func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupReconciliation) error {
 	if s.pins != nil && !s.pins.Pending {
 		return nil
@@ -75,27 +77,41 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 		return errCardPQObjectReadRequired
 	}
 	if s.pins == nil {
-		for _, slot := range pivIdentitySlots() {
-			obj, err := readPendingSetupPQObject(yk, card, s, plan, byte(slot.Key))
-			if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			owned := obj.ownsHybrid()
-			clearCardPQObject(obj)
-			if !owned {
-				continue
-			}
-			if len(plan.changes) != 1 || plan.changes[0].adopt == nil ||
-				plan.changes[0].adopt.Slot != byte(slot.Key) {
-				return errors.New(setupMsgUntrackedPQSeeds)
-			}
-			plan.recoveringManifest = true
-		}
-		return nil
+		return prepareLostManifestRecovery(yk, card, s, plan)
 	}
+	return preparePendingReplacementRecovery(yk, card, s, plan)
+}
+
+// With no manifest, all owned seeds must belong to completed identities in
+// the requested layout before the manifest can be reconstructed.
+func prepareLostManifestRecovery(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation) error {
+	for _, slot := range pivIdentitySlots() {
+		obj, err := readPendingSetupPQObject(yk, card, s, plan, byte(slot.Key))
+		if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		owned := obj.ownsHybrid()
+		clearCardPQObject(obj)
+		if !owned {
+			continue
+		}
+		if !slices.ContainsFunc(plan.changes, func(c setupChange) bool {
+			return c.adopt != nil && c.adopt.Slot == byte(slot.Key)
+		}) {
+			return fmt.Errorf(setupMsgUntrackedPQSeedsSlot, slot.Key, setupMsgUntrackedPQSeeds)
+		}
+		plan.recoveringManifest = true
+	}
+	if plan.recoveringManifest {
+		return checkManifestRecoveryPlan(*plan)
+	}
+	return nil
+}
+
+func preparePendingReplacementRecovery(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation) error {
 	for slot := range plan.dropPQ {
 		if setupPQRecord(s.store, slot) != nil {
 			return fmt.Errorf(setupMsgInterruptedPQReplacement, slot)
@@ -172,6 +188,34 @@ func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupRecon
 	return nil
 }
 
+func checkManifestRecoveryPlan(plan setupReconciliation) error {
+	kept := 0
+	for _, c := range plan.changes {
+		var action string
+		switch {
+		case c.replace:
+			action = "would replace key"
+		case c.generate:
+			action = "would generate key"
+		case c.newPQ:
+			action = "would add PQ key"
+		}
+		if action != "" {
+			return fmt.Errorf(setupMsgRecoveryRefusedSlot, slotDisplayName(c.slot.slotConfig), action, setupMsgUntrackedPQSeeds)
+		}
+		if !c.skip {
+			kept++
+		}
+	}
+	if len(plan.dropPQ) != 0 {
+		return fmt.Errorf(setupMsgRecoveryRefusedLayout, "would remove PQ keys", setupMsgUntrackedPQSeeds)
+	}
+	if kept != len(plan.slots) {
+		return fmt.Errorf(setupMsgRecoveryRefusedLayout, "layout includes identities not selected for recovery", setupMsgUntrackedPQSeeds)
+	}
+	return nil
+}
+
 // Check the original binding and name before reconstructing the identity.
 // A sealed entry also requires its original Iris key.
 func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation, key []byte, previous map[byte]*pqRecord) (*pqIndex, error) {
@@ -185,7 +229,9 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		if index, ok := plan.recoverPQ[slot]; !ok || index != i {
 			continue
 		}
-		obj, err := readCardPQObjectBound(card, slot, cardSlotBinding(plan.cardSlots, slot), true)
+		public := plan.cardSlots[uint32(slot)].info.PublicKey
+		binding := cardSlotBinding(plan.cardSlots, slot)
+		obj, err := readCardPQObjectBound(card, slot, binding, true)
 		if err != nil {
 			return nil, err
 		}
@@ -197,7 +243,9 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 			return nil, fmt.Errorf(setupMsgPendingSeedNotOwned, slot)
 		}
 		sealed := cardSlotSealed(plan.cardSlots, slot)
-		if (obj.entries[obj.hybrid].entryType == cardPQEntrySealed) != sealed {
+		entryType := obj.entries[obj.hybrid].entryType
+		if (entryType != cardPQEntryPlain && entryType != cardPQEntrySealed) ||
+			(entryType == cardPQEntrySealed) != sealed {
 			return nil, fmt.Errorf(setupMsgPendingHybridPolicyMismatch, slot)
 		}
 		cert, err := yk.Certificate(change.slot.Slot)
@@ -210,7 +258,6 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		}
 		// The authenticated entry tells us its suite. P-384 alone does not
 		// distinguish an ML-DSA signing seed from an ML-KEM agreement seed.
-		public := plan.cardSlots[uint32(slot)].info.PublicKey
 		stored := slotConfig{Slot: change.slot.Slot, Provider: "split"}
 		switch {
 		case oid.Equal(hybridMLDSA44OID):
@@ -253,7 +300,7 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 			continue
 		}
 		if plan.dropPQ[slot] {
-			if err := preflightHybridPQRecord(card, slot, record, cardSlotBinding(plan.cardSlots, slot)); err != nil {
+			if err := preflightHybridPQRecord(card, slot, record, binding); err != nil {
 				return nil, fmt.Errorf(setupMsgCheckSlotReplacement, slot, err)
 			}
 			previous[slot] = record

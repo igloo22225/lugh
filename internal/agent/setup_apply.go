@@ -95,7 +95,9 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		return err
 	}
 	printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
-	if !cfg.ExplicitSlots && s.pins == nil && len(slots) > 1 && slots[0].slotConfig == upstreamLegacySlot {
+	if plan.recoveringManifest {
+		fmt.Println(setupMsgRecoveringManifest)
+	} else if !cfg.ExplicitSlots && s.pins == nil && len(slots) > 1 && slots[0].slotConfig == upstreamLegacySlot {
 		if err := confirmUpstreamUpgrade(); err != nil {
 			return err
 		}
@@ -135,7 +137,12 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	}
 	plan.confirmPendingRekey = pendingRekeyConfirmation(os.Stdout, confirmSetupReplacement)
 	var index *pqIndex
-	if firmwareBefore53(version) {
+	if needsSetupObjectStaging(version) && !plan.recoveringManifest {
+		if (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
+			if err := checkStagingDefaultCredentials(yk.YubiKey); err != nil {
+				return err
+			}
+		}
 		// Credential initialization precedes the recoverable object phase.
 		mgmt := authorize()
 		if err := yk.verifyPIN(); err != nil {

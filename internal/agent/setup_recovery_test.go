@@ -12,6 +12,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -26,15 +28,18 @@ import (
 type recoveryTestToken struct {
 	setupObjectTestToken
 	verified        bool
+	loseManifest    bool
 	serialAfterPIN  bool
 	failPublication bool
 	failCertificate bool
 	failDelete      bool
 	failGeneration  bool
 	failPQWrite     bool
+	certMutations   int
 	failPQSlot      byte
 	writes          []uint32
 	generations     int
+	authorizations  int
 }
 
 func (*recoveryTestToken) AttestationCertificate() (*x509.Certificate, error) {
@@ -62,12 +67,16 @@ func (c *recoveryTestToken) WriteObject(key []byte, tag uint32, data []byte) err
 		return errors.New("PQ write interrupted")
 	}
 	if c.failPublication && tag == cardManifestObject && data[len(cardManifestMagic)+4]&cardManifestPending == 0 {
+		if c.loseManifest {
+			delete(c.objects, tag)
+		}
 		return cardStoreTestStatus(0x6700)
 	}
 	return c.setupObjectTestToken.WriteObject(key, tag, data)
 }
 
 func (c *recoveryTestToken) SetCertificate(key []byte, slot piv.Slot, cert *x509.Certificate) error {
+	c.certMutations++
 	if c.failCertificate {
 		return errors.New("certificate write interrupted")
 	}
@@ -75,11 +84,39 @@ func (c *recoveryTestToken) SetCertificate(key []byte, slot piv.Slot, cert *x509
 }
 
 func (c *recoveryTestToken) DeleteCertificate(key []byte, slot piv.Slot) error {
+	c.certMutations++
 	if c.failDelete {
 		return errors.New("certificate removal interrupted")
 	}
 	return c.setupObjectTestToken.DeleteCertificate(key, slot)
 }
+
+type pre53RecoveryTestToken struct {
+	*recoveryTestToken
+	deviceCert, slotCert *x509.Certificate
+	clearedPIN           bool
+}
+
+func (c *pre53RecoveryTestToken) Attest(slot piv.Slot) (*x509.Certificate, error) {
+	if c.verified {
+		c.clearedPIN = true
+	}
+	c.verified = false
+	if slot != piv.SlotAuthentication || c.slotCert == nil {
+		return nil, piv.ErrNotFound
+	}
+	return c.slotCert, nil
+}
+
+func (c *pre53RecoveryTestToken) AttestationCertificate() (*x509.Certificate, error) {
+	return c.deviceCert, nil
+}
+
+func (*pre53RecoveryTestToken) PrivateKey(piv.Slot, crypto.PublicKey, piv.KeyAuth) (crypto.PrivateKey, error) {
+	return nil, errors.New("unexpected private key request")
+}
+func (*pre53RecoveryTestToken) Retries() (int, error) { return 3, nil }
+func (*pre53RecoveryTestToken) Close() error          { return nil }
 
 func newRecoveryTestToken() *recoveryTestToken {
 	return &recoveryTestToken{setupObjectTestToken: setupObjectTestToken{
@@ -114,6 +151,7 @@ func recoveryTestPlan(t *testing.T, token *recoveryTestToken, slots []slotConfig
 func recoveryTestApply(t *testing.T, token *recoveryTestToken, state setupState, plan setupReconciliation, allowGeneration bool) (*pqIndex, error) {
 	t.Helper()
 	return applySetupReconciliation(token, state, plan, func() []byte {
+		token.authorizations++
 		token.verified = true
 		return make([]byte, 24)
 	}, func(sc setupSlot) crypto.PublicKey {
@@ -176,6 +214,107 @@ func interruptBeforeRecoveryTestGeneration(t *testing.T, token *recoveryTestToke
 		}
 	}()
 	_, _ = recoveryTestApply(t, token, state, plan, true)
+}
+
+func TestPendingConfiglessSelection(t *testing.T) {
+	token := newRecoveryTestToken()
+	marker := &enrollmentPins{Version: 1, Serial: token.serial, Pending: true}
+	mustSetup(t, writeEnrollmentPins(token, nil, marker, false))
+	occupied := func(slot piv.Slot) (bool, error) { _, ok := token.infos[slot]; return ok, nil }
+	slots, err := selectSetupForToken(token, parsedConfig{}, occupied)
+	if err != nil || !slices.Equal(slots, freshSigningSlots(token.version)) {
+		t.Fatalf("vacant pending setup did not resume fresh signing: %+v, %v", slots, err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mustSetup(t, err)
+	token.infos[piv.SlotAuthentication] = reconcileInfo(key.Public(), piv.AlgorithmEC256)
+	token.certs = map[piv.Slot]*x509.Certificate{piv.SlotAuthentication: {PublicKey: key.Public(), Issuer: pkix.Name{Organization: []string{"yubikey-agent"}}}}
+	if _, err := selectSetupForToken(token, parsedConfig{}, occupied); err == nil || !strings.Contains(err.Error(), enrollmentPendingNeedsConfig) {
+		t.Fatalf("pending setup was inferred as an upstream upgrade: %v", err)
+	}
+}
+
+type stagingCredentialTestCard struct {
+	objects  map[uint32][]byte
+	pin      string
+	verified bool
+	verifyN  int
+}
+
+func (c *stagingCredentialTestCard) ReadObject(tag uint32) ([]byte, error) {
+	if slices.Contains(stagingPINProtectedTags, tag) && !c.verified {
+		return nil, cardStoreTestStatus(0x6982)
+	}
+	data, ok := c.objects[tag]
+	if !ok {
+		return nil, piv.ErrNotFound
+	}
+	return bytes.Clone(data), nil
+}
+
+func (c *stagingCredentialTestCard) VerifyPIN(pin string) error {
+	c.verifyN++
+	if pin != c.pin {
+		return piv.AuthErr{Retries: 2}
+	}
+	c.verified = true
+	return nil
+}
+
+func TestStagingDefaultCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		objects    map[uint32][]byte
+		pin        string
+		wantErr    bool
+		wantVerify int
+	}{
+		{"fresh with PIN-gated empty objects", nil, piv.DefaultPIN, false, 1},
+		{"stored credentials", map[uint32][]byte{0x5fc109: {1}}, piv.DefaultPIN, true, 1},
+		{"oversized public object", map[uint32][]byte{0x5fc106: make([]byte, setupLargeObject+1)}, piv.DefaultPIN, true, 0},
+		{"oversized protected object", map[uint32][]byte{0x5fc108: make([]byte, setupLargeObject+1)}, piv.DefaultPIN, true, 1},
+		{"non-default PIN", nil, "654321", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &stagingCredentialTestCard{objects: tc.objects, pin: tc.pin}
+			err := checkStagingDefaultCredentials(card)
+			if card.verifyN != tc.wantVerify ||
+				tc.wantErr && (err == nil || err.Error() != setupMsgStagingDefaultCredentialsPopulated) ||
+				!tc.wantErr && err != nil {
+				t.Fatalf("credential check = %v (verify=%d), wantErr=%t verify=%d", err, card.verifyN, tc.wantErr, tc.wantVerify)
+			}
+		})
+	}
+}
+
+func TestPendingSplitRecoveryRejectsPresentCertificate(t *testing.T) {
+	token := newRecoveryTestToken()
+	slots := defaultSplitSigningSlots()
+	state, plan, err := recoveryTestPlan(t, token, slots)
+	mustSetup(t, err)
+	token.failCertificate = true
+	if _, err := recoveryTestApply(t, token, state, plan, true); err == nil {
+		t.Fatal("expected interrupted certificate write")
+	}
+	token.failCertificate, token.verified = false, false
+	state, plan, err = recoveryTestPlan(t, token, slots)
+	mustSetup(t, err)
+	slot := byte(slots[0].Slot.Key)
+	// A pending split rekey can both recover and discard an old seed.
+	plan.dropPQ[slot] = true
+	cert := &x509.Certificate{PublicKey: token.infos[slots[0].Slot].PublicKey, Raw: []byte("current certificate")}
+	token.certs = map[piv.Slot]*x509.Certificate{slots[0].Slot: cert}
+	plan.changes[0].certificate = cert
+	plan.changes[0].generate, plan.changes[0].replace = true, true
+	if !plan.changes[0].newPQ || plan.changes[0].staleCertificate {
+		t.Fatal("fixture must be a non-stale pending split rekey")
+	}
+	token.writes = nil
+	generations := token.generations
+	_, err = recoveryTestApply(t, token, state, plan, false)
+	if err == nil || err.Error() != fmt.Sprintf(setupMsgPendingCertificateNotEmpty, slot) || len(token.writes) != 0 || token.generations != generations {
+		t.Fatalf("pending split recovery accepted a present certificate: %v", err)
+	}
 }
 
 func TestResumePendingPublicationPreservesSeedsAndPublicIDs(t *testing.T) {
@@ -343,6 +482,222 @@ func TestResumePendingPublicationPreservesSeedsAndPublicIDs(t *testing.T) {
 				t.Fatalf("recovery wrote local metadata: %v, %v", entries, err)
 			}
 		})
+	}
+}
+
+func missingManifestFixture(t *testing.T) (*recoveryTestToken, []slotConfig, *enrollmentPins) {
+	t.Helper()
+	card := newRecoveryTestToken()
+	card.version = piv.Version{Major: 5, Minor: 4, Patch: 2}
+	cfg := loadPlacementConfig(t, `identities:
+  - {name: cloudflare.sock,     algorithm: ssh-classical,    piv-slot: "9a"}
+  - {name: jdc.sock,            algorithm: ssh-classical,    piv-slot: "9c"}
+  - {name: other.sock,          algorithm: ecdh-classical,   piv-slot: "9d"}
+  - {name: cloudflare-pq.sock,  algorithm: ssh-mldsa87-p384, piv-slot: "95"}
+  - {name: jdc-pq.sock,         algorithm: ssh-mldsa87-p384, piv-slot: "94"}
+  - {name: cloudflare-kem.sock, algorithm: mlkem768p384,     piv-slot: "93"}
+  - {name: jdc-kem.sock,        algorithm: mlkem768p384,     piv-slot: "92"}
+`)
+	slots, err := selectSetupForToken(card, cfg, nil)
+	mustSetup(t, err)
+	card.certs = make(map[piv.Slot]*x509.Certificate)
+	for _, sc := range slots[:2] {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		mustSetup(t, err)
+		card.certs[sc.Slot] = &x509.Certificate{PublicKey: &key.PublicKey}
+		card.infos[sc.Slot] = reconcileInfo(&key.PublicKey, piv.AlgorithmEC256)
+	}
+	state, plan, err := recoveryTestPlan(t, card, slots)
+	mustSetup(t, err)
+	card.failPublication, card.loseManifest = true, true
+	if _, err := recoveryTestApply(t, card, state, plan, true); err == nil {
+		t.Fatal("expected the final manifest update to fail")
+	}
+	card.failPublication, card.verified, card.writes = false, false, nil
+	if _, present := card.objects[cardManifestObject]; present || len(card.objects[cardManifestShardTag(1, 0)]) == 0 {
+		t.Fatal("expected missing root and surviving public shard")
+	}
+	var keys pqIndex
+	for _, sc := range slots[3:] {
+		record, err := readHybridRecord(card, sc.Slot)
+		mustSetup(t, err)
+		keys.Keys = append(keys.Keys, *record)
+	}
+	// The empty legacy KeyManagement slot was skipped in the original setup.
+	want, err := makeEnrollmentPins(card, card.serial, slices.Concat(slots[:2], slots[3:]), &keys)
+	mustSetup(t, err)
+	return card, slots, want
+}
+
+func TestRecoverMissingManifestOnlyPublishesPublicMetadata(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	fixture, original, want := missingManifestFixture(t)
+	if _, err := selectSetupForToken(fixture, parsedConfig{}, nil); !errors.Is(err, errUnpinnedPQSeed) || !strings.Contains(err.Error(), "original complete configuration") {
+		t.Fatalf("missing configuration lost the recovery diagnosis: %v", err)
+	}
+	_, bank0, err := cardManifestEncode(want, 0)
+	mustSetup(t, err)
+	wrongKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	mustSetup(t, err)
+	seedTag := cardPQDataTag(byte(original[3].Slot.Key))
+	obj, err := readCardPQObject(fixture, byte(original[3].Slot.Key))
+	mustSetup(t, err)
+	corruptSeed := bytes.Clone(fixture.objects[seedTag])
+	ciphertext := obj.entries[obj.hybrid].value
+	corruptSeed[bytes.Index(corruptSeed, ciphertext)+len(ciphertext)-1] ^= 1
+	clearCardPQObject(obj)
+	rootOnly := []uint32{cardManifestObject}
+	otherBank := []uint32{cardManifestShardTag(0, 0), cardManifestObject}
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*recoveryTestToken, *[]slotConfig)
+		afterPlan  func(*recoveryTestToken)
+		wantErr    string
+		wantWrites []uint32
+	}{
+		{name: "reuse bank 0 when bank 1 empty", mutate: func(c *recoveryTestToken, _ *[]slotConfig) {
+			delete(c.objects, cardManifestShardTag(1, 0))
+			c.objects[cardManifestShardTag(0, 0)] = bank0[0]
+		}, wantWrites: rootOnly},
+		{name: "use other bank", mutate: func(c *recoveryTestToken, _ *[]slotConfig) {
+			c.objects[cardManifestShardTag(1, 0)] = []byte("different public data")
+		}, wantWrites: otherBank},
+		{name: "both banks occupied", mutate: func(c *recoveryTestToken, _ *[]slotConfig) {
+			c.objects[cardManifestShardTag(1, 0)] = []byte("different public data")
+			c.objects[cardManifestShardTag(0, 0)] = []byte("foreign object")
+		}, wantErr: "neither enrollment public bank"},
+		{name: "incomplete config", mutate: func(_ *recoveryTestToken, slots *[]slotConfig) {
+			*slots = (*slots)[:len(*slots)-1]
+		}, wantErr: setupMsgUntrackedPQSeeds},
+		{name: "omitted authentication key", mutate: func(_ *recoveryTestToken, slots *[]slotConfig) {
+			*slots = (*slots)[1:]
+		}, wantErr: setupMsgUntrackedPQSeeds},
+		{name: "changed policy", mutate: func(_ *recoveryTestToken, slots *[]slotConfig) {
+			(*slots)[3].pinPolicy = piv.PINPolicyNever
+		}, wantErr: setupMsgUntrackedPQSeeds},
+		{name: "wrong hardware key", mutate: func(c *recoveryTestToken, slots *[]slotConfig) {
+			slot := (*slots)[3].Slot
+			info := c.infos[slot]
+			info.PublicKey = wrongKey.Public()
+			c.infos[slot] = info
+		}, wantErr: "does not match the current card key"},
+		{name: "missing Iris", mutate: func(c *recoveryTestToken, _ *[]slotConfig) {
+			delete(c.objects, cardPQIrisObject)
+		}, wantErr: "reading PIN-protected Iris sealing key"},
+		{name: "damaged seed", mutate: func(c *recoveryTestToken, _ *[]slotConfig) {
+			c.objects[seedTag] = corruptSeed
+		}, wantErr: "authenticating PIV hybrid"},
+		{name: "root came back", afterPlan: func(c *recoveryTestToken) {
+			c.objects[cardManifestObject] = []byte("unexpected enrollment object")
+		}, wantErr: "card enrollment already exists"},
+		{name: "stale seed on staging firmware", mutate: func(c *recoveryTestToken, _ *[]slotConfig) {
+			c.objects[cardPQDataTag(0x82)] = c.objects[cardPQDataTag(0x95)]
+		}, wantErr: setupMsgUntrackedPQSeeds},
+		{name: "stale seed on unaffected firmware", mutate: func(c *recoveryTestToken, _ *[]slotConfig) {
+			c.objects[cardPQDataTag(0x82)] = c.objects[cardPQDataTag(0x95)]
+			c.version.Patch = 3
+		}, wantWrites: rootOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := *fixture
+			card.infos, card.certs, card.objects = maps.Clone(fixture.infos), maps.Clone(fixture.certs), maps.Clone(fixture.objects)
+			card.authorizations = 0
+			slots := slices.Clone(original)
+			if tc.mutate != nil {
+				tc.mutate(&card, &slots)
+			}
+			state, plan, err := recoveryTestPlan(t, &card, slots)
+			if err == nil && tc.afterPlan != nil {
+				tc.afterPlan(&card)
+			}
+			objects := make(map[uint32][]byte, len(card.objects))
+			for tag, data := range card.objects {
+				objects[tag] = bytes.Clone(data)
+			}
+			if err == nil {
+				_, err = recoveryTestApply(t, &card, state, plan, false)
+			}
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("recovery error = %v, want %q", err, tc.wantErr)
+			}
+			if !slices.Equal(card.writes, tc.wantWrites) || card.certMutations != fixture.certMutations || card.generations != fixture.generations || card.serialAfterPIN {
+				t.Fatalf("recovery touched more than new public metadata: writes=%x", card.writes)
+			}
+			for tag, data := range objects {
+				if !bytes.Equal(card.objects[tag], data) {
+					t.Fatalf("recovery changed existing object %06x", tag)
+				}
+			}
+			if tc.wantErr == "" {
+				pins, err := readEnrollmentPins(&card, card.serial)
+				mustSetup(t, err)
+				if !cardManifestSamePins(pins, want) {
+					t.Fatal("recovery changed the layout or public identities")
+				}
+			}
+		})
+	}
+}
+
+func TestPre53RecoverMissingManifestBeforeAttestationClearsPIN(t *testing.T) {
+	token := newRecoveryTestToken()
+	sc := slotConfig{Slot: piv.SlotAuthentication, Name: "legacy-pq", Purpose: PurposeSignature,
+		Provider: "split", SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384, touchPolicy: piv.TouchPolicyNever}
+	slots := []slotConfig{sc}
+	original := recoveryTestEnroll(t, token, slots)
+	pins, err := readEnrollmentPins(token, token.serial)
+	mustSetup(t, err)
+	delete(token.objects, cardManifestObject)
+	token.version = piv.Version{Major: 4, Minor: 3, Patch: 7}
+	token.writes = nil
+	generations, certMutations := token.generations, token.certMutations
+	objects := make(map[uint32][]byte, len(token.objects))
+	for tag, data := range token.objects {
+		objects[tag] = bytes.Clone(data)
+	}
+	deviceCert, slotCert := legacyAttestationFixture(t)
+	// The signed fixture has a P-256 key; expose the enrolled P-384 key in
+	// this fake while retaining its signed firmware and policy extensions.
+	attested := *slotCert
+	attested.PublicKey = token.infos[sc.Slot].PublicKey
+	card := &pre53RecoveryTestToken{recoveryTestToken: token, deviceCert: deviceCert, slotCert: &attested}
+	state, err := loadSetupState(card)
+	mustSetup(t, err)
+	selected, err := preflightSetup(card.Version(), slots)
+	mustSetup(t, err)
+	plan, err := planSetupReconciliation(card, state.serial, selected, state.pins, state.store)
+	mustSetup(t, err)
+	mustSetup(t, preparePendingSetupRecovery(card, state, &plan))
+	mustSetup(t, preflightSetupPQRecords(card, state.store, plan, true))
+	if !plan.recoveringManifest {
+		t.Fatal("expected missing-manifest recovery")
+	}
+	authorized := false
+	index, err := applySetupReconciliation(card, state, plan, func() []byte {
+		authorized = true
+		card.verified = true
+		return make([]byte, 24)
+	}, func(sc setupSlot) crypto.PublicKey {
+		t.Fatalf("unexpected PIV key generation for %s", sc.Slot)
+		return nil
+	})
+	mustSetup(t, err)
+	if !authorized || !card.clearedPIN {
+		t.Fatal("recovery did not authorize before attestation cleared the PIN")
+	}
+	if !slices.Equal(token.writes, []uint32{cardManifestObject}) || token.generations != generations ||
+		token.certMutations != certMutations || token.serialAfterPIN || !bytes.Equal(index.Keys[0].Pub, original.Keys[0].Pub) {
+		t.Fatalf("recovery changed more than the manifest: writes=%x", token.writes)
+	}
+	for tag, data := range objects {
+		if !bytes.Equal(token.objects[tag], data) {
+			t.Fatalf("recovery changed existing object %06x", tag)
+		}
+	}
+	got, err := readEnrollmentPins(card, token.serial)
+	mustSetup(t, err)
+	if !cardManifestSamePins(got, pins) {
+		t.Fatal("recovery changed the public enrollment")
 	}
 }
 

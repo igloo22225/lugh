@@ -421,32 +421,35 @@ func possibleNativeSigningLayout(yk runtimeToken) (bool, error) {
 
 // Without a manifest, a seed object must not be silently exposed as a legacy
 // classical identity. Inspect all supported PIV data slots.
-func hasUntrackedCardPQSeed(yk runtimeToken) (bool, error) {
-	oldFirmware := firmwareBefore53(yk.Version())
+func hasStructuralOwnedPQSeed(yk runtimeToken) (bool, error) {
+	card, ok := yk.(pqObjectReader)
+	if !ok {
+		return false, errCardPQObjectReadRequired
+	}
 	for _, slot := range pivIdentitySlots() {
-		if oldFirmware {
-			// Staging can remove the certificate, and generation can invalidate
-			// the old seed binding. Structural ownership still proves that a
-			// missing enrollment is inconsistent; it does NOT make this seed a
-			// usable identity or authorize adopting it during setup.
-			card, ok := yk.(pqObjectReader)
-			if !ok {
-				return false, errCardPQObjectReadRequired
-			}
-			obj, err := readCardPQObject(card, byte(slot.Key))
-			if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
-				continue
-			}
-			if err != nil {
-				return false, err
-			}
-			owned := obj.ownsHybrid()
-			clearCardPQObject(obj)
-			if owned {
-				return true, nil
-			}
+		obj, err := readCardPQObject(card, byte(slot.Key))
+		if errors.Is(err, piv.ErrNotFound) || errors.Is(err, errForeignCardPQObject) {
 			continue
 		}
+		if err != nil {
+			return false, err
+		}
+		owned := obj.ownsHybrid()
+		clearCardPQObject(obj)
+		if owned {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hasUntrackedCardPQSeed(yk runtimeToken) (bool, error) {
+	if needsSetupObjectStaging(yk.Version()) {
+		// Staging can remove certificates or invalidate old bindings. Structural
+		// ownership proves inconsistency, but does not authorize adopting a seed.
+		return hasStructuralOwnedPQSeed(yk)
+	}
+	for _, slot := range pivIdentitySlots() {
 		if owned, err := ownsCardPQSeed(yk, slot); err != nil || owned {
 			return owned, err
 		}
@@ -467,7 +470,7 @@ func ownsCardPQSeed(yk runtimeToken, slot piv.Slot) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if _, canAttest := yk.(attestationSource); firmwareBefore53(yk.Version()) && supportsSlotAttestation(yk.Version()) && canAttest {
+	if _, canAttest := yk.(attestationSource); !supportsKeyInfo(yk) && supportsSlotAttestation(yk.Version()) && canAttest {
 		// Stored certificates may be absent or stale during setup. Only the
 		// attested live key can establish a usable current binding here.
 		serial, err := yk.Serial()
@@ -540,11 +543,6 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 		if err != nil && !errors.Is(err, piv.ErrNotFound) {
 			return nil, err
 		}
-		if pins == nil && firmwareBefore53(yk.Version()) {
-			if err := checkUnpinnedPQState(yk); err != nil {
-				return nil, err
-			}
-		}
 		if len(cfg.AutoPQ) != 0 {
 			slots, err = cfg.resolveAutoPQ(pins, nil, func(sc slotConfig, wire []byte) error {
 				return verifyAutoPQPin(yk, sc, wire)
@@ -553,8 +551,16 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 				return nil, err
 			}
 		}
+		if pins == nil && needsSetupObjectStaging(yk.Version()) {
+			if err := checkUnpinnedPQState(yk); err != nil {
+				return nil, err
+			}
+		}
 		if err := rejectSplitOnNative(yk.Version(), slots); err != nil {
 			return nil, err
+		}
+		if pins == nil && hasSplitSlots(slots) {
+			return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
 		}
 		for _, sc := range cfg.Slots {
 			if !sc.isPaired() || sc.componentOnly() {
@@ -577,9 +583,6 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 			return nil, fmt.Errorf(enrollmentNativePairNotProvisioned, slotDisplayName(sc), sc.pqSuite(), sc.PairedSlot)
 		}
 		if hasSplitSlots(slots) {
-			if pins == nil {
-				return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
-			}
 			if _, err := validatePinnedSplit(yk, serial, slots, pins); err != nil {
 				return nil, err
 			}
@@ -670,6 +673,9 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 		return finish(slots, err)
 	}
 	pins, err := readEnrollmentPinsForSetup(yk, serial, true)
+	if err == nil && pins.Pending && len(pins.ExternalReplacements) != 0 {
+		return nil, errors.New(enrollmentPendingNeedsConfig)
+	}
 	if err == nil && len(pins.NativeReplacements) != 0 {
 		if !hardwarePQCapable(v) {
 			return nil, errHardwareBuildRequired
@@ -714,27 +720,74 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 	}
 	if pins != nil && pins.Pending {
 		if upstreamUpgradeEligible(yk) {
-			return finish(upstreamUpgradeSlots(yk, slotOccupied, true))
+			if slotOccupied != nil {
+				slots, err := ownedUpstreamResumeSlots(yk, slotOccupied)
+				if err != nil {
+					return nil, err
+				}
+				if len(slots) != 0 {
+					return finish(slots, nil)
+				}
+			}
+			return nil, errors.New(enrollmentPendingNeedsConfig)
 		}
-		// A pending marker without saved slots may only infer the normal
-		// signing profile. Recovery rejects other unselected seed objects.
-		return finish(freshSigningSlots(v), nil)
-	}
-	if err := checkUnpinnedPQState(yk); err != nil {
-		if errors.Is(err, errUnpinnedPQSeed) && !hardwarePQCapable(v) {
-			// The setup plan must authenticate and keep this hybrid before republishing.
-			owned, err := ownsCardPQSeed(yk, piv.SlotAuthentication)
+		owned, err := ownsCardPQSeed(yk, piv.SlotAuthentication)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return finish(freshSigningSlots(v), nil)
+		}
+		if slotOccupied != nil {
+			for _, slot := range pivIdentitySlots() {
+				occupied, err := slotOccupied(slot)
+				if err != nil {
+					return nil, err
+				}
+				if occupied {
+					return nil, errors.New(enrollmentPendingNeedsConfig)
+				}
+			}
+			// A pending setup may have left a seed after its key disappeared.
+			owned, err := hasStructuralOwnedPQSeed(yk)
 			if err != nil {
 				return nil, err
 			}
 			if owned {
-				return finish(freshSigningSlots(v), nil)
+				return nil, errors.New(enrollmentPendingNeedsConfig)
 			}
+			return finish(freshSigningSlots(v), nil)
 		}
-		return nil, err
+		return nil, errors.New(enrollmentPendingNeedsConfig)
+	}
+	if stateErr := checkUnpinnedPQState(yk); stateErr != nil {
+		if errors.Is(stateErr, errUnpinnedPQSeed) && !hardwarePQCapable(v) {
+			if upstreamUpgradeEligible(yk) {
+				if slotOccupied != nil {
+					slots, err := ownedUpstreamResumeSlots(yk, slotOccupied)
+					if err != nil {
+						return nil, err
+					}
+					if len(slots) != 0 {
+						return finish(slots, nil)
+					}
+				}
+			} else {
+				// The setup plan must authenticate and keep this hybrid before republishing.
+				owned, err := ownsCardPQSeed(yk, piv.SlotAuthentication)
+				if err != nil {
+					return nil, err
+				}
+				if owned {
+					return finish(freshSigningSlots(v), nil)
+				}
+			}
+			return nil, fmt.Errorf(enrollmentSeedWithoutMetadataRetry, stateErr)
+		}
+		return nil, stateErr
 	}
 	if upstreamUpgradeEligible(yk) {
-		return finish(upstreamUpgradeSlots(yk, slotOccupied, false))
+		return finish(upstreamUpgradeSlots(yk, slotOccupied))
 	}
 	if !supportsEd25519(v) {
 		occupied, err := slotOccupied(piv.SlotAuthentication)
@@ -814,20 +867,60 @@ func upstreamUpgradeAvailable(yk runtimeToken) bool {
 	return errors.Is(err, piv.ErrNotFound) && upstreamUpgradeEligible(yk)
 }
 
-// upstreamUpgradeSlots keeps the upstream key and adds a hybrid named "pq" in
-// vacant slots, standard slots first. When resuming, a slot holding this
-// setup's unpublished seed counts as vacant so the same slot is completed.
-// occupied is injected for tests and wrapped during resume to treat owned seeds as vacant.
-func upstreamUpgradeSlots(yk runtimeToken, occupied func(piv.Slot) (bool, error), resume bool) ([]slotConfig, error) {
-	if resume {
-		used := occupied
-		occupied = func(slot piv.Slot) (bool, error) {
-			if owned, err := ownsCardPQSeed(yk, slot); err != nil || owned {
-				return false, err
+// ownedUpstreamResumeSlots finds an unpublished upstream upgrade before
+// considering vacant slots. Multiple owned seeds cannot be safely guessed.
+func ownedUpstreamResumeSlots(yk runtimeToken, occupied func(piv.Slot) (bool, error)) ([]slotConfig, error) {
+	card, ok := yk.(pqObjectReader)
+	if !ok {
+		return nil, errCardPQObjectReadRequired
+	}
+	candidates := [3]piv.Slot{piv.SlotSignature, piv.SlotKeyManagement, piv.SlotCardAuthentication}
+	var found piv.Slot
+	for i := range 23 {
+		var slot piv.Slot
+		if i < len(candidates) {
+			slot = candidates[i]
+		} else {
+			slot, _ = piv.RetiredKeyManagementSlot(uint32(0x95 - (i - len(candidates))))
+		}
+		// Avoid metadata and attestation calls for slots without a seed object.
+		data, err := card.ReadObject(cardPQDataTag(byte(slot.Key)))
+		clear(data)
+		if errors.Is(err, piv.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf(enrollmentCheckPQDataFailed, err)
+		}
+		owned, err := ownsCardPQSeed(yk, slot)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			if found.Key != 0 {
+				return nil, errors.New(setupMsgUntrackedPQSeeds)
 			}
-			return used(slot)
+			found = slot
 		}
 	}
+	if found.Key == 0 {
+		return nil, nil
+	}
+	// For a native upgrade, the old hybrid slot is the classical component;
+	// it is reusable while other slots retain their real occupancy.
+	used := occupied
+	occupied = func(slot piv.Slot) (bool, error) {
+		if slot == found {
+			return false, nil
+		}
+		return used(slot)
+	}
+	return upstreamUpgradeLayout(yk, found, occupied)
+}
+
+// upstreamUpgradeSlots keeps the upstream key and adds a hybrid named "pq"
+// in a vacant slot, preferring standard slots.
+func upstreamUpgradeSlots(yk runtimeToken, occupied func(piv.Slot) (bool, error)) ([]slotConfig, error) {
 	var reserved [256]bool
 	reserved[piv.SlotAuthentication.Key] = true
 	slot, err := vacantAutoPQSlot(PurposeSignature, &reserved, occupied)
@@ -837,6 +930,10 @@ func upstreamUpgradeSlots(yk runtimeToken, occupied func(piv.Slot) (bool, error)
 	if slot.Key == 0 {
 		return nil, errors.New(enrollmentNoFreePQSlot)
 	}
+	return upstreamUpgradeLayout(yk, slot, occupied)
+}
+
+func upstreamUpgradeLayout(yk runtimeToken, slot piv.Slot, occupied func(piv.Slot) (bool, error)) ([]slotConfig, error) {
 	pq := slotConfig{Slot: slot, Name: "pq", Purpose: PurposeSignature, Provider: "split"}
 	if !supportsEd25519(yk.Version()) {
 		pq.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384

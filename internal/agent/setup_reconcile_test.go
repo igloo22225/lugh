@@ -438,11 +438,20 @@ func TestReconcilePendingAndPrePinsLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	card.infos[piv.SlotAuthentication] = reconcileInfo(key.Public(), piv.AlgorithmEC256)
+	card.version = piv.Version{Major: 5, Minor: 4, Patch: 2}
+	info := reconcileInfo(key.Public(), piv.AlgorithmEC256)
+	card.infos[piv.SlotAuthentication] = info
 	extra := slotConfig{Slot: reconcileRetired(t, 0x83), Name: "extra", Provider: "legacy", Purpose: PurposeSignature}
-	plan, err = planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(extra, piv.AlgorithmEd25519)}, nil, nil)
+	plan, err = planSetupReconciliation(card, card.serial, []setupSlot{reconcileSlot(extra, 0)}, nil, nil)
 	if err != nil || len(plan.slots) != 1 || plan.slots[0] != defaultSlotConfig()[0] || !plan.changes[0].skip {
 		t.Fatalf("pre-pins Authentication identity was not retained: %+v, %v", plan, err)
+	}
+	b, err := newSetupBackup(card.serial, card.version)
+	mustSetup(t, err)
+	mustSetup(t, b.savePlan(setupState{}, plan))
+	saved := b.Keys[piv.SlotAuthentication.Key]
+	if saved == nil || !saved.KnownPolicy || saved.OldPolicy.PINPolicy != info.PINPolicy || saved.OldPolicy.TouchPolicy != info.TouchPolicy {
+		t.Fatal("checkpoint lost the retained Authentication key's policies")
 	}
 }
 
@@ -511,5 +520,63 @@ func TestReconcileLegacyP256CertificatesAndHybridFirmware(t *testing.T) {
 		if _, err := preflightSetup(piv.Version{Major: 4, Minor: 2}, []slotConfig{sc}); err == nil {
 			t.Fatal("old hybrid firmware was accepted")
 		}
+	}
+}
+
+func TestManifestRecoveryRefusalNamesSlotAndReason(t *testing.T) {
+	sc := slotConfig{Slot: piv.SlotSignature, Name: "key", Provider: "legacy", Purpose: PurposeSignature}
+	for _, tc := range []struct {
+		action string
+		change setupChange
+	}{
+		{"would replace key", setupChange{replace: true}},
+		{"would generate key", setupChange{generate: true}},
+		{"would add PQ key", setupChange{newPQ: true}},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			tc.change.slot.slotConfig = sc
+			err := checkManifestRecoveryPlan(setupReconciliation{slots: []slotConfig{sc}, changes: []setupChange{tc.change}})
+			want := fmt.Sprintf(setupMsgRecoveryRefusedSlot, slotDisplayName(sc), tc.action, setupMsgUntrackedPQSeeds)
+			if err == nil || err.Error() != want {
+				t.Fatalf("recovery refusal = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestPendingX25519HybridCertificateUsesDecodedPublicKey(t *testing.T) {
+	card := newRecoveryTestToken()
+	sc := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split"}
+	recoveryTestEnroll(t, card, []slotConfig{sc})
+	cert := card.certs[sc.Slot]
+	if cert == nil || cert.PublicKey != nil {
+		t.Fatal("fixture must have an X25519 certificate without x509 PublicKey")
+	}
+	binding, err := cardKeyBinding(card.infos[sc.Slot].PublicKey)
+	mustSetup(t, err)
+	marker := &enrollmentPins{Version: 1, Serial: card.serial, Pending: true, ExternalReplacements: []externalHybridReplacement{{Slot: byte(sc.Slot.Key)}}}
+	copy(marker.ExternalReplacements[0].Binding[:], binding)
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	mustSetup(t, err)
+	info := card.infos[sc.Slot]
+	info.PublicKey = key.PublicKey()
+	card.infos[sc.Slot] = info
+	selected, err := preflightSetup(card.version, []slotConfig{sc})
+	mustSetup(t, err)
+	plan, err := planSetupReconciliation(card, card.serial, selected, marker, nil)
+	if err != nil || len(plan.changes) != 1 || !plan.changes[0].staleCertificate || !plan.changes[0].generate {
+		t.Fatalf("pending X25519 certificate was not authorized for replacement: %+v, %v", plan.changes, err)
+	}
+}
+
+func TestPendingCertificateReplacementCannotBeOmitted(t *testing.T) {
+	card := newRecoveryTestToken()
+	slot := byte(piv.SlotKeyManagement.Key)
+	marker := &enrollmentPins{Version: 1, Serial: card.serial, Pending: true, ExternalReplacements: []externalHybridReplacement{{Slot: slot, CertificateOnly: true}}}
+	selected, err := preflightSetup(card.version, defaultSplitSigningSlots())
+	mustSetup(t, err)
+	_, err = planSetupReconciliation(card, card.serial, selected, marker, nil)
+	if err == nil || err.Error() != fmt.Sprintf(setupMsgInterruptedPendingCert, slot, slot) {
+		t.Fatalf("omitted pending certificate replacement was accepted: %v", err)
 	}
 }

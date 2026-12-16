@@ -30,3 +30,29 @@ func TestPIVStoragePINFailureStopsBeforeReporting(t *testing.T) {
 		t.Fatalf("failed PIN verification did not stop the scan: attempts=%d, err=%v, output=%q", attempts, err, out.String())
 	}
 }
+
+func TestPIVStorageSetupOrderBoundary(t *testing.T) {
+	order := []byte("allocation order")
+	for _, tc := range []struct {
+		name           string
+		version        piv.Version
+		wantEnrollment int
+	}{
+		{"5.4.2", piv.Version{Major: 5, Minor: 4, Patch: 2}, len(order)},
+		{"5.4.3", piv.Version{Major: 5, Minor: 4, Patch: 3}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &enrollmentTestToken{
+				version: tc.version,
+				objects: map[uint32][]byte{setupOrderObject: order},
+			}
+			r, err := collectPIVStorage(card, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.enrollment != tc.wantEnrollment {
+				t.Fatalf("enrollment = %d, want %d", r.enrollment, tc.wantEnrollment)
+			}
+		})
+	}
+}
