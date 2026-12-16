@@ -3,6 +3,10 @@ package agent
 import "golang.org/x/crypto/ssh"
 
 func (a *Agent) publicKey() (ssh.PublicKey, *pqIndex, error) {
+	if a.slotConfig.isClassicalP384() {
+		key, err := verifyClassicalP384Slot(a.session.token, a.session.serial, a.slotConfig, nil)
+		return key, nil, err
+	}
 	if !a.slotConfig.isSplit() {
 		key, err := configuredPublicKey(a.session.token, a.slotConfig)
 		return key, nil, err

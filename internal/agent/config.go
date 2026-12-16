@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"github.com/igloo22225/lugh/internal/pqwire"
+	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
 )
 
@@ -88,6 +89,12 @@ func (sc slotConfig) componentOnly() bool {
 	return sc.isPaired() && sc.PostQuantum == PostQuantumClassical
 }
 
+func (sc slotConfig) isClassicalP384() bool {
+	return sc.Provider == "legacy" && sc.Purpose == PurposeSignature &&
+		sc.PostQuantum == "" && !sc.isPaired() &&
+		sc.SignatureAlgorithm == ssh.KeyAlgoECDSA384
+}
+
 type configFile struct {
 	Identities  []identityConfig `yaml:"identities"`
 	Attestation bool             `yaml:"attestation"`
@@ -102,6 +109,7 @@ type identityConfig struct {
 	SkipTouch   bool    `yaml:"skip-touch"`
 	PINPolicy   string  `yaml:"pin-policy"`
 	TouchPolicy string  `yaml:"touch-policy"`
+	AllowNonPQ  bool    `yaml:"allow-non-pq,omitempty"`
 	Requires    string  `yaml:"requires,omitempty"`
 }
 
@@ -111,6 +119,16 @@ type parsedConfig struct {
 	Attestation   bool
 	ExplicitSlots bool
 	conditional   []identityConfig
+}
+
+func (id identityConfig) validateNonPQOptIn() error {
+	if id.Algorithm == ssh.KeyAlgoECDSA384 && !id.AllowNonPQ {
+		return fmt.Errorf(msgConfigNonPQOptInRequired, id.Algorithm)
+	}
+	if id.Algorithm != ssh.KeyAlgoECDSA384 && id.AllowNonPQ {
+		return fmt.Errorf(msgConfigNonPQOptInUnexpected, id.Algorithm)
+	}
+	return nil
 }
 
 func (id identityConfig) slots() ([]slotConfig, error) {
@@ -158,10 +176,18 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 			return nil, fmt.Errorf(msgConfigInvalidPQSlot, id.PQSlot)
 		}
 	}
+	if err := id.validateNonPQOptIn(); err != nil {
+		return nil, err
+	}
 	if pqSlot.Key != 0 && pqSlot == sc.Slot {
 		return nil, fmt.Errorf(msgConfigSamePairSlots)
 	}
 	switch id.Algorithm {
+	case ssh.KeyAlgoECDSA384:
+		if sc.Slot.Key == 0 || pqSlot.Key != 0 {
+			return nil, fmt.Errorf(msgConfigClassicalSlotRequired, id.Algorithm)
+		}
+		sc.SignatureAlgorithm = ssh.KeyAlgoECDSA384
 	case "ssh-classical", "ecdh-classical":
 		if id.Algorithm == "ecdh-classical" {
 			sc.Purpose = PurposeEncryption
@@ -223,7 +249,10 @@ func loadConfig(path string) (parsedConfig, error) {
 		out.Slots = defaultSlotConfig()
 		return out, nil
 	}
-	for _, id := range cfg.Identities {
+	for i, id := range cfg.Identities {
+		if err := id.validateNonPQOptIn(); err != nil {
+			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, err)
+		}
 		switch id.Requires {
 		case "":
 		case "pre57", "ed25519", "x25519", "fips", "native-pq":
@@ -246,12 +275,12 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 		if enabled != nil && !enabled(id.Requires) {
 			continue
 		}
-		if id.PQSlot != "" && !hardwarePQEnabled {
-			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, errHardwareBuildRequired)
-		}
 		slots, err := id.slots()
 		if err != nil {
 			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, err)
+		}
+		if id.PQSlot != "" && !hardwarePQEnabled {
+			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, errHardwareBuildRequired)
 		}
 		if hardwarePQEnabled && id.PQSlot == "" && supportsAutomaticPQPlacement(id.Algorithm) {
 			cfg.AutoPQ = append(cfg.AutoPQ, len(cfg.Slots))
@@ -359,6 +388,9 @@ func (sc slotConfig) validSignatureProfile(algorithm string) bool {
 	if sc.isSplit() {
 		return sc.PostQuantum == "" && !sc.isPaired() &&
 			(algorithm == pqwire.KeyAlgoMLDSA44ED25519 || algorithm == pqwire.KeyAlgoMLDSA87P384)
+	}
+	if algorithm == ssh.KeyAlgoECDSA384 {
+		return sc.Provider == "legacy" && sc.PostQuantum == "" && !sc.isPaired()
 	}
 	return algorithm == pqwire.KeyAlgoMLDSA87P384 && sc.Provider == "hardware" && sc.isPaired() &&
 		(sc.PostQuantum == PostQuantumPQ || sc.PostQuantum == PostQuantumClassical)

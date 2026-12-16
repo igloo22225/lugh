@@ -11,6 +11,7 @@ import (
 	"github.com/go-piv/piv-go/v2/piv"
 	"github.com/igloo22225/lugh/internal/pqwire"
 	"golang.org/x/crypto/cryptobyte"
+	"golang.org/x/crypto/ssh"
 )
 
 // The manifest and its two public-data banks are disjoint from the 5fa1xx
@@ -113,7 +114,7 @@ func cardManifestSlotEnums(s enrollmentSlot) ([6]byte, error) {
 	default:
 		return values, fmt.Errorf("unsupported enrollment value %q", s.KEMCurve)
 	}
-	values[4], err = cardManifestEnum(s.SignatureAlgorithm, "", pqwire.KeyAlgoMLDSA87P384)
+	values[4], err = cardManifestEnum(s.SignatureAlgorithm, "", pqwire.KeyAlgoMLDSA87P384, ssh.KeyAlgoECDSA384)
 	if err != nil {
 		return values, err
 	}
@@ -127,7 +128,7 @@ func cardManifestSlotEnums(s enrollmentSlot) ([6]byte, error) {
 // slot and algorithm normalization used by the runtime's enrollment parser.
 func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
 	if p == nil || p.Version != 1 || p.Serial == 0 ||
-		len(p.Slots)+len(p.NativeReplacements)+len(p.ExternalReplacements) > cardManifestMaxSlots || len(p.Records) > cardManifestMaxSlots {
+		len(p.Slots)+len(p.NativeReplacements)+len(p.PendingClassical)+len(p.ExternalReplacements) > cardManifestMaxSlots || len(p.Records) > cardManifestMaxSlots {
 		return nil, errors.New("invalid card enrollment metadata")
 	}
 	q := &enrollmentPins{Version: p.Version, Serial: p.Serial, Pending: p.Pending}
@@ -136,6 +137,10 @@ func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
 	q.NativeReplacements = append(q.NativeReplacements, p.NativeReplacements...)
 	if len(q.NativeReplacements) != 0 && !q.Pending {
 		return nil, errors.New("native replacements require a pending enrollment")
+	}
+	q.PendingClassical = append(q.PendingClassical, p.PendingClassical...)
+	if len(q.PendingClassical) != 0 && !q.Pending {
+		return nil, errors.New("classical replacements require a pending enrollment")
 	}
 	q.ExternalReplacements = append(q.ExternalReplacements, p.ExternalReplacements...)
 	if len(q.ExternalReplacements) != 0 && !q.Pending {
@@ -162,11 +167,24 @@ func normalizeCardManifestPins(p *enrollmentPins) (*enrollmentPins, error) {
 		}
 		slots = append(slots, classical, pq)
 	}
+	classicalStart := len(slots)
+	for _, r := range q.PendingClassical {
+		sc := r.config()
+		if sc.Slot.Key == 0 || len(r.Name) > cardManifestNameMax ||
+			!validPQPINPolicy(r.PINPolicy) || !validPQTouchPolicy(r.TouchPolicy) {
+			return nil, errors.New("invalid pending classical slot")
+		}
+		slots = append(slots, sc)
+	}
 	for i, r := range q.ExternalReplacements {
+		conflicts := slots
+		if r.CertificateOnly {
+			conflicts = slots[:classicalStart]
+		}
 		slot, ok := lookupSlotID(uint32(r.Slot))
 		if !ok || r.Binding == ([sha256.Size]byte{}) ||
 			slices.ContainsFunc(q.ExternalReplacements[:i], func(old externalHybridReplacement) bool { return old.Slot == r.Slot }) ||
-			slices.ContainsFunc(slots, func(sc slotConfig) bool { return sc.Slot == slot }) ||
+			slices.ContainsFunc(conflicts, func(sc slotConfig) bool { return sc.Slot == slot }) ||
 			slices.ContainsFunc(q.Records, func(old enrollmentRecord) bool { return old.Slot == r.Slot }) {
 			return nil, errors.New("invalid pending external hybrid replacement")
 		}
@@ -254,7 +272,7 @@ func validateCardManifestPins(p *enrollmentPins) error {
 func cardManifestSamePins(a, b *enrollmentPins) bool {
 	if a == nil || b == nil || a.Version != b.Version || a.Serial != b.Serial || a.Pending != b.Pending ||
 		len(a.Slots) != len(b.Slots) || len(a.Records) != len(b.Records) ||
-		!slices.Equal(a.NativeReplacements, b.NativeReplacements) ||
+		!slices.Equal(a.NativeReplacements, b.NativeReplacements) || !slices.Equal(a.PendingClassical, b.PendingClassical) ||
 		!slices.Equal(a.ExternalReplacements, b.ExternalReplacements) {
 		return false
 	}
@@ -340,7 +358,7 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	b.AddUint8(flags)
 	b.AddUint8(byte(count))
 	b.AddUint8(byte(len(blobs)))
-	b.AddUint8(byte(len(q.Slots) + len(q.NativeReplacements)))
+	b.AddUint8(byte(len(q.Slots) + len(q.NativeReplacements) + len(q.PendingClassical)))
 	b.AddUint8(byte(len(q.Records)))
 	for _, blob := range blobs {
 		var descriptor uint16
@@ -376,6 +394,15 @@ func cardManifestEncode(p *enrollmentPins, bank byte) ([]byte, [][]byte, error) 
 	for _, replacement := range q.NativeReplacements {
 		_, pq := replacement.configs()
 		if err := addSlot(pinSlot(pq, nil), 0); err != nil {
+			return nil, nil, err
+		}
+		b.AddUint8(byte(replacement.PINPolicy))
+		b.AddUint8(byte(replacement.TouchPolicy))
+	}
+	// A pending classical slot with no public reference reserves its slot
+	// and key policies until publication completes.
+	for _, replacement := range q.PendingClassical {
+		if err := addSlot(pinSlot(replacement.config(), nil), 0); err != nil {
 			return nil, nil, err
 		}
 		b.AddUint8(byte(replacement.PINPolicy))
@@ -510,7 +537,7 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 		default:
 			return nil, errors.New("invalid enrollment enum")
 		}
-		algorithm, err := cardManifestEnumValue(algorithmID, "", pqwire.KeyAlgoMLDSA87P384)
+		algorithm, err := cardManifestEnumValue(algorithmID, "", pqwire.KeyAlgoMLDSA87P384, ssh.KeyAlgoECDSA384)
 		if err != nil {
 			return nil, err
 		}
@@ -529,6 +556,18 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 			m.pins.NativeReplacements = append(m.pins.NativeReplacements, nativeReplacement{
 				PQ: slot, Classical: pair, Name: string(name), Purpose: SlotPurpose(purpose),
 				KEMCurve: curve, SignatureAlgorithm: algorithm, SkipTouch: skipTouch == 1,
+				PINPolicy: piv.PINPolicy(pin), TouchPolicy: piv.TouchPolicy(touch),
+			})
+			continue
+		}
+		if m.pins.Pending && ref == 0 && provider == "legacy" && purpose == string(PurposeSignature) &&
+			algorithm == ssh.KeyAlgoECDSA384 && pair == 0 && role == "" {
+			var pin, touch uint8
+			if !readCardManifestUint8s(&s, &pin, &touch) {
+				return nil, errTruncated
+			}
+			m.pins.PendingClassical = append(m.pins.PendingClassical, classicalReplacement{
+				Slot: slot, Name: string(name), SkipTouch: skipTouch == 1,
 				PINPolicy: piv.PINPolicy(pin), TouchPolicy: piv.TouchPolicy(touch),
 			})
 			continue

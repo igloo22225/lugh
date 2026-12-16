@@ -90,7 +90,8 @@ const (
 // Daemon and agent requests.
 const (
 	daemonSwapWarning               = "Warning: post-quantum secrets may be written to swap (%v). Run the agent with the systemd unit; see systemd.md."
-	daemonSlotPurposeMismatch       = "slot %s is configured for %s but does not contain a P-256 key: %w"
+	daemonSlotPurposeMismatch       = "slot %s is configured for %s but does not contain the expected classical key: %w"
+	daemonNonPQWarning              = "Warning: socket %s (%s) serves a classical P-384 key (NOT post-quantum); use only for backwards compatibility with systems that do not yet support PQC SSH."
 	daemonBackgroundWarning         = "Warning: lugh is meant to run as a background daemon."
 	daemonMultipleInstancesWarning  = "Running multiple instances is likely to lead to conflicts."
 	daemonServiceSuggestion         = "Consider using the launchd or systemd services."
@@ -113,7 +114,7 @@ const (
 	daemonSplitNeedsRecord          = "split identity requires a bound on-card PQ record"
 	daemonMissingPQIdentity         = "slot %s does not contain the configured PQ identity"
 	daemonMLDSANeedsPair            = "an ML-DSA SSH identity requires a configured ML-DSA-44/Ed25519 pair"
-	daemonUnsupportedClassicalKey   = "unsupported classical public key %T (only P-256 is supported)"
+	daemonUnsupportedClassicalKey   = "unsupported classical public key %T (only %s is supported)"
 	daemonProcessPublicKeyFailed    = "failed to process public key: %w"
 	daemonMetadataMissingPublicKey  = "key metadata has no public key"
 	daemonGetMetadataFailed         = "could not get key metadata: %w"
@@ -181,6 +182,9 @@ const (
 	msgAutoPQCheckSlot                     = "checking PQ slot %s for automatic placement: %w"
 	msgAutoPQCheckSavedIdentity            = "checking saved on-token PQ identity %s: %w"
 	msgAutoPQChangedIdentity               = "saved on-token PQ identity %s has changed"
+
+	msgConfigNonPQOptInRequired   = "%s is not post-quantum; use it only for backwards compatibility with systems that do not yet support PQC SSH, and set allow-non-pq: true to opt in"
+	msgConfigNonPQOptInUnexpected = "allow-non-pq is only valid with ecdsa-sha2-nistp384, not %q"
 )
 
 // Public keys, attestation, and PIV storage.
@@ -252,7 +256,7 @@ const (
 	setupMsgUnknownVersion = "(unknown version)"
 
 	setupMsgInvalidSignatureAlgorithm   = "invalid signature algorithm configuration"
-	setupMsgPQFirmwareRequired          = "PQ key generation requires YubiKey firmware 4.3 or later"
+	setupMsgPQFirmwareRequired          = "key generation requires YubiKey firmware 4.3 or later"
 	setupMsgHardwarePQUnavailable       = "hardware PQ provider is not available in this build"
 	setupMsgEd25519EncryptionConflict   = "Ed25519 is incompatible with an encryption slot"
 	setupMsgX25519SignatureConflict     = "X25519 is incompatible with a signature slot"
@@ -320,6 +324,15 @@ const (
 	setupMsgWrongKEMCurve             = "slot %s uses the wrong KEM curve"
 	setupMsgSplitPublicKey            = "\n🔑 Slot %s split public key:\n"
 	setupMsgPQMetadataSaved           = "🔐 Encrypted PQ seeds and public enrollment metadata saved on the YubiKey."
+
+	setupMsgNonPQWarning                 = "\n⚠️  WARNING: The following identities use classical P-384 ONLY (NOT post-quantum):"
+	setupMsgNonPQSlot                    = "    • %s\n"
+	setupMsgNonPQExplanation             = "\n    Classical P-384 keys provide NO protection against quantum computers.\n    Use them ONLY for backwards compatibility with systems that do not yet\n    support post-quantum SSH. Prefer ssh-mldsa44-ed25519 or ssh-mldsa87-p384\n    whenever possible.\n"
+	setupMsgClassicalP384Detail          = " (P-384, NOT post-quantum)"
+	setupMsgCannotReplaceNativeHalf      = "slot %s is part of an existing native PQ pair; choose a free slot or reset the PIV applet instead"
+	setupMsgClassicalCertificateRequired = "classical P-384 enrollment needs a writable PIV certificate slot"
+	setupMsgOmittedClassicalP384Prompt   = "Slot(s) %s hold P-384 key(s) with unsigned certificates matching Lugh's format that are not in this configuration.\nIf these are Lugh identities whose enrollment metadata was lost, answer No and rerun with your complete -config.\nContinue without enrolling these slot(s) (existing keys and certificates will NOT be modified)? [y/N]: "
+	setupMsgOmittedClassicalP384Declined = "setup canceled; rerun with your complete -config to include the existing P-384 slot(s)"
 
 	setupMsgCredentialLengthBytes      = "6–8 bytes"
 	setupMsgCredentialLengthFIPS       = "exactly 8 characters (8 bytes)"
@@ -437,7 +450,7 @@ const (
 	setupMsgChangedRoleReason                 = "the slot changes between signing and key agreement"
 	setupMsgUnknownPolicyReason               = "the slot is occupied but its PIN/touch policy cannot be verified"
 	setupMsgAlgorithmMismatchReason           = "the key algorithm does not match the requested setup"
-	setupMsgCannotReuseKeyReason              = "setup will not reuse an existing key in a new PQ identity"
+	setupMsgCannotReuseKeyReason              = "setup will not reuse an existing key in a new identity"
 	setupMsgPolicyMismatchReason              = "the PIN or touch policy does not match the requested setup"
 	setupMsgPairedReplacementReason           = "the paired PQ slot is being replaced; both halves will be regenerated"
 	setupMsgC2SPHybridData                    = "slot %s has C2SP hybrid data; refusing to replace the key"
@@ -448,6 +461,7 @@ const (
 	setupMsgInterruptedIdentityReplacement = "interrupted replacement of pinned identity %s cannot be resumed safely"
 	setupMsgInterruptedExternalHybrid      = "interrupted external hybrid replacement in slot %02x; select the slot with its hybrid configuration to retry"
 	setupMsgInterruptedPendingCert         = "interrupted replacement in slot %02x; rerun setup with the original configuration naming slot %02x"
+	setupMsgInterruptedPendingClassical    = "interrupted standalone P-384 setup in slot %02x; rerun setup with the original configuration naming slot %02x"
 	setupMsgUnownedC2SPHybridData          = "slot %02x has unowned C2SP hybrid data; refusing to replace the key"
 	setupMsgUnselectedPendingSeed          = "pending enrollment has an unselected PQ seed in slot %02x; retry with the original YAML configuration"
 	setupMsgInterruptedHybrid              = "slot %02x has an interrupted hybrid; retry with its hybrid configuration"
@@ -578,6 +592,14 @@ const (
 	promptPinentryPrompt        = "YubiKey PIN:"
 	promptWSLPINSerial          = "YubiKey serial number: %d (%d tries remaining)"
 
+	promptNonPQTerminalError  = "confirming non-post-quantum key generation requires an interactive terminal: %w"
+	promptNonPQWarningTitle   = "WARNING: NON-POST-QUANTUM KEY (P-384 ONLY)"
+	promptNonPQWarningNoPQ    = "Classical P-384 provides NO post-quantum security."
+	promptNonPQWarningCompat  = "Use ONLY for backwards compatibility with systems that do"
+	promptNonPQWarningCompat2 = "not yet support post-quantum SSH."
+	promptNonPQQuestion       = "Generating non-PQ P-384 key(s) in %s. Type “yes non pq” in ALL CAPS, without spaces, to continue: "
+	promptNonPQNotConfirmed   = "non-post-quantum key generation not confirmed; no keys were changed"
+
 	experimentalHardwarePQ         = "On-token PQ requires compatible firmware 6+ development YubiKeys, which are not generally available."
 	promptReplacementTerminalError = "replacing keys requires an interactive terminal: %w"
 	promptUnverifiedTerminalError  = "confirming unverified slots requires an interactive terminal: %w"
@@ -690,6 +712,8 @@ const (
 	enrollmentFreshSlotOccupied            = "slot %s is occupied; use explicit slot configuration instead of fresh inference"
 	enrollmentNoFreePQSlot                 = "no free slot for a post-quantum key next to the existing Authentication key"
 
+	enrollmentClassicalP384NotProvisioned = "classical P-384 identity %s is not in the on-card enrollment; run lugh -setup with the same -config to recover or provision it"
+	enrollmentClassicalP384HybridConflict = "slot %s is enrolled as part of a post-quantum hybrid and cannot be used as a standalone P-384 identity"
 	enrollmentPendingNeedsConfig          = "incomplete enrollment provisioning in progress; rerun lugh -setup with your original -config (or, for a configless setup, pass a -config naming the interrupted slot)"
 )
 

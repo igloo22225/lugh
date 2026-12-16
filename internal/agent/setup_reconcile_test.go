@@ -523,6 +523,28 @@ func TestReconcileLegacyP256CertificatesAndHybridFirmware(t *testing.T) {
 	}
 }
 
+func TestClassicalP384ReplacementRefusesForeignC2SPEntry(t *testing.T) {
+	cfg := classicalP384TestConfig(t)
+	slot := cfg.Slots[0].Slot
+	card := newRecoveryTestToken()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mustSetup(t, err)
+	card.infos[slot] = reconcileInfo(key.Public(), piv.AlgorithmEC256)
+	binding, err := cardKeyBinding(key.Public())
+	mustSetup(t, err)
+	entry, err := cardPQEncodeEntry("other.example/entry", cardPQEntryPlain, []byte("keep"))
+	mustSetup(t, err)
+	object := append(append([]byte(cardPQDataMagic), binding...), entry...)
+	card.objects[cardPQDataTag(byte(slot.Key))] = bytes.Clone(object)
+	selected, err := preflightSetup(card.version, cfg.Slots)
+	mustSetup(t, err)
+	_, err = planSetupReconciliation(card, card.serial, selected, nil, nil)
+	if err == nil || err.Error() != fmt.Sprintf(setupMsgC2SPForeignEntries, slot) ||
+		!bytes.Equal(card.objects[cardPQDataTag(byte(slot.Key))], object) || card.generations != 0 {
+		t.Fatalf("foreign C2SP entry was not protected: %v", err)
+	}
+}
+
 func TestManifestRecoveryRefusalNamesSlotAndReason(t *testing.T) {
 	sc := slotConfig{Slot: piv.SlotSignature, Name: "key", Provider: "legacy", Purpose: PurposeSignature}
 	for _, tc := range []struct {
@@ -539,6 +561,43 @@ func TestManifestRecoveryRefusalNamesSlotAndReason(t *testing.T) {
 			want := fmt.Sprintf(setupMsgRecoveryRefusedSlot, slotDisplayName(sc), tc.action, setupMsgUntrackedPQSeeds)
 			if err == nil || err.Error() != want {
 				t.Fatalf("recovery refusal = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestReconcilePinnedClassicalP384CannotKeepConflicts(t *testing.T) {
+	cfg := classicalP384TestConfig(t)
+	slot := cfg.Slots[0].Slot
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*testing.T, *recoveryTestToken)
+		wantErr string
+	}{
+		{name: "stale certificate", mutate: func(t *testing.T, card *recoveryTestToken) {
+			key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+			mustSetup(t, err)
+			card.certs[slot], err = classicalCertificate(key.Public())
+			mustSetup(t, err)
+		}},
+		{name: "bound hybrid", mutate: func(t *testing.T, card *recoveryTestToken) {
+			card.objects[cardPQDataTag(byte(slot.Key))] = diagnosticHybridObject(t, card.infos[slot].PublicKey, false)
+		}, wantErr: fmt.Sprintf(setupMsgC2SPHybridData, slot)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := newRecoveryTestToken()
+			recoveryTestEnroll(t, card, cfg.Slots)
+			tc.mutate(t, card)
+			state, err := loadSetupState(card)
+			mustSetup(t, err)
+			selected, err := preflightSetup(card.version, cfg.Slots)
+			mustSetup(t, err)
+			plan, err := planSetupReconciliation(card, state.serial, selected, state.pins, state.store)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr) {
+				t.Fatalf("planning error = %v, want %q", err, tc.wantErr)
+			}
+			if len(plan.changes) != 1 || !plan.changes[0].generate || !plan.changes[0].replace {
+				t.Fatalf("conflicting pinned P-384 was kept: %+v", plan.changes)
 			}
 		})
 	}

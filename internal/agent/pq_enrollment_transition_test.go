@@ -378,3 +378,46 @@ func TestUpstreamUpgradeResumeUsesOwnedSlotBeforeVacancy(t *testing.T) {
 		t.Fatal("recovery changed the existing hybrid key")
 	}
 }
+
+func TestPendingClassicalManifest(t *testing.T) {
+	token := &enrollmentTestToken{serial: 3018, version: piv.Version{Major: 5, Minor: 4, Patch: 3}}
+	marker := &enrollmentPins{
+		Version: 1, Serial: token.serial, Pending: true,
+		PendingClassical: []classicalReplacement{{
+			Slot: byte(piv.SlotKeyManagement.Key), Name: "p384", SkipTouch: true,
+			PINPolicy: piv.PINPolicyNever, TouchPolicy: piv.TouchPolicyAlways,
+		}},
+		ExternalReplacements: []externalHybridReplacement{{
+			Slot: byte(piv.SlotKeyManagement.Key), Binding: sha256.Sum256([]byte("old certificate")), CertificateOnly: true,
+		}},
+	}
+	if err := writeEnrollmentPins(token, nil, marker, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readEnrollmentPinsForSetup(token, token.serial, true)
+	if err != nil || !cardManifestSamePins(got, marker) {
+		t.Fatalf("pending classical manifest round trip: %+v, %v", got, err)
+	}
+	_, err = selectSetupForToken(token, parsedConfig{}, func(piv.Slot) (bool, error) { return false, nil })
+	if err == nil || err.Error() != enrollmentPendingNeedsConfig {
+		t.Fatalf("configless retry accepted pending classical slot: %v", err)
+	}
+	conflict := *marker
+	conflict.ExternalReplacements = slices.Clone(marker.ExternalReplacements)
+	conflict.ExternalReplacements[0].CertificateOnly = false
+	if _, err := normalizeCardManifestPins(&conflict); err == nil {
+		t.Fatal("accepted a non-certificate replacement sharing the pending slot")
+	}
+	conflict = *marker
+	conflict.PendingClassical = append(slices.Clone(marker.PendingClassical), classicalReplacement{
+		Slot: byte(piv.SlotSignature.Key), Name: "p384", PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways,
+	})
+	if _, err := normalizeCardManifestPins(&conflict); err == nil {
+		t.Fatal("accepted duplicate pending socket names")
+	}
+	conflict = *marker
+	conflict.Pending = false
+	if _, err := normalizeCardManifestPins(&conflict); err == nil {
+		t.Fatal("accepted classical replacement without a pending marker")
+	}
+}

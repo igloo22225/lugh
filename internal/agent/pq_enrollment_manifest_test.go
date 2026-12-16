@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/mlkem"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"github.com/igloo22225/lugh/internal/pqwire"
+	"golang.org/x/crypto/ssh"
 )
 
 type manifestTestCard struct {
@@ -165,6 +169,34 @@ func TestCardManifestKEMCurveWireCompatibility(t *testing.T) {
 	manifestTestResealRoot(root)
 	if got, err := readEnrollmentPins(card, pins.Serial); err == nil || got != nil {
 		t.Fatal("reserved curve value was accepted")
+	}
+}
+
+func TestCardManifestClassicalP384(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := ssh.NewPublicKey(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := slotConfig{Slot: piv.SlotAuthentication, Name: "p384", Purpose: PurposeSignature, Provider: "legacy", SignatureAlgorithm: ssh.KeyAlgoECDSA384}
+	card := &manifestTestCard{enrollmentTestToken: enrollmentTestToken{serial: 12345678}, data: make(map[uint32][]byte)}
+	pins := &enrollmentPins{Version: 1, Serial: card.serial, Slots: []enrollmentSlot{pinSlot(sc, public.Marshal())}}
+	if err := writeEnrollmentPins(card, nil, pins, false); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := parseCardManifest(card.data[cardManifestObject], pins.Serial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.pins.Slots) != 1 || manifest.pins.Slots[0].SignatureAlgorithm != ssh.KeyAlgoECDSA384 {
+		t.Fatalf("P-384 signature algorithm not preserved in manifest: %+v", manifest.pins.Slots)
+	}
+	got, err := readEnrollmentPins(card, pins.Serial)
+	if err != nil || !cardManifestSamePins(got, pins) {
+		t.Fatalf("P-384 manifest did not round trip: %v", err)
 	}
 }
 

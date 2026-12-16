@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/mldsa"
 	"crypto/mlkem"
 	"crypto/x509"
@@ -18,7 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const hybridCertificateMaxSize = 3052
+const slotCertificateMaxSize = 3052
 
 var (
 	hybridExtensionOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 64829, 3, 1}
@@ -233,7 +234,7 @@ func parseHybridPublicSPKI(der []byte, classical crypto.PublicKey) (ssh.PublicKe
 // ParseCertificate accepts trailing fields within the certificate and TBS
 // sequences. Reject those while retaining the optional X.509 unique IDs.
 func checkHybridCertificateDER(der []byte) error {
-	var outer hybridUnsignedCertificate
+	var outer unsignedSlotCertificateDER
 	rest, err := asn1.Unmarshal(der, &outer)
 	if err != nil || len(rest) != 0 {
 		return errors.New("invalid certificate DER")
@@ -332,26 +333,62 @@ func readHybridRecord(card interface {
 	return hybridRecordFromCertificate(cert, slot)
 }
 
-type hybridValidity struct {
+type unsignedSlotValidity struct {
 	NotBefore time.Time
 	NotAfter  time.Time
 }
 
-type hybridTBSCertificate struct {
+type unsignedSlotTBSCertificate struct {
 	Version      int `asn1:"explicit,tag:0"`
 	SerialNumber *big.Int
 	Signature    pkix.AlgorithmIdentifier
 	Issuer       asn1.RawValue
-	Validity     hybridValidity
+	Validity     unsignedSlotValidity
 	Subject      asn1.RawValue
 	PublicKey    asn1.RawValue
-	Extensions   []pkix.Extension `asn1:"explicit,tag:3"`
+	Extensions   []pkix.Extension `asn1:"optional,explicit,tag:3"`
 }
 
-type hybridUnsignedCertificate struct {
+type unsignedSlotCertificateDER struct {
 	TBS                asn1.RawValue
 	SignatureAlgorithm pkix.AlgorithmIdentifier
 	Signature          asn1.BitString
+}
+
+func unsignedSlotCertificate(classical crypto.PublicKey, extensions []pkix.Extension, kind string) (*x509.Certificate, error) {
+	classicalDER, err := x509.MarshalPKIXPublicKey(classical)
+	if err != nil {
+		return nil, fmt.Errorf("encoding %s public key: %w", kind, err)
+	}
+	// RFC 9925's placeholder name, reused as the nonempty subject.
+	name := []byte{0x30, 0x10, 0x31, 0x0e, 0x30, 0x0c, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x01, 0x0c, 0x00}
+	algorithm := pkix.AlgorithmIdentifier{Algorithm: hybridUnsignedOID}
+	tbs, err := asn1.Marshal(unsignedSlotTBSCertificate{
+		Version:      2,
+		SerialNumber: big.NewInt(1),
+		Signature:    algorithm,
+		Issuer:       asn1.RawValue{FullBytes: name},
+		Validity:     unsignedSlotValidity{time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2049, 12, 31, 23, 59, 59, 0, time.UTC)},
+		Subject:      asn1.RawValue{FullBytes: name},
+		PublicKey:    asn1.RawValue{FullBytes: classicalDER},
+		Extensions:   extensions,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encoding %s certificate: %w", kind, err)
+	}
+	der, err := asn1.Marshal(unsignedSlotCertificateDER{TBS: asn1.RawValue{FullBytes: tbs}, SignatureAlgorithm: algorithm})
+	if err != nil {
+		return nil, fmt.Errorf("encoding %s certificate: %w", kind, err)
+	}
+	// YubiKey's documented 3052-byte limit is the DER certificate size.
+	if len(der) > slotCertificateMaxSize {
+		return nil, fmt.Errorf("%s certificate exceeds %d-byte PIV certificate limit", kind, slotCertificateMaxSize)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, fmt.Errorf("parsing generated %s certificate: %w", kind, err)
+	}
+	return cert, nil
 }
 
 func hybridCertificate(record *pqRecord) (*x509.Certificate, error) {
@@ -359,50 +396,17 @@ func hybridCertificate(record *pqRecord) (*x509.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	classicalDER, err := x509.MarshalPKIXPublicKey(classical)
-	if err != nil {
-		return nil, fmt.Errorf("encoding hybrid classical public key: %w", err)
-	}
-	// RFC 9925's placeholder name, reused as the nonempty subject.
-	name := []byte{0x30, 0x10, 0x31, 0x0e, 0x30, 0x0c, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x01, 0x0c, 0x00}
-	algorithm := pkix.AlgorithmIdentifier{Algorithm: hybridUnsignedOID}
-	tbs, err := asn1.Marshal(hybridTBSCertificate{
-		Version:      2,
-		SerialNumber: big.NewInt(1),
-		Signature:    algorithm,
-		Issuer:       asn1.RawValue{FullBytes: name},
-		Validity:     hybridValidity{time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2049, 12, 31, 23, 59, 59, 0, time.UTC)},
-		Subject:      asn1.RawValue{FullBytes: name},
-		PublicKey:    asn1.RawValue{FullBytes: classicalDER},
-		Extensions:   []pkix.Extension{{Id: hybridExtensionOID, Critical: true, Value: pqDER}},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encoding hybrid certificate: %w", err)
-	}
-	der, err := asn1.Marshal(hybridUnsignedCertificate{TBS: asn1.RawValue{FullBytes: tbs}, SignatureAlgorithm: algorithm})
-	if err != nil {
-		return nil, fmt.Errorf("encoding hybrid certificate: %w", err)
-	}
-	// YubiKey's documented 3052-byte limit is the DER certificate size.
-	if len(der) > hybridCertificateMaxSize {
-		return nil, fmt.Errorf("hybrid certificate exceeds %d-byte PIV certificate limit", hybridCertificateMaxSize)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil, fmt.Errorf("parsing generated hybrid certificate: %w", err)
-	}
-	return cert, nil
+	return unsignedSlotCertificate(classical, []pkix.Extension{{Id: hybridExtensionOID, Critical: true, Value: pqDER}}, "hybrid")
 }
 
-func writeHybridCertificate(card interface {
-	SetCertificate([]byte, piv.Slot, *x509.Certificate) error
-	Certificate(piv.Slot) (*x509.Certificate, error)
-}, managementKey []byte, record *pqRecord, replace *x509.Certificate) error {
-	cert, err := hybridCertificate(record)
-	if err != nil {
-		return err
+func classicalCertificate(pub crypto.PublicKey) (*x509.Certificate, error) {
+	if _, ok := pub.(*ecdsa.PublicKey); !ok || setupPublicAlgorithm(pub) != piv.AlgorithmEC384 {
+		return nil, errors.New("classical certificate requires a P-384 ECDSA public key")
 	}
-	slot, _ := lookupSlotID(uint32(record.Slot))
+	return unsignedSlotCertificate(pub, nil, "classical")
+}
+
+func writeUnsignedSlotCertificate(card hybridCertificateCard, managementKey []byte, slot piv.Slot, cert *x509.Certificate, replace *x509.Certificate, kind string) error {
 	previous, err := card.Certificate(slot)
 	if err == nil {
 		if previous != nil && bytes.Equal(previous.Raw, cert.Raw) {
@@ -415,14 +419,31 @@ func writeHybridCertificate(card interface {
 		return fmt.Errorf("reading existing slot certificate: %w", err)
 	}
 	if err := card.SetCertificate(managementKey, slot, cert); err != nil {
-		return fmt.Errorf("writing hybrid certificate: %w", err)
+		return fmt.Errorf("writing %s certificate: %w", kind, err)
 	}
 	check, err := card.Certificate(slot)
 	if err != nil {
-		return fmt.Errorf("reading back hybrid certificate: %w", err)
+		return fmt.Errorf("reading back %s certificate: %w", kind, err)
 	}
 	if check == nil || !bytes.Equal(check.Raw, cert.Raw) {
-		return errors.New("hybrid certificate read-back mismatch")
+		return fmt.Errorf("%s certificate read-back mismatch", kind)
 	}
 	return nil
+}
+
+func writeHybridCertificate(card hybridCertificateCard, managementKey []byte, record *pqRecord, replace *x509.Certificate) error {
+	cert, err := hybridCertificate(record)
+	if err != nil {
+		return err
+	}
+	slot, _ := lookupSlotID(uint32(record.Slot))
+	return writeUnsignedSlotCertificate(card, managementKey, slot, cert, replace, "hybrid")
+}
+
+func writeClassicalCertificate(card hybridCertificateCard, managementKey []byte, slot piv.Slot, pub crypto.PublicKey, replace *x509.Certificate) error {
+	cert, err := classicalCertificate(pub)
+	if err != nil {
+		return err
+	}
+	return writeUnsignedSlotCertificate(card, managementKey, slot, cert, replace, "classical")
 }

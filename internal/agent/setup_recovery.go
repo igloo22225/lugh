@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,10 +13,21 @@ import (
 	"github.com/igloo22225/lugh/internal/pqwire"
 )
 
+func staleClassicalHybridBinding(change setupChange) (crypto.PublicKey, []byte, bool, error) {
+	if !change.replacesOwnedHybrid() {
+		return nil, nil, false, nil
+	}
+	public, err := setupCertificatePublicKey(change.certificate)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	binding, err := cardKeyBinding(public)
+	return public, binding, true, err
+}
 
-// Ignore stale data before parsing its entries, except for tracked records and
-// missing manifests on staging firmware. Interrupted staging can leave an
-// owned seed without its original binding.
+// Ignore stale data before parsing its entries, except for tracked records,
+// missing manifests on staging firmware, and approved P-384 replacements.
+// Interrupted staging can leave an owned seed without its original binding.
 func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation, slot byte) (*cardPQObject, error) {
 	if setupPQRecord(s.store, slot) != nil || (s.pins == nil && needsSetupObjectStaging(yk.Version())) {
 		return readCardPQObject(card, slot)
@@ -56,8 +69,30 @@ func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState
 	}
 	if !hasKey || (len(data) >= len(cardPQDataMagic)+sha256.Size &&
 		!bytes.Equal(data[len(cardPQDataMagic):len(cardPQDataMagic)+sha256.Size], binding)) {
-		clear(data)
-		return nil, nil
+		// A pending P-384 replacement can have generated its new key before
+		// discarding the old hybrid. Its approved certificate still identifies
+		// the binding needed to authenticate that seed.
+		matchedOldBinding := false
+		for _, change := range plan.changes {
+			if byte(change.slot.Slot.Key) != slot {
+				continue
+			}
+			_, oldBinding, stale, err := staleClassicalHybridBinding(change)
+			if err != nil {
+				clear(data)
+				return nil, err
+			}
+			if !stale {
+				continue
+			}
+			matchedOldBinding = len(data) >= len(cardPQDataMagic)+sha256.Size &&
+				bytes.Equal(data[len(cardPQDataMagic):len(cardPQDataMagic)+sha256.Size], oldBinding)
+			break
+		}
+		if !matchedOldBinding {
+			clear(data)
+			return nil, nil
+		}
 	}
 	obj, err := parseCardPQObject(slot, data)
 	if err != nil {
@@ -67,6 +102,25 @@ func readPendingSetupPQObject(yk runtimeToken, card pqObjectReader, s setupState
 	return obj, nil
 }
 
+// After key generation, the old seed can have a different sealing policy
+// from the replacement key.
+func previousSlotSealed(plan setupReconciliation, slot byte) bool {
+	if sealed, ok := plan.prevSealed[slot]; ok {
+		return sealed
+	}
+	return cardSlotSealed(plan.cardSlots, slot)
+}
+
+func recordPreviousSlotSealing(plan *setupReconciliation, slot byte, entryType byte) error {
+	if entryType != cardPQEntryPlain && entryType != cardPQEntrySealed {
+		return fmt.Errorf(setupMsgPendingHybridPolicyMismatch, slot)
+	}
+	if plan.prevSealed == nil {
+		plan.prevSealed = make(map[byte]bool)
+	}
+	plan.prevSealed[slot] = entryType == cardPQEntrySealed
+	return nil
+}
 
 func preparePendingSetupRecovery(yk runtimeToken, s setupState, plan *setupReconciliation) error {
 	if s.pins != nil && !s.pins.Pending {
@@ -105,10 +159,89 @@ func prepareLostManifestRecovery(yk runtimeToken, card pqObjectReader, s setupSt
 		}
 		plan.recoveringManifest = true
 	}
+
+	recoveredClassical := false
+	for _, slot := range pivIdentitySlots() {
+		cert, err := yk.Certificate(slot)
+		if errors.Is(err, piv.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf(setupMsgCheckCertificate, slot, err)
+		}
+		if cert == nil || declaresPIVHybrid(cert) || setupPublicAlgorithm(cert.PublicKey) != piv.AlgorithmEC384 {
+			continue
+		}
+		expected, err := classicalCertificate(cert.PublicKey)
+		if err != nil || !bytes.Equal(cert.Raw, expected.Raw) {
+			continue
+		}
+		i := slices.IndexFunc(plan.changes, func(c setupChange) bool { return c.slot.Slot == slot })
+		if i < 0 || plan.changes[i].skip {
+			plan.omittedClassicalP384 = append(plan.omittedClassicalP384, slot)
+			continue
+		}
+		change := &plan.changes[i]
+		if !change.slot.isClassicalP384() || !change.generate {
+			continue
+		}
+		kept, err := keepRecoveredClassicalP384(yk, card, s, plan, change, cert)
+		if err != nil {
+			return err
+		}
+		recoveredClassical = recoveredClassical || kept
+	}
 	if plan.recoveringManifest {
 		return checkManifestRecoveryPlan(*plan)
 	}
+	if recoveredClassical && checkManifestRecoveryPlan(*plan) == nil {
+		plan.recoveringManifest = true
+	}
 	return nil
+}
+
+func keepRecoveredClassicalP384(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation, change *setupChange, cert *x509.Certificate) (bool, error) {
+	slot := change.slot.Slot
+	state, ok := plan.cardSlots[slot.Key]
+	if !ok {
+		var err error
+		state, err = inspectSetupSlot(yk, s.serial, slot)
+		if err != nil {
+			return false, err
+		}
+		plan.cardSlots[slot.Key] = state
+	}
+	matches, err := matchesClassicalP384Enrollment(yk, card, s, plan, slot, state, cert, change.slot.PINPolicy, change.slot.TouchPolicy)
+	if err != nil || !matches {
+		return false, err
+	}
+	change.generate = false
+	change.replace = false
+	change.reason = ""
+	change.public = state.info.PublicKey
+	change.certificate = nil
+	return true, nil
+}
+
+func matchesClassicalP384Enrollment(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation, slot piv.Slot, state setupCardSlot, cert *x509.Certificate, pinPolicy piv.PINPolicy, touchPolicy piv.TouchPolicy) (bool, error) {
+	if !state.occupied || !state.knownPolicy ||
+		setupPublicAlgorithm(state.info.PublicKey) != piv.AlgorithmEC384 ||
+		(state.info.Algorithm != 0 && state.info.Algorithm != piv.AlgorithmEC384) ||
+		state.info.PINPolicy != pinPolicy || state.info.TouchPolicy != touchPolicy ||
+		cert == nil || declaresPIVHybrid(cert) {
+		return false, nil
+	}
+	expected, err := classicalCertificate(state.info.PublicKey)
+	if err != nil || !bytes.Equal(cert.Raw, expected.Raw) {
+		return false, nil
+	}
+	obj, err := readPendingSetupPQObject(yk, card, s, plan, byte(slot.Key))
+	if err != nil && !errors.Is(err, piv.ErrNotFound) && !errors.Is(err, errForeignCardPQObject) {
+		return false, err
+	}
+	hasHybrid := obj != nil && obj.hybrid >= 0 && bytes.Equal(obj.binding, cardSlotBinding(plan.cardSlots, byte(slot.Key)))
+	clearCardPQObject(obj)
+	return !hasHybrid, nil
 }
 
 func preparePendingReplacementRecovery(yk runtimeToken, card pqObjectReader, s setupState, plan *setupReconciliation) error {
@@ -150,6 +283,10 @@ func preparePendingReplacementRecovery(yk runtimeToken, card pqObjectReader, s s
 			continue
 		}
 		owned, hasHybrid := obj.ownsHybrid(), obj.hybrid >= 0
+		var entryType byte
+		if owned {
+			entryType = obj.entries[obj.hybrid].entryType
+		}
 		clearCardPQObject(obj)
 		if !owned {
 			if i, ok := selected[slot]; ok && hasHybrid && !plan.changes[i].slot.isSplit() {
@@ -165,6 +302,11 @@ func preparePendingReplacementRecovery(yk runtimeToken, card pqObjectReader, s s
 			return fmt.Errorf(setupMsgUnselectedPendingSeed, slot)
 		}
 		change := &plan.changes[i]
+		if change.replacesOwnedHybrid() {
+			if err := recordPreviousSlotSealing(plan, slot, entryType); err != nil {
+				return err
+			}
+		}
 		if change.skip {
 			return fmt.Errorf(setupMsgInterruptedHybrid, slot)
 		}
@@ -172,6 +314,9 @@ func preparePendingReplacementRecovery(yk runtimeToken, card pqObjectReader, s s
 			continue
 		}
 		if change.generate || !change.slot.isSplit() {
+			if change.slot.isClassicalP384() && !change.staleCertificate {
+				return fmt.Errorf(setupMsgInterruptedHybrid, slot)
+			}
 			// The old certificate may have been removed just before
 			// key generation. Authenticate the still-current seed.
 			change.generate = true
@@ -231,6 +376,13 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		}
 		public := plan.cardSlots[uint32(slot)].info.PublicKey
 		binding := cardSlotBinding(plan.cardSlots, slot)
+		oldPublic, oldBinding, staleClassicalHybrid, err := staleClassicalHybridBinding(*change)
+		if err != nil {
+			return nil, err
+		}
+		if staleClassicalHybrid {
+			public, binding = oldPublic, oldBinding
+		}
 		obj, err := readCardPQObjectBound(card, slot, binding, true)
 		if err != nil {
 			return nil, err
@@ -242,14 +394,15 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		if !obj.ownsHybrid() {
 			return nil, fmt.Errorf(setupMsgPendingSeedNotOwned, slot)
 		}
-		sealed := cardSlotSealed(plan.cardSlots, slot)
+		sealed := previousSlotSealed(*plan, slot)
 		entryType := obj.entries[obj.hybrid].entryType
 		if (entryType != cardPQEntryPlain && entryType != cardPQEntrySealed) ||
 			(entryType == cardPQEntrySealed) != sealed {
 			return nil, fmt.Errorf(setupMsgPendingHybridPolicyMismatch, slot)
 		}
 		cert, err := yk.Certificate(change.slot.Slot)
-		if !errors.Is(err, piv.ErrNotFound) && (err != nil || !change.staleCertificate || cert == nil || change.certificate == nil || !bytes.Equal(cert.Raw, change.certificate.Raw)) {
+		allowedCertificate := change.staleCertificate || (change.slot.isClassicalP384() && plan.dropPQ[slot] && change.replacementCertificate() != nil)
+		if !errors.Is(err, piv.ErrNotFound) && (err != nil || !allowedCertificate || cert == nil || change.certificate == nil || !bytes.Equal(cert.Raw, change.certificate.Raw)) {
 			return nil, fmt.Errorf(setupMsgPendingCertificateNotEmpty, slot)
 		}
 		seed, oid, err := openHybridSeed(obj, key, slot, sealed)
@@ -277,6 +430,15 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 		clear(seed)
 		if err != nil {
 			return nil, fmt.Errorf(setupMsgDerivePendingHybrid, slot, err)
+		}
+		if staleClassicalHybrid {
+			expected, err := hybridRecordFromCertificate(change.certificate, change.slot.Slot)
+			if err != nil {
+				return nil, fmt.Errorf(setupMsgReadHybrid, change.slot.Slot, err)
+			}
+			if !bytes.Equal(record.Pub, expected.Pub) {
+				return nil, fmt.Errorf(setupMsgHybridBindingMismatch, change.slot.Slot)
+			}
 		}
 		clearCardPQObject(obj)
 		if !plan.dropPQ[slot] && stored.pqSuite() != change.slot.pqSuite() {

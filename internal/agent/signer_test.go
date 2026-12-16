@@ -25,11 +25,12 @@ import (
 
 type standaloneTestToken struct {
 	*enrollmentTestToken
-	key          *ecdsa.PrivateKey
-	preparations int
-	operations   int
-	secret       []byte
-	signErr      error
+	key           *ecdsa.PrivateKey
+	preparations  int
+	operations    int
+	secret        []byte
+	signErr       error
+	wantPINPolicy piv.PINPolicy
 }
 
 func (*standaloneTestToken) AttestationCertificate() (*x509.Certificate, error) {
@@ -39,7 +40,8 @@ func (*standaloneTestToken) Retries() (int, error) { return 3, nil }
 func (*standaloneTestToken) Close() error          { return nil }
 func (t *standaloneTestToken) PrivateKey(slot piv.Slot, public crypto.PublicKey, auth piv.KeyAuth) (crypto.PrivateKey, error) {
 	t.preparations++
-	if slot != piv.SlotKeyManagement || !t.key.PublicKey.Equal(public) || auth.PINPrompt == nil {
+	if slot != piv.SlotKeyManagement || !t.key.PublicKey.Equal(public) || auth.PINPolicy != t.wantPINPolicy ||
+		(auth.PINPrompt == nil) != (t.wantPINPolicy == piv.PINPolicyNever) {
 		return nil, errors.New("unexpected private-key request")
 	}
 	return &standaloneTestPrivateKey{token: t}, nil
@@ -381,6 +383,91 @@ func TestLegacyP256CertificateSigningAndECDH(t *testing.T) {
 	sig, err = a.SignWithFlags(public, peer.PublicKey().Bytes(), SignatureFlagECDH)
 	if err != nil || sig.Format != KeyAlgoECDH256 || len(sig.Blob) != 36 || !bytes.Equal(sig.Blob[4:], want) {
 		t.Fatalf("legacy P-256 ECDH failed: %v", err)
+	}
+}
+
+func TestClassicalP384SigningAndRejectsECDH(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := p256.ECDH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeSignature, Provider: "legacy", SignatureAlgorithm: ssh.KeyAlgoECDSA384}
+	card := &standaloneTestToken{
+		enrollmentTestToken: &enrollmentTestToken{serial: 964, version: piv.Version{Major: 5, Minor: 4},
+			infos: map[piv.Slot]piv.KeyInfo{sc.Slot: {Algorithm: piv.AlgorithmEC384, PublicKey: key.Public(), PINPolicy: piv.PINPolicyNever}}},
+		key:           key,
+		wantPINPolicy: piv.PINPolicyNever,
+	}
+	public, err := configuredPublicKey(card, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{session: &ykSession{token: card, serial: card.serial, slots: []slotConfig{sc}}, slotConfig: sc}
+	message := []byte("standalone P-384 signing")
+	sig, err := a.SignWithFlags(public, message, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig.Format != ssh.KeyAlgoECDSA384 || public.Verify(message, sig) != nil {
+		t.Fatal("invalid P-384 signature")
+	}
+	before := card.operations
+	if _, err := a.SignWithFlags(public, peer.PublicKey().Bytes(), SignatureFlagECDH); err == nil || card.operations != before {
+		t.Fatal("ECDH was accepted or reached the P-384 signing key")
+	}
+	if _, err := unpairedPublicKey(sc, p256.Public()); err == nil {
+		t.Fatal("P-384 slot accepted a P-256 key")
+	}
+}
+
+func TestPrintClassicalP384WithLegacyAttestation(t *testing.T) {
+	device, slotCert := legacyAttestationFixture(t)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attested := *slotCert
+	attested.PublicKey = key.Public()
+	token := &legacyAttestationToken{
+		enrollmentTestToken: enrollmentTestToken{serial: 12345678, version: piv.Version{Major: 4, Minor: 3, Patch: 7}},
+		deviceCert:          device,
+		slotCert:            &attested,
+	}
+	sc := slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, Provider: "legacy", SignatureAlgorithm: ssh.KeyAlgoECDSA384}
+	public, err := ssh.NewPublicKey(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := printKeys(&out, token, []slotConfig{sc}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out.Bytes(), ssh.MarshalAuthorizedKey(public)) {
+		t.Fatalf("dump did not use the attested key without a certificate: %s", &out)
+	}
+	stale, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token.certs = map[piv.Slot]*x509.Certificate{sc.Slot: {PublicKey: stale.Public()}}
+	_, verifyErr := verifyClassicalP384Slot(token, token.serial, sc, nil)
+	if verifyErr == nil {
+		t.Fatal("runtime verifier accepted a stale certificate")
+	}
+	out.Reset()
+	if err := printKeys(&out, token, []slotConfig{sc}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(out.Bytes(), ssh.MarshalAuthorizedKey(public)) || !bytes.Contains(out.Bytes(), []byte(verifyErr.Error())) {
+		t.Fatalf("dump did not reject the stale certificate: %s", &out)
 	}
 }
 

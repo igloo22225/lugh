@@ -137,7 +137,9 @@ while recovery is pending.
 If an older setup left **owned hybrid seeds but no recovery file or public
 manifest**, rerun setup with the original, complete configuration. Setup must
 account for every owned seed on affected firmware and authenticate the hybrid
-identities against their certificates and live slot keys. It reuses matching public shards or selects another bank,
+identities against their certificates and live slot keys. It also preserves matching configured
+standalone P-384 slots and prompts before excluding an omitted slot holding an unsigned P-384
+certificate matching Lugh's format. It reuses matching public shards or selects another bank,
 then creates the missing manifest. It refuses a repair requiring key generation, replacement or
 removal. It does not stage or rewrite certificates, seeds, Iris or credentials. If setup proposes
 key changes instead of metadata recovery, stop.

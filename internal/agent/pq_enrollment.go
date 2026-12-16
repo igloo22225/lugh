@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"github.com/igloo22225/lugh/internal/pqwire"
+	"golang.org/x/crypto/ssh"
 )
 
 // runtimeToken permits all resolution and binding checks to run against a card
@@ -106,6 +107,7 @@ type enrollmentPins struct {
 	Slots                []enrollmentSlot
 	Records              []enrollmentRecord
 	NativeReplacements   []nativeReplacement
+	PendingClassical     []classicalReplacement
 	ExternalReplacements []externalHybridReplacement
 }
 
@@ -139,6 +141,30 @@ func (r nativeReplacement) configs() (classical, pq slotConfig) {
 		Provider: "hardware", PostQuantum: PostQuantumClassical, KEMCurve: r.KEMCurve,
 		SignatureAlgorithm: r.SignatureAlgorithm, pinPolicy: r.PINPolicy}
 	return classical, pq
+}
+
+// A pending standalone P-384 enrollment reserves its slot across interrupted
+// setups on non-staged firmware, where no PQ seed proves the slot or policies.
+// Configless retries refuse; same-config retries can finish publication without
+// regenerating a key whose deterministic certificate already matches.
+type classicalReplacement struct {
+	Slot        uint8
+	Name        string
+	SkipTouch   bool
+	PINPolicy   piv.PINPolicy
+	TouchPolicy piv.TouchPolicy
+}
+
+func (r classicalReplacement) config() slotConfig {
+	slot, _ := lookupSlotID(uint32(r.Slot))
+	return slotConfig{
+		Slot:               slot,
+		Name:               r.Name,
+		Purpose:            PurposeSignature,
+		Provider:           "legacy",
+		SignatureAlgorithm: ssh.KeyAlgoECDSA384,
+		SkipTouch:          r.SkipTouch,
+	}
 }
 
 type enrollmentSlot struct {
@@ -310,9 +336,59 @@ func makeEnrollmentPins(yk runtimeToken, serial uint32, slots []slotConfig, inde
 	return p, nil
 }
 
+func verifyClassicalP384SlotInfo(yk runtimeToken, serial uint32, sc slotConfig, pinnedPublic []byte) (ssh.PublicKey, piv.KeyInfo, error) {
+	cert, err := readClassicalCertificate(yk, sc.Slot)
+	if err != nil && !errors.Is(err, piv.ErrNotFound) {
+		return nil, piv.KeyInfo{}, err
+	}
+	info, err := splitKeyInfo(yk, serial)(sc.Slot)
+	if err != nil {
+		return nil, piv.KeyInfo{}, err
+	}
+	pub, err := unpairedPublicKey(sc, info.PublicKey)
+	if err != nil {
+		return nil, piv.KeyInfo{}, err
+	}
+	if cert != nil && !setupPublicEqual(cert.PublicKey, info.PublicKey) {
+		return nil, piv.KeyInfo{}, fmt.Errorf(enrollmentPinnedKeyChanged, sc.Slot)
+	}
+	if pinnedPublic != nil && !bytes.Equal(pub.Marshal(), pinnedPublic) {
+		return nil, piv.KeyInfo{}, fmt.Errorf(enrollmentPinnedKeyChanged, sc.Slot)
+	}
+	if card, ok := yk.(pqObjectReader); ok {
+		binding, err := cardKeyBinding(info.PublicKey)
+		if err != nil {
+			return nil, piv.KeyInfo{}, err
+		}
+		obj, err := readCardPQObjectBound(card, byte(sc.Slot.Key), binding, true)
+		if err != nil && !errors.Is(err, piv.ErrNotFound) && !errors.Is(err, errForeignCardPQObject) {
+			return nil, piv.KeyInfo{}, err
+		}
+		if obj != nil {
+			hasHybrid := obj.hybrid >= 0
+			clearCardPQObject(obj)
+			if hasHybrid {
+				return nil, piv.KeyInfo{}, fmt.Errorf(enrollmentClassicalP384HybridConflict, sc.Slot)
+			}
+		}
+	}
+	return pub, info, nil
+}
+
+func verifyClassicalP384Slot(yk runtimeToken, serial uint32, sc slotConfig, pinnedPublic []byte) (ssh.PublicKey, error) {
+	pub, _, err := verifyClassicalP384SlotInfo(yk, serial, sc, pinnedPublic)
+	return pub, err
+}
+
 func verifyPinnedToken(yk runtimeToken, p *enrollmentPins, slots []slotConfig) error {
 	for i, sc := range slots {
 		if sc.isSplit() || sc.componentOnly() {
+			continue
+		}
+		if sc.isClassicalP384() {
+			if _, err := verifyClassicalP384Slot(yk, p.Serial, sc, p.Slots[i].Public); err != nil {
+				return err
+			}
 			continue
 		}
 		pub, err := configuredPublicKey(yk, sc)
@@ -525,6 +601,31 @@ func checkUnpinnedPQState(yk runtimeToken) error {
 	return nil
 }
 
+func verifyEnrolledClassicalP384(yk runtimeToken, serial uint32, pins *enrollmentPins, sc slotConfig) error {
+	if pins != nil {
+		if slices.ContainsFunc(pins.Records, func(r enrollmentRecord) bool {
+			return r.Slot == byte(sc.Slot.Key)
+		}) || slices.ContainsFunc(pins.Slots, func(p enrollmentSlot) bool {
+			return p.Slot == sc.Slot.Key && (p.Provider == "split" || p.Provider == "hardware" || p.Pair != 0)
+		}) {
+			return fmt.Errorf(enrollmentClassicalP384HybridConflict, sc.Slot)
+		}
+		i := slices.IndexFunc(pins.Slots, func(p enrollmentSlot) bool {
+			return p.Slot == sc.Slot.Key && p.Pair == 0 && p.Provider == "legacy" &&
+				p.Purpose == PurposeSignature && p.Role == "" && p.SignatureAlgorithm == ssh.KeyAlgoECDSA384
+		})
+		if i >= 0 {
+			_, err := verifyClassicalP384Slot(yk, serial, sc, pins.Slots[i].Public)
+			return err
+		}
+	}
+	err := fmt.Errorf(enrollmentClassicalP384NotProvisioned, slotDisplayName(sc))
+	if pins == nil {
+		err = setupRecoveryHint(yk, err)
+	}
+	return err
+}
+
 func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error) {
 	if yk.Version() == (piv.Version{Patch: 1}) {
 		return nil, errors.New(enrollmentUnresolvedFirmware)
@@ -561,6 +662,13 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 		}
 		if pins == nil && hasSplitSlots(slots) {
 			return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
+		}
+		for _, sc := range slots {
+			if sc.isClassicalP384() {
+				if err := verifyEnrolledClassicalP384(yk, serial, pins, sc); err != nil {
+					return nil, err
+				}
+			}
 		}
 		for _, sc := range cfg.Slots {
 			if !sc.isPaired() || sc.componentOnly() {
@@ -673,7 +781,7 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 		return finish(slots, err)
 	}
 	pins, err := readEnrollmentPinsForSetup(yk, serial, true)
-	if err == nil && pins.Pending && len(pins.ExternalReplacements) != 0 {
+	if err == nil && pins.Pending && (len(pins.ExternalReplacements) != 0 || len(pins.PendingClassical) != 0) {
 		return nil, errors.New(enrollmentPendingNeedsConfig)
 	}
 	if err == nil && len(pins.NativeReplacements) != 0 {

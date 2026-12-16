@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"github.com/igloo22225/lugh/internal/pqwire"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestConfigRejectsInvalidIdentities(t *testing.T) {
@@ -31,6 +33,10 @@ func TestConfigRejectsInvalidIdentities(t *testing.T) {
 		{"duplicate physical aliases", "identities:\n  - name: first\n    algorithm: ssh-classical\n    piv-slot: Authentication\n  - name: second\n    algorithm: ecdh-classical\n    piv-slot: \"9a\"\n"},
 		{"duplicate socket names", "identities:\n  - name: login\n    algorithm: ssh-classical\n    piv-slot: \"9a\"\n  - name: login\n    algorithm: ecdh-classical\n    piv-slot: \"9d\"\n"},
 		{"unsupported algorithm", "identities:\n  - algorithm: mlkem768\n    piv-slot: \"9d\"\n"},
+		{"P-384 without opt-in", "identities:\n  - algorithm: ecdsa-sha2-nistp384\n    piv-slot: \"9a\"\n"},
+		{"conditional P-384 without opt-in", "identities:\n  - algorithm: ecdsa-sha2-nistp384\n    piv-slot: \"9a\"\n    requires: pre57\n"},
+		{"opt-in on hybrid", "identities:\n  - algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n    allow-non-pq: true\n"},
+		{"P-384 with PQ slot", "identities:\n  - algorithm: ecdsa-sha2-nistp384\n    piv-slot: \"9a\"\n    pq-slot: \"9c\"\n    allow-non-pq: true\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "agent.yaml")
@@ -39,8 +45,24 @@ func TestConfigRejectsInvalidIdentities(t *testing.T) {
 			}
 			if _, err := loadConfig(path); err == nil {
 				t.Fatalf("accepted invalid configuration:\n%s", tc.yaml)
+			} else if tc.name == "P-384 with PQ slot" && !strings.Contains(err.Error(), fmt.Sprintf(msgConfigClassicalSlotRequired, ssh.KeyAlgoECDSA384)) {
+				t.Fatalf("expected classical slot error, got: %v", err)
 			}
 		})
+	}
+}
+
+func TestConfigHardwarePQSlotRequiresHardwareBuild(t *testing.T) {
+	if hardwarePQEnabled {
+		t.Skip("software build only")
+	}
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	data := "identities:\n  - algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n    pq-slot: \"9c\"\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); !errors.Is(err, errHardwareBuildRequired) {
+		t.Fatalf("expected hardware build error, got: %v", err)
 	}
 }
 
@@ -125,6 +147,7 @@ func TestIdentityAlgorithms(t *testing.T) {
 		curve     string
 	}{
 		{"ssh-classical", "    piv-slot: \"9a\"\n", piv.SlotAuthentication, "Authentication", PurposeSignature, "legacy", "", ""},
+		{"ecdsa-sha2-nistp384", "    piv-slot: \"9a\"\n    allow-non-pq: true\n", piv.SlotAuthentication, "Authentication", PurposeSignature, "legacy", ssh.KeyAlgoECDSA384, ""},
 		{"ssh-mldsa87-p384", "    piv-slot: \"9a\"\n", piv.SlotAuthentication, "Authentication", PurposeSignature, "split", pqwire.KeyAlgoMLDSA87P384, ""},
 		{"mlkem768x25519", "    piv-slot: \"9d\"\n", piv.SlotKeyManagement, "KeyManagement", PurposeEncryption, "split", "", ""},
 		{"mlkem768p384", "    piv-slot: \"9d\"\n", piv.SlotKeyManagement, "KeyManagement", PurposeEncryption, "split", "", "p384"},
@@ -145,6 +168,9 @@ func TestIdentityAlgorithms(t *testing.T) {
 				sc.pinPolicy != piv.PINPolicyAlways || sc.touchPolicy != piv.TouchPolicyCached ||
 				sc.KEMCurve != tc.curve {
 				t.Fatalf("identity %s: %+v", tc.algorithm, sc)
+			}
+			if sc.isClassicalP384() != (tc.algorithm == ssh.KeyAlgoECDSA384) {
+				t.Fatalf("identity %s has unexpected classical P-384 classification", tc.algorithm)
 			}
 		})
 	}
