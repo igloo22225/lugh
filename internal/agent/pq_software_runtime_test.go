@@ -309,11 +309,19 @@ func TestOfflineStartAdoptsCardEnrollment(t *testing.T) {
 
 	// Started without the card: only the default socket exists.
 	base := filepath.Join(shortSocketDir(t), "agent")
-	s := &ykSession{socketPath: base, offline: true, connect: func() (agentToken, error) { return card, nil }}
-	s.slots, err = offlineRuntimeSlots(parsedConfig{})
-	if err != nil {
+	s := &ykSession{
+		socketPath: base,
+		connect: func() (agentToken, error) {
+			return nil, errors.New(msgNoYubiKey)
+		},
+	}
+	if err := s.discoverSlots(); err != nil {
 		t.Fatal(err)
 	}
+	if len(s.slots) != 1 {
+		t.Fatalf("offline startup slots = %+v, want one", s.slots)
+	}
+	s.connect = func() (agentToken, error) { return card, nil }
 	if err := s.listen(s.slots[0]); err != nil {
 		t.Fatal(err)
 	}

@@ -163,7 +163,10 @@ Hardware builds present an additional challenge. NIST has not standardized on po
 
 ### Conflicts with `gpg-agent`, Yubikey Manager, and other users of PIV
 
-`lugh` takes a persistent transaction so the YubiKey will cache the PIN after first use. Unfortunately, this makes the YubiKey PIV and PGP applets unavailable to any other applications, like `gpg-agent` and Yubikey Manager. Our upstream [is investigating solutions to this annoyance](https://github.com/go-piv/piv-go/issues/47).
+`lugh` briefly accesses the YubiKey at startup to discover and validate its slots, then releases it.
+The first client request that needs card access, such as listing keys, opens a persistent transaction so the YubiKey can cache the PIN.
+While the transaction is open, the YubiKey's PIV and PGP applets are unavailable to other applications like `gpg-agent` and Yubikey Manager.
+Our upstream [is investigating solutions to this annoyance](https://github.com/go-piv/piv-go/issues/47).
 
 If you need `lugh` to release its lock on the YubiKey, send it a hangup signal or use `ssh-add`'s "delete all identities" flag. Likewise, you might have to kill `gpg-agent` after use for it to release its own lock.
 
