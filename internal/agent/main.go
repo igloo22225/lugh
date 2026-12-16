@@ -265,28 +265,14 @@ func runAgent(socketPath string, cfg parsedConfig) {
 
 	// All agents share a single YubiKey session and mutex, since PIV
 	// smartcards can only handle one transaction at a time.
-	yks := &ykSession{cfg: cfg, socketPath: socketPath, connect: func() (agentToken, error) { return openYK() }, notify: showNotification}
-	var err error
-	if yk, openErr := yks.connect(); openErr == nil {
-		if isYKPINBlocked(yk) {
-			logPINLockout()
-		}
-		yks.slots, err = resolveRuntimeSlots(yk, cfg)
-		if err == nil && !cfg.ExplicitSlots && upstreamUpgradeAvailable(yk) {
-			log.Printf(daemonPQUpgradeSuggestion, socketPath)
-		}
-		if err == nil {
-			err = yks.setToken(yk, true)
-		}
-		if err != nil {
-			yk.Close()
-		}
-	} else {
-		yks.slots, err = offlineRuntimeSlots(cfg)
-		yks.offline = true
+	yks := &ykSession{
+		cfg:        cfg,
+		socketPath: socketPath,
+		connect:    func() (agentToken, error) { return openYK() },
+		notify:     showNotification,
 	}
-	if err != nil {
-		log.Fatalln(daemonConfigMismatch, err)
+	if err := yks.discoverSlots(); err != nil {
+		log.Fatal(err)
 	}
 
 	yks.mu.Lock()
@@ -426,6 +412,43 @@ type agentToken interface {
 	PrivateKey(piv.Slot, crypto.PublicKey, piv.KeyAuth) (crypto.PrivateKey, error)
 	Retries() (int, error)
 	Close() error
+}
+
+// discoverSlots initializes a fresh session before opening any listeners.
+func (s *ykSession) discoverSlots() error {
+	yk, err := s.connect()
+	if err != nil {
+		s.offline = true
+		s.slots, err = offlineRuntimeSlots(s.cfg)
+		if err != nil {
+			return fmt.Errorf(daemonConfigMismatch, err)
+		}
+		return nil
+	}
+	if isYKPINBlocked(yk) {
+		logPINLockout()
+	}
+	s.slots, err = resolveRuntimeSlots(yk, s.cfg)
+	if err == nil && !s.cfg.ExplicitSlots && upstreamUpgradeAvailable(yk) {
+		log.Printf(daemonPQUpgradeSuggestion, s.socketPath)
+	}
+	if err == nil {
+		err = s.setToken(yk, true)
+	}
+	if err != nil {
+		err = fmt.Errorf(daemonConfigMismatch, err)
+		if closeErr := yk.Close(); closeErr != nil {
+			return errors.Join(err,
+				fmt.Errorf(daemonStartupCloseFailed, closeErr))
+		}
+		return err
+	}
+
+	// Release the exclusive connection until a client needs card access.
+	if err := s.closeToken(); err != nil {
+		return fmt.Errorf(daemonStartupCloseFailed, err)
+	}
+	return nil
 }
 
 func (s *ykSession) setToken(token agentToken, validate bool) error {
