@@ -116,7 +116,13 @@ Host *
 
 ### Configuration and multiple identities
 
-Yubikeys contain at least 4 keyslots, with keys on firmware >= 4.0 having 24 keyslots (9A-9E, 82-95, hexidecimal). Identities are configured in the optional configuration file, passed with `-config` to both `-setup` and the agent:
+Yubikeys contain at least 4 keyslots, with keys on firmware >= 4.0 having 24 keyslots (9A-9E, 82-95, hexadecimal).
+Setup, dump, the agent, and offline attestation verification look for `$XDG_CONFIG_HOME/lugh/config.yaml`, or `$HOME/.config/lugh/config.yaml` if `XDG_CONFIG_HOME` is unset, empty, or relative.
+A missing default file is ignored, but an unreadable or invalid file is an error.
+Use `-config FILE` to require a specific file or `-config=` to run without one.
+Storage and PIV reset do not read config or accept `-config`.
+
+For example, to configure a signing key and an encryption key:
 
 ```
 attestation: false
@@ -140,7 +146,8 @@ identities:
 
 Each identity gets its own socket: with `-l /opt/homebrew/var/run/lugh` and `name: main`, the socket is `/opt/homebrew/var/run/lugh-main`. `name: ""` uses the path itself, and omitting `name` uses the slot name (`Authentication`, `Signature`, ...). See [config_example.yaml](config_example.yaml).
 
-An optional `emoji: 🔑` on an identity appears in its touch popup to help mentally distinguish keys and to increase the chance that an attacker requesting a signature on the wrong key is identified. Emoji are read from the config, so pass `-config` to the agent to see them. 
+An optional `emoji: 🔑` on an identity appears in its touch popup to help mentally distinguish keys and to increase the chance that an attacker requesting a signature on the wrong key is identified.
+The agent reads emoji from the configuration file, not from the YubiKey.
 
 Setup saves the layout on the YubiKey. Assuming all keys were generated on this version of lugh, the agent works without the config file once setup has been completed. To add identities, rerun `lugh -setup -config ...`: it shows what will change, keeps existing enrolled identities that match the config, and keeps everything not in the config. If a key really has to be replaced, it says so and asks you to type a confirmation. Check your SSH authorized keys and anything encrypted to that key first.
 

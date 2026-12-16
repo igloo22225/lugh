@@ -23,6 +23,62 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func TestLoadCLIConfig(t *testing.T) {
+	home, xdg := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fallback := filepath.Join(home, ".config", "lugh", "config.yaml")
+	write(fallback, "attestation: true\n")
+	for _, dir := range []string{"", "relative"} {
+		t.Setenv("XDG_CONFIG_HOME", dir)
+		cfg, loaded, err := loadCLIConfig("", false)
+		if err != nil || !loaded || !cfg.Attestation {
+			t.Fatalf("HOME config not loaded for XDG %q: %v", dir, err)
+		}
+	}
+
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	path := filepath.Join(xdg, "lugh", "config.yaml")
+	if _, loaded, err := loadCLIConfig("", false); err != nil || loaded {
+		t.Fatalf("missing XDG config: loaded=%t, err=%v", loaded, err)
+	}
+	if _, _, err := loadCLIConfig(path, true); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing explicit config: %v", err)
+	}
+
+	write(path, `identities:
+  - name: login
+    algorithm: ssh-classical
+    piv-slot: "9a"
+`)
+	cfg, loaded, err := loadCLIConfig("", false)
+	if err != nil || !loaded || !cfg.ExplicitSlots || cfg.Attestation ||
+		len(cfg.Slots) != 1 || cfg.Slots[0].Name != "login" {
+		t.Fatalf("XDG identities: %+v, %v", cfg, err)
+	}
+
+	write(path, "identities: [\n")
+	if _, _, err := loadCLIConfig("", false); err == nil {
+		t.Fatal("ignored malformed XDG config")
+	}
+	if _, loaded, err := loadCLIConfig("", true); err != nil || loaded {
+		t.Fatalf("-config=: loaded=%t, err=%v", loaded, err)
+	}
+	cfg, loaded, err = loadCLIConfig(fallback, true)
+	if err != nil || !loaded || !cfg.Attestation {
+		t.Fatalf("explicit config did not override XDG: %v", err)
+	}
+}
+
 func TestConfigRejectsInvalidIdentities(t *testing.T) {
 	for _, tc := range []struct {
 		name string
