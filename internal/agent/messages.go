@@ -379,12 +379,13 @@ const (
 	setupMsgKEMConfigurationRequired = "generating KEM for %s requires the original or an explicit YAML configuration"
 	setupMsgAlreadyComplete          = "✅ Setup is already complete; no keys or enrollment metadata changed."
 	setupMsgExistingDevice           = "Existing device configuration detected."
-	setupMsgSkippedClassical         = "⚠️  %s: P-256 key generation is no longer supported.\n"
+	setupMsgSkippedClassical         = "⚠️  %s: Standalone P-256 key generation is no longer supported.\n"
 	setupMsgExistingEnrollment       = "Existing enrollment found; keeping matching identities."
 	setupMsgPairedBaseIdentity       = "🔗 %s (paired identity on the base socket)\n"
 	setupMsgPairedNamedIdentity      = "🔗 %s (paired %s identity)\n"
 	setupMsgPairEd25519Detail        = " (Ed25519, classical)"
 	setupMsgPairX25519Detail         = " (X25519, classical)"
+	setupMsgPairP256Detail           = " (P-256, classical)"
 	setupMsgPairP384Detail           = " (P-384, classical)"
 	setupMsgPairMLDSA44Detail        = " (ML-DSA-44, post-quantum)"
 	setupMsgPairMLDSA87Detail        = " (ML-DSA-87, post-quantum)"
@@ -723,6 +724,7 @@ const (
 
 	enrollmentClassicalP384NotProvisioned = "classical P-384 identity %s is not in the on-card enrollment; run lugh -setup with the same -config to recover or provision it"
 	enrollmentClassicalP384HybridConflict = "slot %s is enrolled as part of a post-quantum hybrid and cannot be used as a standalone P-384 identity"
+	enrollmentLegacyHybridConflict        = "slot %s is enrolled as a hybrid identity and cannot be configured as a standalone legacy identity"
 	enrollmentPendingNeedsConfig          = "incomplete enrollment provisioning in progress; rerun lugh -setup with your original -config (or, for a configless setup, pass a -config naming the interrupted slot)"
 )
 

@@ -76,7 +76,7 @@ gnupg_home=${GNUPGHOME:-$real_home/.gnupg}
 scratch= log_file= agent_pid= active_config= firmware= model= reader= final_state='not modified'
 is_fips=false is_native=false ykman_has_reader=false
 stage=preflight check=preflight stage_index=-1
-stage_names=('fresh setup' 'expand signing + KEM + classical P-384' 'identical setup / idempotence' 'replace 9a signing with KEM' 'replace 9a KEM with signing')
+stage_names=('fresh setup' 'expand signing + KEM + classical P-384 + P-256 KEM' 'identical setup / idempotence' 'replace 9a signing with KEM' 'replace 9a KEM with signing')
 stage_results=('NOT RUN' 'NOT RUN' 'NOT RUN' 'NOT RUN' 'NOT RUN')
 preflight_status='NOT RUN' reset_status='NOT RUN'
 coverage_gaps=('interruption/foreign-object/Iris-export/full-capacity testing: outside this linear release exercise')
@@ -117,7 +117,7 @@ print_status_board() {
         printf 'Failed check: %s\n' "$check"
         printf 'Result: FAILED (exit %s); later stages were not run.\n' "$rc"
     else
-        printf 'Result: OK — all five lifecycle stages and 17 crypto checks (exit 0).\n'
+        printf 'Result: OK — all five lifecycle stages and 21 crypto checks (exit 0).\n'
     fi
     for gap in "${coverage_gaps[@]}"; do printf 'SKIP %s\n' "$gap"; done
 }
@@ -293,7 +293,7 @@ show_setup_output() {
         line+=$char
         printf '%s' "$char"
         case $line in
-            'ssh-mldsa44-ed25519 '|'ssh-mldsa87-p384 '|'mlkem768x25519 '|'mlkem768p384 '|'ecdsa-sha2-nistp384 ')
+            'ssh-mldsa44-ed25519 '|'ssh-mldsa87-p384 '|'mlkem768x25519 '|'mlkem768p256 '|'mlkem768p384 '|'ecdsa-sha2-nistp384 ')
                 rest=
                 IFS= read -r rest || true
                 log "$line$rest"
@@ -305,7 +305,7 @@ show_setup_output() {
 }
 
 # These explicit profiles are intentionally small, with no YAML parsing. Native
-# PQ slots are pinned outside the three classical slots, including on first setup.
+# PQ slots are pinned outside the classical slots, including on first setup.
 identity() {
     local name=$1 algorithm=$2 slot=$3 pqslot=${4:-}
     printf '  - name: %s\n    algorithm: %s\n    piv-slot: "%s"\n' "$name" "$algorithm" "$slot"
@@ -317,20 +317,24 @@ identity() {
     fi
 }
 
+sibling_roles=(control kem p384 kemp256)
+sibling_identities() {
+    identity control "$sign_alg" 9c 94
+    identity kem "$kem_alg" 9d 93
+    identity p384 ecdsa-sha2-nistp384 82
+    identity kemp256 mlkem768p256 83 92
+}
+
 write_configs() {
     { printf 'attestation: false\nidentities:\n'; identity main "$sign_alg" 9a 95; } > "$scratch/fresh.yaml"
     {
         cat "$scratch/fresh.yaml"
-        identity control "$sign_alg" 9c 94
-        identity kem "$kem_alg" 9d 93
-        identity p384 ecdsa-sha2-nistp384 82
+        sibling_identities
     } > "$scratch/expanded.yaml"
     {
         printf 'attestation: false\nidentities:\n'
         identity main "$kem_alg" 9a 95
-        identity control "$sign_alg" 9c 94
-        identity kem "$kem_alg" 9d 93
-        identity p384 ecdsa-sha2-nistp384 82
+        sibling_identities
     } > "$scratch/replaced.yaml"
     printf '\nLab policies: PIN once, touch ALWAYS. Touch when prompted.\n'
     for config in fresh expanded replaced; do
@@ -380,13 +384,15 @@ snapshot() {
     agent -dump -config= 2>> "$log_file" | tee "$scratch/$name.dump" >> "$log_file"
     detail "public snapshot $name/main"
     extract_key "$scratch/$name.dump" "$main_label" "$main_alg" "$scratch/$name.main.pub"
-    if [[ $count == 4 ]]; then
+    if [[ $count == 5 ]]; then
         detail "public snapshot $name/control"
         extract_key "$scratch/$name.dump" "$control_label" "$sign_alg" "$scratch/$name.control.pub"
         detail "public snapshot $name/kem"
         extract_key "$scratch/$name.dump" "$kem_label" "$kem_alg" "$scratch/$name.kem.pub"
         detail "public snapshot $name/p384"
         extract_key "$scratch/$name.dump" "$p384_label" ecdsa-sha2-nistp384 "$scratch/$name.p384.pub"
+        detail "public snapshot $name/kemp256"
+        extract_key "$scratch/$name.dump" "$kemp256_label" mlkem768p256 "$scratch/$name.kemp256.pub"
     fi
     final_state="$name: $count public identities read; 9a=$main_alg"
 }
@@ -541,11 +547,13 @@ if [[ $profile == p384 || $profile == native-p384 || $is_fips == true ]]; then
     kem_alg=mlkem768p384
 fi
 main_label='Authentication / main' control_label='Signature / control' kem_label='KeyManagement / kem' p384_label='Retired(82) / p384'
+kemp256_label='Retired(83) / kemp256'
 if [[ $is_native == true ]]; then
     # Native identities are printed under their PQ slot; classical halves are
     # component-only and deliberately absent from the public identity dump.
     # Standalone classical P-384 stays on its classical slot (82).
     main_label='Retired(95) / main' control_label='Retired(94) / control' kem_label='Retired(93) / kem'
+    kemp256_label='Retired(92) / kemp256'
 fi
 
 detail 'preflight isolated HOME'
@@ -599,7 +607,7 @@ logged openssl dgst -sha256 "$scratch/yubikeyverify"
 logged go version -m "$scratch/yubikeyverify"
 logged "$scratch/yubikeyverify" -help
 printf 'Selected profile: %s | actual build: %s | firmware: %s\n' "$profile" "$build" "$firmware"
-printf 'Selected model: %s | FIPS model: %s | signing: %s | KEM: %s | classical: ecdsa-sha2-nistp384\n' "$model" "$is_fips" "$sign_alg" "$kem_alg"
+printf 'Selected model: %s | FIPS model: %s | signing: %s | KEM: %s, mlkem768p256 | classical: ecdsa-sha2-nistp384\n' "$model" "$is_fips" "$sign_alg" "$kem_alg"
 write_configs
 pass 'preflight and build identification'
 preflight_status=OK
@@ -646,50 +654,50 @@ crypto fresh main
 finish_stage
 
 begin_stage
-printf 'This adds signing control (9c), KEM control (9d), and standalone classical P-384 (82).\n'
+printf 'This adds signing control (9c), KEM control (9d), standalone classical P-384 (82), and P-256 KEM (83).\n'
 printf 'Review and answer the agent\x27s non-PQ confirmation (YESNONPQ) below.\n'
 setup "$scratch/expanded.yaml"
-snapshot expanded "$sign_alg" 4
+snapshot expanded "$sign_alg" 5
 storage expanded
 same_key fresh expanded main
-pass 'expansion to four identities (including classical P-384)'
-crypto expanded main control kem p384
+pass 'expansion to five identities (including classical P-384 and P-256 KEM)'
+crypto expanded main "${sibling_roles[@]}"
 finish_stage
 
 begin_stage
 setup "$scratch/expanded.yaml"
-snapshot repeated "$sign_alg" 4
+snapshot repeated "$sign_alg" 5
 storage repeated
-for role in main control kem p384; do same_key expanded repeated "$role"; done
+for role in main "${sibling_roles[@]}"; do same_key expanded repeated "$role"; done
 if [[ $is_native != true ]]; then
     detail 'storage equality expanded -> repeated'
     cmp -s "$scratch/expanded.storage" "$scratch/repeated.storage" || die 'Storage report changed on identical setup.'
     pass 'identical setup storage unchanged (one repeat; not allocator/free-space proof)'
 fi
 pass 'idempotent setup'
-crypto repeated main control kem p384
+crypto repeated main "${sibling_roles[@]}"
 finish_stage
 
 begin_stage
-printf 'This overwrites the 9a test signing identity; control 9c, KEM 9d and classical P-384 82 must remain unchanged.\n'
+printf 'This overwrites the 9a test signing identity; signing (9c), KEM (9d), classical P-384 (82), and P-256 KEM (83) must remain unchanged.\n'
 if [[ $is_native == true ]]; then printf 'The 9a PQ half in slot 95 is also replaced.\n'; fi
 printf 'Review and answer the agent\x27s explicit replacement approval below.\n'
 setup "$scratch/replaced.yaml"
-snapshot replaced "$kem_alg" 4
-for role in control kem p384; do same_key repeated replaced "$role"; done
+snapshot replaced "$kem_alg" 5
+for role in "${sibling_roles[@]}"; do same_key repeated replaced "$role"; done
 pass 'signing -> KEM replacement'
-crypto replaced main control kem p384
+crypto replaced main "${sibling_roles[@]}"
 finish_stage
 
 begin_stage
 printf 'This destroys the 9a test KEM recipient. Data encrypted only to it becomes unrecoverable.\n'
 printf 'Review and answer the agent\x27s explicit replacement approval below.\n'
 setup "$scratch/expanded.yaml"
-snapshot restored "$sign_alg" 4
+snapshot restored "$sign_alg" 5
 changed_key fresh restored
-for role in control kem p384; do same_key replaced restored "$role"; done
+for role in "${sibling_roles[@]}"; do same_key replaced restored "$role"; done
 pass 'KEM -> fresh signing replacement'
-crypto restored main control kem p384
+crypto restored main "${sibling_roles[@]}"
 finish_stage
-printf 'Final keys: 9a signing (new), 9c signing control, 9d KEM control, 82 classical P-384 control; PIN once / touch always.\n'
+printf 'Final keys: 9a signing (new), 9c signing control, 9d KEM control, 82 classical P-384 control, 83 P-256 KEM control; PIN once / touch always.\n'
 success=true

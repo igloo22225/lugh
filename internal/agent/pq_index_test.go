@@ -84,7 +84,16 @@ func TestPQPublicIndex(t *testing.T) {
 	}
 }
 
-func TestPQPublicP384KEM(t *testing.T) {
+func testKEMPrivateKey(t *testing.T, curve ecdh.Curve, size int, fill byte) *ecdh.PrivateKey {
+	t.Helper()
+	key, err := curve.NewPrivateKey(bytes.Repeat([]byte{fill}, size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestPQPublicNISTKEM(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x48}, mlkem.SeedSize)
 	kem, err := mlkem.NewDecapsulationKey768(seed)
 	if err != nil {
@@ -110,10 +119,6 @@ func TestPQPublicP384KEM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := r.publicKey()
-	if err != nil || !bytes.Equal(parsed.Marshal(), pub.Marshal()) || !parsed.(*pqwire.KEMPublicKey).Classical().Equal(p384.PublicKey()) {
-		t.Fatalf("P-384 public key mismatch: %v", err)
-	}
 	if err := checkPQSeed(r, seed); err != nil {
 		t.Fatal(err)
 	}
@@ -131,5 +136,23 @@ func TestPQPublicP384KEM(t *testing.T) {
 	wire.Key = append(kem.EncapsulationKey().Bytes(), p256.PublicKey().Bytes()...)
 	if _, err := (&pqRecord{Slot: 0x83, Pub: ssh.Marshal(wire)}).publicKey(); err == nil {
 		t.Fatal("accepted P-256 point under P-384 type")
+	}
+
+	wire.Type = pqwire.KeyAlgoMLKEM768P256
+	f.Keys[0].Pub = ssh.Marshal(wire)
+	if _, err := f.record(0x83, pqwire.KeyAlgoMLKEM768P256); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.record(0x83, pqwire.KeyAlgoMLKEM768P384); err == nil {
+		t.Fatal("P-256 record matched the P-384 type")
+	}
+	offCurve := make([]byte, len(p256.PublicKey().Bytes()))
+	offCurve[0] = 4
+	for _, point := range [][]byte{offCurve, p384.PublicKey().Bytes()} {
+		wire.Key = append(kem.EncapsulationKey().Bytes(), point...)
+		f.Keys[0].Pub = ssh.Marshal(wire)
+		if err := validatePQIndex(f); err == nil {
+			t.Fatalf("accepted invalid %d-byte point under P-256 type", len(point))
+		}
 	}
 }

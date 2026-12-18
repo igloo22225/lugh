@@ -64,10 +64,14 @@ func configuredSlotAlgorithm(sc slotConfig) piv.Algorithm {
 		if sc.Purpose == PurposeSignature {
 			return piv.AlgorithmEd25519
 		}
-		if sc.KEMCurve == "p384" {
+		switch sc.KEMCurve {
+		case "p256":
+			return piv.AlgorithmEC256
+		case "p384":
 			return piv.AlgorithmEC384
+		default:
+			return piv.AlgorithmX25519
 		}
-		return piv.AlgorithmX25519
 	case sc.PostQuantum == PostQuantumPQ && sc.Purpose == PurposeSignature:
 		return algorithmMLDSA44
 	case sc.PostQuantum == PostQuantumPQ:
@@ -95,7 +99,7 @@ func setupAlgorithm(version piv.Version, sc slotConfig) (piv.Algorithm, error) {
 	}
 	algorithm := configuredSlotAlgorithm(sc)
 	switch algorithm {
-	case piv.AlgorithmEC384:
+	case piv.AlgorithmEC256, piv.AlgorithmEC384:
 	case piv.AlgorithmEd25519:
 		if sc.Purpose != PurposeSignature {
 			return 0, errors.New(setupMsgEd25519EncryptionConflict)

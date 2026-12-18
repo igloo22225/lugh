@@ -106,13 +106,9 @@ func cardManifestSlotEnums(s enrollmentSlot) ([6]byte, error) {
 	if err != nil {
 		return values, err
 	}
-	switch s.KEMCurve {
-	case "":
-		values[3] = 0
-	case "p384":
-		values[3] = 2 // Value 1 was used by the removed P-256 suite.
-	default:
-		return values, fmt.Errorf("unsupported enrollment value %q", s.KEMCurve)
+	values[3], err = cardManifestEnum(s.KEMCurve, "", "p256", "p384")
+	if err != nil {
+		return values, err
 	}
 	values[4], err = cardManifestEnum(s.SignatureAlgorithm, "", pqwire.KeyAlgoMLDSA87P384, ssh.KeyAlgoECDSA384)
 	if err != nil {
@@ -529,13 +525,9 @@ func parseCardManifest(data []byte, serial uint32) (*cardManifest, error) {
 		if err != nil {
 			return nil, err
 		}
-		var curve string
-		switch curveID {
-		case 0:
-		case 2:
-			curve = "p384"
-		default:
-			return nil, errors.New("invalid enrollment enum")
+		curve, err := cardManifestEnumValue(curveID, "", "p256", "p384")
+		if err != nil {
+			return nil, err
 		}
 		algorithm, err := cardManifestEnumValue(algorithmID, "", pqwire.KeyAlgoMLDSA87P384, ssh.KeyAlgoECDSA384)
 		if err != nil {

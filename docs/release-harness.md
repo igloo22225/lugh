@@ -30,17 +30,17 @@ present: the pinentry library reads `$HOME/.gnupg/gpg-agent.conf` even when
 HOME-relative files may need adjustment.
 The harness passes each stage's config to `-setup` and uses `-config=` for `-dump` and the daemon to ignore your default config.
 
-## Five stages, seventeen cryptographic checks
+## Five stages, five identities, twenty-one cryptographic checks
 
 | Stage | Checked operations | Public identity assertions |
 | --- | --- | --- |
 | Fresh signing enrollment | main signing | Read independently without a config |
-| Expand with signing, KEM and classical P-384 controls | main/control/p384 signing, kem decapsulation | main unchanged |
-| Identical setup | main/control/p384 signing, kem decapsulation | All four unchanged |
-| Replace main signing with KEM | main/kem decapsulation, control/p384 signing | All three siblings unchanged; main has KEM type |
-| Replace main KEM with signing | main/control/p384 signing, kem decapsulation | All three siblings unchanged; new main differs from original signing key |
+| Expand with signing, KEM, classical P-384 and P-256 KEM controls | main/control/p384 signing, kem/kemp256 decapsulation | main unchanged |
+| Identical setup | main/control/p384 signing, kem/kemp256 decapsulation | All five unchanged |
+| Replace main signing with KEM | main/kem/kemp256 decapsulation, control/p384 signing | All four siblings unchanged; main has KEM type |
+| Replace main KEM with signing | main/control/p384 signing, kem/kemp256 decapsulation | All four siblings unchanged; new main differs from original signing key |
 
-That is **8 hybrid signatures, 5 hybrid decapsulations, and 4 classical P-384 signatures**.
+That is **8 hybrid signatures, 9 hybrid decapsulations, and 4 classical P-384 signatures**.
 Each stage gets an independent configless `-dump` and one daemon shared by its identity sockets.
 The verifier requires exactly one identity on each socket, matches it to the saved public
 key, and checks both signature components for hybrid signing, the combined shared
@@ -51,8 +51,9 @@ are PIN-once and touch-always.
 On firmware 6+ (or development firmware 0.0.1), `--profile native` exercises
 Ed25519/X25519 hardware PQ hybrids (P-384 hybrids on FIPS models) and
 `--profile native-p384` explicitly exercises hardware PQ with P-384 hybrids
-(`ssh-mldsa87-p384` and `mlkem768p384`) on any 6+ / 0.0.1 token. Both native
-profiles also enroll the standalone classical P-384 identity in retired slot 82.
+(`ssh-mldsa87-p384` and `mlkem768p384`) on any 6+ / 0.0.1 token. Every profile
+also enrolls standalone classical P-384 in retired slot 82 and `kemp256`
+(`mlkem768p256`) in retired slot 83, paired with PQ slot 92 in native mode.
 
 Storage is scanned **only after expansion and identical setup**, and the two
 reports must match. Reports are scanned lower bounds, not exact free-space
@@ -94,9 +95,9 @@ the card during the run.
 
 This linear exercise does not qualify physical interruptions, foreign-object
 inventory, oversized-Iris export, full capacity or third-party OpenSSH
-interoperability. Its final state is four test identities: new signing main in
-9a, signing control in 9c, KEM control in 9d (with paired PQ slots in native
-mode), and standalone classical P-384 control in retired slot 82.
+interoperability. Its final state is five test identities: new signing main in
+9a, signing control in 9c, KEM control in 9d, standalone classical P-384 in 82,
+and P-256 KEM in 83. In native mode the four hybrids also use paired PQ slots.
 
 ## Hardware-free regression checks
 

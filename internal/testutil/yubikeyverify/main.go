@@ -54,7 +54,10 @@ func verifyKEM(client agent.ExtendedAgent, key *pqwire.KEMPublicKey) error {
 	}
 	defer clear(classicalSecret)
 	flags := pqwire.SignatureFlagMLKEM768X25519
-	if curve == ecdh.P384() {
+	switch curve {
+	case ecdh.P256():
+		flags = pqwire.SignatureFlagMLKEM768P256
+	case ecdh.P384():
 		flags = pqwire.SignatureFlagMLKEM768P384
 	}
 	response, err := client.SignWithFlags(key, append(ciphertext, ephemeral.PublicKey().Bytes()...), flags)
@@ -85,7 +88,8 @@ func parsePublicKey(keyType string, blob []byte) (ssh.PublicKey, error) {
 			return nil, errors.New("public key type does not match its encoding")
 		}
 		return key, nil
-	case pqwire.KeyAlgoMLDSA44ED25519, pqwire.KeyAlgoMLDSA87P384, pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P384:
+	case pqwire.KeyAlgoMLDSA44ED25519, pqwire.KeyAlgoMLDSA87P384,
+		pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P256, pqwire.KeyAlgoMLKEM768P384:
 		key, err := pqwire.ParsePublicKey(blob)
 		if err != nil {
 			return nil, err

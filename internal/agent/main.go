@@ -815,7 +815,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		}
 		return sig, err
 	}
-	if flags&(pqwire.SignatureFlagMLKEM768X25519|pqwire.SignatureFlagMLKEM768P384) != 0 {
+	if flags&(pqwire.SignatureFlagMLKEM768X25519|pqwire.SignatureFlagMLKEM768P256|pqwire.SignatureFlagMLKEM768P384) != 0 {
 		return nil, errors.New(daemonKEMIdentityMismatch)
 	}
 	if _, ok := pk.(*pqwire.CompositePublicKey); ok && flags != 0 {

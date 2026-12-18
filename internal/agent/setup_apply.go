@@ -353,6 +353,8 @@ func printSetupChange(out io.Writer, change *setupChange, hasConfigFile bool) {
 			detail = setupMsgPairEd25519Detail
 		case piv.AlgorithmX25519:
 			detail = setupMsgPairX25519Detail
+		case piv.AlgorithmEC256:
+			detail = setupMsgPairP256Detail
 		case piv.AlgorithmEC384:
 			detail = setupMsgPairP384Detail
 		case algorithmMLDSA44:

@@ -36,8 +36,15 @@ func (a testAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Sig
 }
 
 func TestKEMRequiresBothSecrets(t *testing.T) {
-	for _, curve := range []ecdh.Curve{ecdh.X25519(), ecdh.P384()} {
-		classical, err := curve.GenerateKey(rand.Reader)
+	for _, tc := range []struct {
+		curve ecdh.Curve
+		flag  agent.SignatureFlags
+	}{
+		{ecdh.X25519(), pqwire.SignatureFlagMLKEM768X25519},
+		{ecdh.P256(), pqwire.SignatureFlagMLKEM768P256},
+		{ecdh.P384(), pqwire.SignatureFlagMLKEM768P384},
+	} {
+		classical, err := tc.curve.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -55,11 +62,7 @@ func TestKEMRequiresBothSecrets(t *testing.T) {
 					if corrupt == "nil" {
 						return nil, nil
 					}
-					wantFlag := pqwire.SignatureFlagMLKEM768X25519
-					if curve == ecdh.P384() {
-						wantFlag = pqwire.SignatureFlagMLKEM768P384
-					}
-					if flags != wantFlag {
+					if flags != tc.flag {
 						t.Fatalf("wrong request flags: %x", flags)
 					}
 					pqSecret, err := pq.Decapsulate(data[:mlkem.CiphertextSize768])
@@ -67,7 +70,7 @@ func TestKEMRequiresBothSecrets(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer clear(pqSecret)
-					peer, err := curve.NewPublicKey(data[mlkem.CiphertextSize768:])
+					peer, err := tc.curve.NewPublicKey(data[mlkem.CiphertextSize768:])
 					if err != nil {
 						t.Fatal(err)
 					}

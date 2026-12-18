@@ -195,7 +195,8 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		if sc.Slot.Key == 0 || pqSlot.Key != 0 {
 			return nil, fmt.Errorf(msgConfigClassicalSlotRequired, id.Algorithm)
 		}
-	case pqwire.KeyAlgoMLDSA44ED25519, pqwire.KeyAlgoMLDSA87P384, pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P384:
+	case pqwire.KeyAlgoMLDSA44ED25519, pqwire.KeyAlgoMLDSA87P384,
+		pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P256, pqwire.KeyAlgoMLKEM768P384:
 		if sc.Slot.Key == 0 {
 			return nil, fmt.Errorf(msgConfigHybridSlotRequired, id.Algorithm)
 		}
@@ -203,11 +204,12 @@ func (id identityConfig) slots() ([]slotConfig, error) {
 		case pqwire.KeyAlgoMLDSA44ED25519:
 		case pqwire.KeyAlgoMLDSA87P384:
 			sc.SignatureAlgorithm = pqwire.KeyAlgoMLDSA87P384
-		default:
+		case pqwire.KeyAlgoMLKEM768X25519:
 			sc.Purpose = PurposeEncryption
-			if id.Algorithm == pqwire.KeyAlgoMLKEM768P384 {
-				sc.KEMCurve = "p384"
-			}
+		case pqwire.KeyAlgoMLKEM768P256:
+			sc.Purpose, sc.KEMCurve = PurposeEncryption, "p256"
+		case pqwire.KeyAlgoMLKEM768P384:
+			sc.Purpose, sc.KEMCurve = PurposeEncryption, "p384"
 		}
 		sc.Provider = "split"
 	default:
@@ -282,7 +284,7 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 		if id.PQSlot != "" && !hardwarePQEnabled {
 			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, errHardwareBuildRequired)
 		}
-		if hardwarePQEnabled && id.PQSlot == "" && supportsAutomaticPQPlacement(id.Algorithm) {
+		if hardwarePQEnabled && id.PQSlot == "" && len(slots) == 1 && slots[0].isSplit() {
 			cfg.AutoPQ = append(cfg.AutoPQ, len(cfg.Slots))
 		}
 		cfg.Slots = append(cfg.Slots, slots...)
@@ -405,10 +407,14 @@ func (sc slotConfig) signatureSuite() string {
 
 func (sc slotConfig) pqSuite() string {
 	if sc.Purpose == PurposeEncryption {
-		if sc.KEMCurve == "p384" {
+		switch sc.KEMCurve {
+		case "p256":
+			return pqwire.KeyAlgoMLKEM768P256
+		case "p384":
 			return pqwire.KeyAlgoMLKEM768P384
+		default:
+			return pqwire.KeyAlgoMLKEM768X25519
 		}
-		return pqwire.KeyAlgoMLKEM768X25519
 	}
 	return sc.signatureSuite()
 }

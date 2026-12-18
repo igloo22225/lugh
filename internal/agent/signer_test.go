@@ -275,7 +275,7 @@ func TestStandaloneECDHAgent(t *testing.T) {
 				{"retired X25519 ECDH flag", valid, 0x20000000},
 				{"retired P-384 ECDH flag", valid, 0x01000000},
 				{"retired pure ML-KEM flag", valid, 0x10000000},
-				{"retired X25519 hybrid flag", valid, 0x08000000},
+				{"P-256 hybrid flag", valid, 0x08000000},
 				{"retired P-384 hybrid flag", valid, 0x02000000},
 				{"retired P-256 hybrid flag", valid, 0x04000000},
 				{"extra flag", valid, tc.flag | agent.SignatureFlagRsaSha256},

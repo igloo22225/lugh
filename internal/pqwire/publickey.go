@@ -32,13 +32,16 @@ func ParsePublicKey(data []byte) (ssh.PublicKey, error) {
 	switch wire.Type {
 	case KeyAlgoMLDSA44ED25519, KeyAlgoMLDSA87P384:
 		return parseCompositePublicKey(wire.Type, wire.Key)
-	case KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P384:
+	case KeyAlgoMLKEM768X25519, KeyAlgoMLKEM768P256, KeyAlgoMLKEM768P384:
 		want := mlkem.EncapsulationKeySize768
 		var curve ecdh.Curve
 		switch wire.Type {
 		case KeyAlgoMLKEM768X25519:
 			want += x25519Size
 			curve = ecdh.X25519()
+		case KeyAlgoMLKEM768P256:
+			want += p256PublicKeySize
+			curve = ecdh.P256()
 		case KeyAlgoMLKEM768P384:
 			want += p384PublicKeySize
 			curve = ecdh.P384()

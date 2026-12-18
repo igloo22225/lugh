@@ -343,6 +343,10 @@ func TestOfflineStartAdoptsCardEnrollment(t *testing.T) {
 	}
 }
 
+func TestP256SplitAgent(t *testing.T) {
+	testSplitCurveAgent(t, elliptic.P256(), ecdh.P256(), "mlkem768p256", pqwire.KeyAlgoMLKEM768P256, pqwire.SignatureFlagMLKEM768P256)
+}
+
 func TestP384SplitAgent(t *testing.T) {
 	testSplitCurveAgent(t, elliptic.P384(), ecdh.P384(), "mlkem768p384", pqwire.KeyAlgoMLKEM768P384, pqwire.SignatureFlagMLKEM768P384)
 }

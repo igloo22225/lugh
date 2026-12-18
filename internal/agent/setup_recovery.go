@@ -419,7 +419,10 @@ func recoverPendingSetupRecords(yk runtimeToken, card pqObjectReader, s setupSta
 			stored.Purpose, stored.SignatureAlgorithm = PurposeSignature, pqwire.KeyAlgoMLDSA87P384
 		case oid.Equal(hybridMLKEM768OID):
 			stored.Purpose = PurposeEncryption
-			if setupPublicAlgorithm(public) == piv.AlgorithmEC384 {
+			switch setupPublicAlgorithm(public) {
+			case piv.AlgorithmEC256:
+				stored.KEMCurve = "p256"
+			case piv.AlgorithmEC384:
 				stored.KEMCurve = "p384"
 			}
 		default:

@@ -145,6 +145,16 @@ func planNeedsNewIrisKey(plan setupReconciliation) bool {
 	return false
 }
 
+func setupExternalReplacementChange(plan setupReconciliation, slot byte) *setupChange {
+	for i := range plan.changes {
+		c := &plan.changes[i]
+		if byte(c.slot.Slot.Key) == slot && c.replaceExternalHybrid {
+			return c
+		}
+	}
+	return nil
+}
+
 // preflightSetupPQRecords checks generation policy and destination objects before PIV key changes.
 func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconciliation, changed bool) error {
 	if i := slices.IndexFunc(plan.changes, func(c setupChange) bool {
@@ -166,9 +176,19 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 	if index != nil {
 		for i := range index.Keys {
 			record := &index.Keys[i]
-			currentBinding := cardSlotBinding(plan.cardSlots, record.Slot)
 			if plan.dropPQ[record.Slot] {
-				previous, err := setupPreviousPQRecord(card, plan.cardSlots, record)
+				if ext := setupExternalReplacementChange(plan, record.Slot); ext != nil {
+					binding, err := setupNewPQBinding(card, plan.cardSlots, ext)
+					if err == nil {
+						err = preflightHybridPQRecord(card, record.Slot, nil, binding)
+					}
+					if err != nil {
+						return fmt.Errorf(setupMsgCheckSlotReplacement, record.Slot, err)
+					}
+					continue
+				}
+				currentBinding := cardSlotBinding(plan.cardSlots, record.Slot)
+				previous, err := setupPreviousPQRecordBound(card, currentBinding, record)
 				if err != nil {
 					return err
 				}
@@ -183,7 +203,7 @@ func preflightSetupPQRecords(yk runtimeToken, index *pqIndex, plan setupReconcil
 			if err != nil {
 				return err
 			}
-			obj, err := readCardPQObjectBound(card, record.Slot, currentBinding, true)
+			obj, err := readCardPQObjectBound(card, record.Slot, cardSlotBinding(plan.cardSlots, record.Slot), true)
 			if err != nil {
 				return err
 			}
@@ -493,6 +513,10 @@ func preflightApplySetup(yk runtimeToken, s setupState, plan setupReconciliation
 func resolveDroppedPQRecords(card pqObjectReader, s setupState, plan *setupReconciliation) (map[byte]*pqRecord, error) {
 	previous := make(map[byte]*pqRecord, len(plan.dropPQ))
 	for slot := range plan.dropPQ {
+		if setupExternalReplacementChange(*plan, slot) != nil {
+			previous[slot] = nil
+			continue
+		}
 		record := setupDropPQRecord(s, *plan, slot)
 		if _, recovering := plan.recoverPQ[slot]; record == nil && !recovering {
 			previous[slot] = nil

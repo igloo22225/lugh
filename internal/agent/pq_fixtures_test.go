@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"crypto"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hkdf"
@@ -11,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -130,11 +132,11 @@ func fixtureAgentExchange(t *testing.T, key ssh.PublicKey, data []byte, flags ui
 	}
 }
 
-// RFC 9180 base-mode key schedule for an already-combined X-Wing secret, as
-// used by age's mlkem768x25519 stanza.
-func fixtureAgeBody(t *testing.T, sharedSecret, fileKey []byte) []byte {
+// RFC 9180 base-mode key schedule for an already-combined agent secret,
+// using age's HKDF-SHA256 and ChaCha20-Poly1305 suite.
+func fixtureAgeAEAD(t *testing.T, sharedSecret []byte, kemID uint16, info string) (cipher.AEAD, []byte) {
 	t.Helper()
-	suite := []byte{'H', 'P', 'K', 'E', 0x64, 0x7a, 0x00, 0x01, 0x00, 0x03}
+	suite := []byte{'H', 'P', 'K', 'E', byte(kemID >> 8), byte(kemID), 0x00, 0x01, 0x00, 0x03}
 	extract := func(salt []byte, label string, input []byte) []byte {
 		ikm := append(append(append([]byte("HPKE-v1"), suite...), label...), input...)
 		prk, err := hkdf.Extract(sha256.New, ikm, salt)
@@ -156,7 +158,7 @@ func fixtureAgeBody(t *testing.T, sharedSecret, fileKey []byte) []byte {
 		return out
 	}
 	ctx := append([]byte{0}, extract(nil, "psk_id_hash", nil)...)
-	ctx = append(ctx, extract(nil, "info_hash", []byte("age-encryption.org/mlkem768x25519"))...)
+	ctx = append(ctx, extract(nil, "info_hash", []byte(info))...)
 	secret := extract(sharedSecret, "secret", nil)
 	key := expand(secret, "key", ctx, chacha20poly1305.KeySize)
 	nonce := expand(secret, "base_nonce", ctx, chacha20poly1305.NonceSize)
@@ -164,7 +166,7 @@ func fixtureAgeBody(t *testing.T, sharedSecret, fileKey []byte) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return aead.Seal(nil, nonce, fileKey, nil)
+	return aead, nonce
 }
 
 // testdata/pq-h1/vectors.json freezes full agent request/reply packets for
@@ -230,7 +232,8 @@ func TestPQH1Fixtures(t *testing.T) {
 	fixtureAgentExchange(t, pub, v.Ciphertext, v.Flags, v.Request, v.Reply, v.Type, sig.Blob)
 	// The agent reply is the combined X-Wing secret; feed it straight into
 	// age's HPKE schedule and confirm the native age identity unwraps it.
-	if !bytes.Equal(sig.Blob, f.Hybrid.XWingSecret) || !bytes.Equal(fixtureAgeBody(t, sig.Blob, f.Age.FileKey), f.Age.Body) {
+	aead, nonce := fixtureAgeAEAD(t, sig.Blob, 0x647a, "age-encryption.org/mlkem768x25519")
+	if !bytes.Equal(sig.Blob, f.Hybrid.XWingSecret) || !bytes.Equal(aead.Seal(nil, nonce, f.Age.FileKey, nil), f.Age.Body) {
 		t.Fatal("agent reply does not match the frozen X-Wing secret and age body")
 	}
 	recipient, err := plugin.EncodeHybridRecipient(kemKey.EncapsulationKey(), x.PublicKey())
@@ -247,6 +250,49 @@ func TestPQH1Fixtures(t *testing.T) {
 	fileKey, err := identity.Unwrap([]*age.Stanza{{Type: "mlkem768x25519", Args: []string{f.Age.Argument}, Body: f.Age.Body}})
 	if err != nil || !bytes.Equal(fileKey, f.Age.FileKey) {
 		t.Fatalf("native age stanza unwrap failed: %v", err)
+	}
+}
+
+func TestMLKEM768P256AgeTagInterop(t *testing.T) {
+	// Frozen mlkem768p256tag stanza from filippo.io/age/tag.NewHybridRecipient(...).WrapWithLabels.
+	pqSeed := bytes.Repeat([]byte{0x42}, mlkem.SeedSize)
+	p256Scalar := bytes.Repeat([]byte{0x51}, 32)
+	fileKey := []byte("age-tag-file-key")
+	const encB64 = "XkPg/1KAdXOs4kAyAhO3kE6WNfYUAkMGe+9V3b0A2O/yrOgfL51QsrWjc/XW9+xhacJdzB0wqOGzwCIG16bLS6gBqFDRVV8IjM6LPyIWdC/UA0j5ByXctLv2vqbytAiinvU2j2zG4X9dW3xrrY0JmV1gMUjHIkSerZisgPqxd3fwr28fgGlbe+RNsX22GB9e+Q+khXwzAaWF3C2TzFiDa2sOl4NrGsx355hQ9Dh9LgC4S/K/kXw0mnCeN51uJJQP6arJkEK+jqCd3vN4Zs8horguT/KRX1arM3YNizSnuOBFXEoDT0Dd5DfuHPuyKfBQIsVGzTU8Y73OPxFYP2ElcysEA018op5QhH9lEHGT95CUiJBJE3d6AltsFEP3ZMIsoeP9VvtLDWI23T649YNTCrGwEK60ZgT0fU1hVJYFTEhAKMNaFwlnkuEckptJ6RweRzh/0ndxV+ph3rn5aLNqEx4igFbQb3SMMWfilwBWJBrpZWx92fNCUxpsfT0ZRjj1AQSDbyoO2cvvXaZtlKKFgFNWVhGSvYPu8MsEOt6KyZOv313bMeJZ8hpDEzwYXP3lNFNtuM9RSQQN9ApS/m7OaqihzyLY7Sdw4IVolXWiw3ZUFKABrJLb9HT0XSEfqwIOpXmQuFmPRtys8SiCKURGnL4su1JD17dKJbpcoDHRME1Vlgc/2y6Ldex71idsnfzB28Ovp7ppPCd0/m0RJlyatOKN1JiJbYvIDEPMOzTagCL8NONoVLlrEGJSJxNI55FyvNM/5N40tZUbg8yPAxjlFfz51G3WfN2uiEDdnM+OEwB4wcAwi+Z+Cg18clBELyZ6EOfWykAzBaXhjf+bpkxqzsWv9Jxe5DKn+HDNWZubPco7o/DeJt/nTHuZqnv3dc0UXcSS5UP0jYIqlquXBBN8hgpvj0poVxNfzapUfHSatXZU2Nxu2ogBrc8mSLcPH19Hpjld39Rpzbar630/HAy9khDnG4QZwjNK2aUwuOCOE0Gr61TgSYZbuZ8++vaA4LrsUEjjq1FVQCKIFXt9YngZao5enVaW8Vpf1YDrLSSyt6kFpNEogXMIDg4XW/9ZIZIba1/eAWAgkgsXPnKLBgr+quPkeF2WqMzffWT9WbjpDRsWo0MK6lLu2/oDrVav6kBJTR7RE4VhJOfhGefNwCYrkCIU7tfUegEnHnKqCxJz0jovJPOzk4p2WRi+78AyigtHD9nximMVMi0KF1tasPlg3pXqq5J3MLT7Q6tbMP4o2cvYegMHJ3gTHA05L25ztkqRroLDD5ImL16bC70VO7dsEQTCtU7KPuCV9jBqBhkOHB2wwfmDWPLLQNemYvOyRRDJEKAAj+VQGMQYeXJ1rNTW6ukWLnWEroq2dGy42wVRIxCAtlNIXNHTKEvKT5kwxWlFzjWGdrGqwfeb9KYdOS9yjCMAr6pxJz7vWH6RMkF9me4E6rv1J61LUavYPINyU/ykPzME+3zgZKP0tUymwZuzhV98n0xMlKwal3RqEg/TXVlWfsp8Mjbx5VIGjlvX3D5TtQ"
+	const bodyHex = "6f1306d00fc9bdc95d86176e113d8d40ec1a56131e88678402a9048fa517c0ce"
+
+	pq, err := mlkem.NewDecapsulationKey768(pqSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classical, err := ecdh.P256().NewPrivateKey(p256Scalar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := pqwire.NewKEMPublicKey(pq.EncapsulationKey(), classical.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := base64.RawStdEncoding.DecodeString(encB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := hex.DecodeString(bodyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := pqwire.ParseKEMRequest(pub, enc, pqwire.SignatureFlagMLKEM768P256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := pqwire.DecapsulateKEM(pub, pq, classical, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, nonce := fixtureAgeAEAD(t, sig.Blob, 0x0050, "age-encryption.org/mlkem768p256tag")
+	opened, err := aead.Open(nil, nonce, body, nil)
+	if err != nil || !bytes.Equal(opened, fileKey) {
+		t.Fatalf("agent secret failed to unwrap age stanza: %v", err)
 	}
 }
 

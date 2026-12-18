@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/mlkem"
 	"crypto/x509"
@@ -20,6 +21,8 @@ import (
 )
 
 const slotCertificateMaxSize = 3052
+
+var errUnsupportedHybridSuite = errors.New("unsupported hybrid public key algorithm")
 
 var (
 	hybridExtensionOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 64829, 3, 1}
@@ -58,7 +61,7 @@ func parseHybridRecord(record *pqRecord) (ssh.PublicKey, asn1.ObjectIdentifier, 
 		return pub, hybridMLDSA44OID, nil
 	case pqwire.KeyAlgoMLDSA87P384:
 		return pub, hybridMLDSA87OID, nil
-	case pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P384:
+	case pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P256, pqwire.KeyAlgoMLKEM768P384:
 		return pub, hybridMLKEM768OID, nil
 	default:
 		return nil, nil, errors.New("unsupported hybrid public key")
@@ -215,6 +218,10 @@ func parseHybridPublicSPKI(der []byte, classical crypto.PublicKey) (ssh.PublicKe
 		if err != nil {
 			return nil, fmt.Errorf("invalid hybrid ML-DSA public key: %w", err)
 		}
+		if p, ok := classical.(*ecdsa.PublicKey); ok && p != nil && p.Curve == elliptic.P256() &&
+			p.X != nil && p.Y != nil && p.Curve.IsOnCurve(p.X, p.Y) {
+			return nil, fmt.Errorf("%w: P-256 signing hybrid", errUnsupportedHybridSuite)
+		}
 		return pqwire.NewCompositePublicKey(pq, classical)
 	case spki.Algorithm.Algorithm.Equal(hybridMLKEM768OID):
 		pq, err := mlkem.NewEncapsulationKey768(spki.PublicKey.Bytes)
@@ -227,7 +234,7 @@ func parseHybridPublicSPKI(der []byte, classical crypto.PublicKey) (ssh.PublicKe
 		}
 		return pqwire.NewKEMPublicKey(pq, key)
 	default:
-		return nil, errors.New("unsupported hybrid public key algorithm")
+		return nil, errUnsupportedHybridSuite
 	}
 }
 

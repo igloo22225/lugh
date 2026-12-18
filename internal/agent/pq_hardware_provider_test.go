@@ -71,6 +71,8 @@ func TestNativeSetupDoesNotPairStandaloneKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	x256, y256 := elliptic.P256().ScalarBaseMult([]byte{1})
+	p256 := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x256, Y: y256}
 	p384, err := ecdsa.GenerateKey(elliptic.P384(), bytes.NewReader(bytes.Repeat([]byte{3}, 256)))
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +87,7 @@ func TestNativeSetupDoesNotPairStandaloneKeys(t *testing.T) {
 		{"Ed25519 signing", pqwire.KeyAlgoMLDSA44ED25519, "9a", piv.AlgorithmEd25519, ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public()},
 		{"X25519 encryption", pqwire.KeyAlgoMLKEM768X25519, "9d", piv.AlgorithmX25519, x.PublicKey()},
 		{"P-384 signing", pqwire.KeyAlgoMLDSA87P384, "9a", piv.AlgorithmEC384, p384.Public()},
+		{"P-256 encryption", pqwire.KeyAlgoMLKEM768P256, "9d", piv.AlgorithmEC256, p256},
 		{"P-384 encryption", pqwire.KeyAlgoMLKEM768P384, "9d", piv.AlgorithmEC384, p384.Public()},
 	} {
 		for _, certified := range []bool{false, true} {
@@ -919,6 +922,78 @@ func TestAutomaticNativeP384PairsSurviveEnrollment(t *testing.T) {
 	resolved, err := resolveRuntimeSlots(card, cfg)
 	if err != nil || !samePinnedLayout(resolved, slots) {
 		t.Fatalf("automatic P-384 pairs did not survive enrollment: %+v, %v", resolved, err)
+	}
+}
+
+func enrolledHardwareP256Pair(t *testing.T) (*fixtureHardwareToken, []slotConfig, *pqwire.KEMPublicKey) {
+	t.Helper()
+	slots, err := (identityConfig{Algorithm: pqwire.KeyAlgoMLKEM768P256, PIVSlot: "9d", PQSlot: "93"}).slots()
+	mustSetup(t, err)
+	key, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), bytes.Repeat([]byte{0x51}, 32))
+	mustSetup(t, err)
+	classical, err := key.ECDH()
+	mustSetup(t, err)
+	kem, err := mlkem.NewDecapsulationKey768(bytes.Repeat([]byte{0x42}, mlkem.SeedSize))
+	mustSetup(t, err)
+	pub, err := pqwire.NewKEMPublicKey(kem.EncapsulationKey(), classical.PublicKey())
+	mustSetup(t, err)
+	card := &fixtureHardwareToken{
+		enrollmentTestToken: enrollmentTestToken{
+			serial: 3061, version: piv.Version{Major: 6},
+			infos: map[piv.Slot]piv.KeyInfo{
+				slots[0].Slot: {PublicKey: key.Public(), Algorithm: piv.AlgorithmEC256, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyNever},
+				slots[1].Slot: reconcileInfo(kem.EncapsulationKey(), piv.AlgorithmMLKEM768),
+			},
+		},
+		private: map[piv.Slot]crypto.PrivateKey{slots[0].Slot: classical, slots[1].Slot: kem},
+	}
+	pins, err := makeEnrollmentPins(card, card.serial, slots, nil)
+	mustSetup(t, err)
+	mustSetup(t, writeEnrollmentPins(card, nil, pins, false))
+	return card, slots, pub
+}
+
+func TestNativeP256KEM(t *testing.T) {
+	card, slots, pub := enrolledHardwareP256Pair(t)
+	session := &ykSession{slots: slots, connect: func() (agentToken, error) { return card, nil }}
+	client := testPQClient(t, session, slots[1])
+	keys, err := client.List()
+	if err != nil || len(keys) != 1 || !bytes.Equal(keys[0].Marshal(), pub.Marshal()) {
+		t.Fatalf("native P-256 KEM public key mismatch: %v", err)
+	}
+	peer := testKEMPrivateKey(t, ecdh.P256(), 32, 0x27)
+	classical, err := peer.ECDH(pub.Classical())
+	mustSetup(t, err)
+	secret, ciphertext := pub.PQ().Encapsulate()
+	request := append(ciphertext, peer.PublicKey().Bytes()...)
+	if _, err := client.SignWithFlags(keys[0], request, pqwire.SignatureFlagMLKEM768P384); err == nil || card.privateCalls != 0 {
+		t.Fatalf("wrong flag reached the native P-256 pair: calls=%d, error=%v", card.privateCalls, err)
+	}
+	sig, err := client.SignWithFlags(keys[0], request, pqwire.SignatureFlagMLKEM768P256)
+	want := pub.CombineSecrets(secret, classical, peer.PublicKey())
+	if err != nil || sig.Format != pqwire.KeyAlgoMLKEM768P256 || !bytes.Equal(sig.Blob, want) {
+		t.Fatalf("incorrect native P-256 KEM reply: %v", err)
+	}
+}
+
+func TestNativeP256PairRejectsClassicalSelection(t *testing.T) {
+	card, _, _ := enrolledHardwareP256Pair(t)
+	legacy, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), bytes.Repeat([]byte{0x52}, 32))
+	mustSetup(t, err)
+	card.infos[piv.SlotAuthentication] = reconcileInfo(legacy.Public(), piv.AlgorithmEC256)
+	for _, algorithm := range []string{"ssh-classical", "ecdh-classical"} {
+		resolve := func(slot string) ([]slotConfig, error) {
+			t.Helper()
+			slots, err := (identityConfig{Algorithm: algorithm, PIVSlot: slot}).slots()
+			mustSetup(t, err)
+			return resolveRuntimeSlots(card, parsedConfig{ExplicitSlots: true, Slots: slots})
+		}
+		if _, err := resolve("9d"); err == nil {
+			t.Fatalf("%s exposed the pinned P-256 component", algorithm)
+		}
+		if got, err := resolve("9a"); err != nil || len(got) != 1 || got[0].Slot != piv.SlotAuthentication {
+			t.Fatalf("%s rejected the unpaired P-256 slot: %v, %v", algorithm, got, err)
+		}
 	}
 }
 
