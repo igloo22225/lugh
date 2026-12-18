@@ -206,6 +206,7 @@ func TestIdentityAlgorithms(t *testing.T) {
 		{"ecdsa-sha2-nistp384", "    piv-slot: \"9a\"\n    allow-non-pq: true\n", piv.SlotAuthentication, "Authentication", PurposeSignature, "legacy", ssh.KeyAlgoECDSA384, ""},
 		{"ssh-mldsa87-p384", "    piv-slot: \"9a\"\n", piv.SlotAuthentication, "Authentication", PurposeSignature, "split", pqwire.KeyAlgoMLDSA87P384, ""},
 		{"mlkem768x25519", "    piv-slot: \"9d\"\n", piv.SlotKeyManagement, "KeyManagement", PurposeEncryption, "split", "", ""},
+		{"mlkem768p256", "    piv-slot: \"9d\"\n", piv.SlotKeyManagement, "KeyManagement", PurposeEncryption, "split", "", "p256"},
 		{"mlkem768p384", "    piv-slot: \"9d\"\n", piv.SlotKeyManagement, "KeyManagement", PurposeEncryption, "split", "", "p384"},
 	} {
 		t.Run(tc.algorithm, func(t *testing.T) {
@@ -421,6 +422,7 @@ func TestAutomaticPQPlacement(t *testing.T) {
 		{"ssh-mldsa44-ed25519", "9a", piv.SlotAuthentication, PurposeSignature, "", ""},
 		{"ssh-mldsa87-p384", "9a", piv.SlotAuthentication, PurposeSignature, pqwire.KeyAlgoMLDSA87P384, ""},
 		{"mlkem768x25519", "9d", piv.SlotKeyManagement, PurposeEncryption, "", ""},
+		{"mlkem768p256", "9d", piv.SlotKeyManagement, PurposeEncryption, "", "p256"},
 		{"mlkem768p384", "9d", piv.SlotKeyManagement, PurposeEncryption, "", "p384"},
 	} {
 		for _, version := range []piv.Version{{Major: 5, Minor: 7}, {Major: 6}} {
@@ -626,36 +628,41 @@ func TestAutomaticHybridUsesHardwarePins(t *testing.T) {
 	}
 }
 
-func TestSavedAutoPQMatchesP384Profiles(t *testing.T) {
+func TestSavedAutoPQMatchesNISTProfiles(t *testing.T) {
 	sign := newCompositeP384TestFixture(t).pub
 	kem, err := mlkem.NewDecapsulationKey768(bytes.Repeat([]byte{7}, mlkem.SeedSize))
 	if err != nil {
 		t.Fatal(err)
 	}
-	classical, err := ecdh.P384().NewPrivateKey(bytes.Repeat([]byte{8}, 48))
-	if err != nil {
-		t.Fatal(err)
-	}
-	agreement, err := pqwire.NewKEMPublicKey(kem.EncapsulationKey(), classical.PublicKey())
-	if err != nil {
-		t.Fatal(err)
+	agreement := func(curve ecdh.Curve, size int) []byte {
+		t.Helper()
+		classical := testKEMPrivateKey(t, curve, size, 8)
+		pub, err := pqwire.NewKEMPublicKey(kem.EncapsulationKey(), classical.PublicKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pub.Marshal()
 	}
 	for _, tc := range []struct {
 		base slotConfig
 		wire []byte
 	}{
 		{slotConfig{Slot: piv.SlotAuthentication, Purpose: PurposeSignature, SignatureAlgorithm: pqwire.KeyAlgoMLDSA87P384}, sign.Marshal()},
-		{slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, KEMCurve: "p384"}, agreement.Marshal()},
+		{slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, KEMCurve: "p256"}, agreement(ecdh.P256(), 32)},
+		{slotConfig{Slot: piv.SlotKeyManagement, Purpose: PurposeEncryption, KEMCurve: "p384"}, agreement(ecdh.P384(), 48)},
 	} {
 		pq := slotConfig{Slot: piv.SlotSignature, Purpose: tc.base.Purpose, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: tc.base.Slot}
 		pins := &enrollmentPins{Slots: []enrollmentSlot{{Public: tc.wire}}}
 		if got, err := savedAutoPQ(tc.base, []slotConfig{pq}, pins, nil, false); err != nil || got.Slot != pq.Slot {
-			t.Fatalf("saved P-384 profile not reused: %+v, %v", got, err)
+			t.Fatalf("saved %s profile not reused: %+v, %v", tc.base.pqSuite(), got, err)
 		}
 		wrong := tc.base
 		wrong.SignatureAlgorithm, wrong.KEMCurve = "", ""
+		if tc.base.KEMCurve == "p256" {
+			wrong.KEMCurve = "p384"
+		}
 		if _, err := savedAutoPQ(wrong, []slotConfig{pq}, pins, nil, false); err == nil {
-			t.Fatal("accepted a saved P-384 pair for a different requested profile")
+			t.Fatalf("accepted a saved %s pair for %s", tc.base.pqSuite(), wrong.pqSuite())
 		}
 	}
 }

@@ -17,12 +17,17 @@ const (
 	SignatureFlagMLKEM768X25519 agent.SignatureFlags = 0x20000000
 	// SignatureFlagMLKEM768P384 requests paired ML-KEM-768 and P-384 decapsulation.
 	SignatureFlagMLKEM768P384 agent.SignatureFlags = 0x10000000
+	// SignatureFlagMLKEM768P256 requests paired ML-KEM-768 and P-256 decapsulation.
+	SignatureFlagMLKEM768P256 agent.SignatureFlags = 0x08000000
 )
 
 const (
 	KeyAlgoMLKEM768X25519 = "mlkem768x25519"
+	KeyAlgoMLKEM768P256   = "mlkem768p256"
 	KeyAlgoMLKEM768P384   = "mlkem768p384"
 	x25519Size            = 32
+	p256PublicKeySize     = 65
+	p256SharedSecretSize  = 32
 	p384PublicKeySize     = 97
 	p384SharedSecretSize  = 48
 )
@@ -47,18 +52,22 @@ func NewKEMPublicKey(pq *mlkem.EncapsulationKey768, classical *ecdh.PublicKey) (
 		if subtle.ConstantTimeCompare(classical.Bytes(), zero[:]) == 1 {
 			return nil, errors.New("invalid all-zero X25519 public key")
 		}
-	case ecdh.P384():
+	case ecdh.P256(), ecdh.P384():
 	default:
-		return nil, errors.New("hybrid KEM requires an X25519 or P-384 public key")
+		return nil, errors.New("hybrid KEM requires an X25519, P-256, or P-384 public key")
 	}
 	return &KEMPublicKey{pq: pq, classical: classical}, nil
 }
 
 func (k *KEMPublicKey) Type() string {
-	if k.classical.Curve() == ecdh.P384() {
+	switch k.classical.Curve() {
+	case ecdh.P256():
+		return KeyAlgoMLKEM768P256
+	case ecdh.P384():
 		return KeyAlgoMLKEM768P384
+	default:
+		return KeyAlgoMLKEM768X25519
 	}
-	return KeyAlgoMLKEM768X25519
 }
 
 func (k *KEMPublicKey) Marshal() []byte {
@@ -74,10 +83,15 @@ func (k *KEMPublicKey) PQ() *mlkem.EncapsulationKey768 { return k.pq }
 func (k *KEMPublicKey) Classical() *ecdh.PublicKey { return k.classical }
 
 // CombineSecrets binds the ML-KEM and ECDH shared secrets to the sender's
-// ephemeral public key and the recipient's classical public key.
+// ephemeral public key and the recipient's classical public key. MLKEM768-P256
+// follows draft-ietf-hpke-pq and draft-ietf-lamps-pq-composite-kem-24.
 func (k *KEMPublicKey) CombineSecrets(pqSecret, classicalSecret []byte, ephemeral *ecdh.PublicKey) []byte {
-	label := `\.//^\` // X-Wing
-	if k.classical.Curve() == ecdh.P384() {
+	const xwingLabel = `\.//^\`
+	label := xwingLabel
+	switch k.classical.Curve() {
+	case ecdh.P256():
+		label = "MLKEM768-P256"
+	case ecdh.P384():
 		label = "MLKEM768-P384" // draft-ietf-lamps-pq-composite-kem
 	}
 	h := sha3.New256()
@@ -110,6 +124,8 @@ func ParseKEMRequest(pub *KEMPublicKey, data []byte, flags agent.SignatureFlags)
 	var want agent.SignatureFlags
 	var peerSize int
 	switch curve {
+	case ecdh.P256():
+		want, peerSize = SignatureFlagMLKEM768P256, p256PublicKeySize
 	case ecdh.P384():
 		want, peerSize = SignatureFlagMLKEM768P384, p384PublicKeySize
 	case ecdh.X25519():
@@ -148,6 +164,8 @@ func DecapsulateKEM(pub *KEMPublicKey, pq interface{ Decapsulate([]byte) ([]byte
 	curve := pub.classical.Curve()
 	name, secretSize := "X25519", x25519Size
 	switch curve {
+	case ecdh.P256():
+		name, secretSize = "P-256", p256SharedSecretSize
 	case ecdh.P384():
 		name, secretSize = "P-384", p384SharedSecretSize
 	case ecdh.X25519():

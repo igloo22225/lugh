@@ -14,26 +14,17 @@ func tokenSupportsNativePQ(v piv.Version) bool { return v.Major >= 6 }
 
 func hardwarePQCapable(v piv.Version) bool { return hardwarePQEnabled && tokenSupportsNativePQ(v) }
 
-func supportsAutomaticPQPlacement(algorithm string) bool {
-	switch algorithm {
-	case pqwire.KeyAlgoMLDSA44ED25519, pqwire.KeyAlgoMLDSA87P384, pqwire.KeyAlgoMLKEM768X25519, pqwire.KeyAlgoMLKEM768P384:
-		return true
-	default:
-		return false
-	}
-}
-
-// P-384 hybrids only became eligible for automatic placement on firmware 6.
+// Automatic placement of P-256 and P-384 hybrids requires firmware 6 or later.
 func (cfg parsedConfig) forAutomaticPQVersion(v piv.Version) parsedConfig {
 	if tokenSupportsNativePQ(v) {
 		return cfg
 	}
-	isP384 := func(i int) bool {
+	isNISTHybrid := func(i int) bool {
 		sc := cfg.Slots[i]
-		return sc.SignatureAlgorithm == pqwire.KeyAlgoMLDSA87P384 || sc.KEMCurve == "p384"
+		return sc.SignatureAlgorithm == pqwire.KeyAlgoMLDSA87P384 || sc.KEMCurve == "p256" || sc.KEMCurve == "p384"
 	}
-	if slices.ContainsFunc(cfg.AutoPQ, isP384) {
-		cfg.AutoPQ = slices.DeleteFunc(slices.Clone(cfg.AutoPQ), isP384)
+	if slices.ContainsFunc(cfg.AutoPQ, isNISTHybrid) {
+		cfg.AutoPQ = slices.DeleteFunc(slices.Clone(cfg.AutoPQ), isNISTHybrid)
 	}
 	return cfg
 }

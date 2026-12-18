@@ -219,8 +219,9 @@ func (p *enrollmentPins) configs() ([]slotConfig, error) {
 		}
 		if s.KEMCurve != "" {
 			split := sc.isSplit() && sc.PostQuantum == "" && s.Pair == 0 &&
-				(s.KEMCurve == "p384" || s.KEMCurve == "x25519")
-			native := sc.Provider == "hardware" && s.Pair != 0 && s.KEMCurve == "p384" &&
+				(s.KEMCurve == "p256" || s.KEMCurve == "p384" || s.KEMCurve == "x25519")
+			native := sc.Provider == "hardware" && s.Pair != 0 &&
+				(s.KEMCurve == "p256" || s.KEMCurve == "p384") &&
 				(sc.PostQuantum == PostQuantumPQ || sc.PostQuantum == PostQuantumClassical)
 			if sc.Purpose != PurposeEncryption || (!split && !native) {
 				return nil, errors.New(enrollmentInvalidPinnedKEMCurve)
@@ -601,13 +602,17 @@ func checkUnpinnedPQState(yk runtimeToken) error {
 	return nil
 }
 
+func isPinnedHybridSlot(pins *enrollmentPins, slot piv.Slot) bool {
+	return slices.ContainsFunc(pins.Records, func(r enrollmentRecord) bool {
+		return r.Slot == byte(slot.Key)
+	}) || slices.ContainsFunc(pins.Slots, func(p enrollmentSlot) bool {
+		return p.Slot == slot.Key && (p.Provider == "split" || p.Provider == "hardware" || p.Pair != 0)
+	})
+}
+
 func verifyEnrolledClassicalP384(yk runtimeToken, serial uint32, pins *enrollmentPins, sc slotConfig) error {
 	if pins != nil {
-		if slices.ContainsFunc(pins.Records, func(r enrollmentRecord) bool {
-			return r.Slot == byte(sc.Slot.Key)
-		}) || slices.ContainsFunc(pins.Slots, func(p enrollmentSlot) bool {
-			return p.Slot == sc.Slot.Key && (p.Provider == "split" || p.Provider == "hardware" || p.Pair != 0)
-		}) {
+		if isPinnedHybridSlot(pins, sc.Slot) {
 			return fmt.Errorf(enrollmentClassicalP384HybridConflict, sc.Slot)
 		}
 		i := slices.IndexFunc(pins.Slots, func(p enrollmentSlot) bool {
@@ -668,6 +673,8 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 				if err := verifyEnrolledClassicalP384(yk, serial, pins, sc); err != nil {
 					return nil, err
 				}
+			} else if !sc.isSplit() && !sc.isPaired() && pins != nil && isPinnedHybridSlot(pins, sc.Slot) {
+				return nil, fmt.Errorf(enrollmentLegacyHybridConflict, sc.Slot)
 			}
 		}
 		for _, sc := range cfg.Slots {

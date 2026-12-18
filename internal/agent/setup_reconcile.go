@@ -748,18 +748,20 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 			clearCardPQObject(obj)
 		}
 	}
-	// P-256 hybrid certificates cannot be adopted by this agent.
-	externalP256 := !p.pending && hybridCert && algorithm == piv.AlgorithmEC256 &&
-		setupPublicEqual(state.info.PublicKey, cert.PublicKey)
 	change.replaceExternalHybrid = s.isSplit() && record == nil && !owned && !change.staleCertificate &&
-		(externalP256 || ((hybridCert || cert == nil) && p.hasPendingExternalBinding(s.Slot)))
+		(hybridCert || cert == nil) && p.hasPendingExternalBinding(s.Slot)
 	if hybridCert && record == nil && !change.replaceExternalHybrid && !change.staleCertificate {
 		if !s.isSplit() && !owned {
 			return fmt.Errorf(setupMsgUnownedHybridCertificate, s.Slot)
 		}
 		change.adopt, err = hybridRecordFromCertificate(cert, s.Slot)
 		if err != nil {
-			return fmt.Errorf(setupMsgReadHybrid, s.Slot, err)
+			if !p.pending && s.isSplit() && !owned && algorithm == piv.AlgorithmEC256 &&
+				errors.Is(err, errUnsupportedHybridSuite) && setupPublicEqual(state.info.PublicKey, cert.PublicKey) {
+				change.replaceExternalHybrid = true
+			} else {
+				return fmt.Errorf(setupMsgReadHybrid, s.Slot, err)
+			}
 		}
 		if owned {
 			change.previous = change.adopt
@@ -875,6 +877,22 @@ func (p *setupPlanner) planSelectedSlot(s setupSlot) error {
 	} else {
 		change.generate = true
 		change.replace = change.replace || state.occupied || p.changedBinding[s.Slot.Key] || record != nil
+		if card, ok := p.yk.(pqObjectReader); ok && record != nil && s.isSplit() && !change.replaceExternalHybrid {
+			// Adoption pins the public key without taking ownership of the seed.
+			slot := byte(s.Slot.Key)
+			obj, err := readCardPQObjectBound(card, slot, cardSlotBinding(p.states, slot), true)
+			if err != nil && !errors.Is(err, piv.ErrNotFound) && !errors.Is(err, errForeignCardPQObject) {
+				return err
+			}
+			defer clearCardPQObject(obj)
+			if obj != nil && !obj.ownsHybrid() && obj.hybrid == 0 && len(obj.entries) == 1 {
+				recBinding, err := cardPQBinding(record)
+				if err != nil {
+					return err
+				}
+				change.replaceExternalHybrid = bytes.Equal(recBinding, obj.binding) && (!p.pending || p.hasPendingExternalBinding(s.Slot))
+			}
+		}
 		if change.replace && change.reason == "" {
 			switch {
 			case p.changedBinding[s.Slot.Key]:

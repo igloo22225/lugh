@@ -140,7 +140,7 @@ identities:
 * `ssh-mldsa44-ed25519` or `ssh-mldsa87-p384`: a hybrid post-quantum SSH key.
 * `ecdsa-sha2-nistp384`: a classical P-384-only (non-post-quantum) SSH signing key. It supports signatures only, not key exchange, requires `allow-non-pq: true` on the identity, and works on firmware 4.3 and later. Generating a P-384 key requires an interactive `/dev/tty` confirmation by typing `YESNONPQ`. Enrolling a P-384 identity writes an updated manifest entry that older Lugh builds cannot read. P-384 support exists only to support systems (ex. network devices) that do not have an immediate migration path to true PQ-enabled SSH keys.
 * `ecdh-classical`: an existing P-256 key-agreement key (see [ECDH](#key-exchange)). Generation of new ecdh-classical keys is disabled.
-* `mlkem768x25519` or `mlkem768p384`: hybrid post-quantum encryption keys, ML-KEM-768 paired with X25519 or P-384.
+* `mlkem768x25519`, `mlkem768p256` or `mlkem768p384`: hybrid post-quantum encryption keys, ML-KEM-768 paired with X25519, P-256 or P-384. Enrolling `mlkem768p256` writes a manifest curve value that older Lugh builds cannot read.
 
 `piv-slot` is the slot for the classical key: `9a`, `9c`, `9d`, `9e`, or a retired slot `82` to `95` (quote them). Hybrids use it for their classical half. `pq-slot` (hardware mode only) puts the post-quantum half in a second slot. `touch-policy` (`always`, `never`, `cached`) and `pin-policy` (`once`, `always`, `never`) set key policies for newly generated hybrid and P-384 keys; `skip-touch: true` is shorthand for `touch-policy: never` and suppresses notifications (existing keys keep their touch policy). `requires` (`pre57`, `ed25519`, `x25519`, `fips`, or `native-pq`) limits an identity to matching YubiKeys, so one file can serve several models. `fips` matches FIPS YubiKeys with firmware 5.7 or later (where FIPS policies began to cause substancial differences between FIPS and non-FIPS yubikeys); older tokens match `pre57`. With `requires`, the YubiKey must be plugged in when the agent starts.
 
@@ -180,7 +180,8 @@ Keys made available for key exchange will be unavailable for signing, even if th
 
 For existing P-256 keys, ECDH requests should be sent using SSH agent flag `0x40000000`. Configure the keys as `ecdh-classical` identities.
 
-For hybrid decapsulation, use flag `0x20000000` for `mlkem768x25519` ([X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)) or `0x10000000` for `mlkem768p384` ([LAMPS ML-KEM-768 + P-384](https://datatracker.ietf.org/doc/html/draft-ietf-lamps-pq-composite-kem-24#section-6)).
+For hybrid decapsulation, use flag `0x20000000` for `mlkem768x25519` ([X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)), `0x10000000` for `mlkem768p384` ([LAMPS ML-KEM-768 + P-384](https://datatracker.ietf.org/doc/html/draft-ietf-lamps-pq-composite-kem-24#section-6)), or `0x08000000` for `mlkem768p256`.
+`mlkem768p256` uses the ML-KEM-768 + P-256 construction from [draft-ietf-hpke-pq](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/) and [draft-ietf-lamps-pq-composite-kem-24](https://datatracker.ietf.org/doc/html/draft-ietf-lamps-pq-composite-kem-24), as used by `age` for `mlkem768p256tag`.
 The SSH signature blob is the 32-byte combined shared secret. Use it directly; do not decode two SSH strings or combine the result again.
 
 ### Changing PIN and PUK

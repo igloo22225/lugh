@@ -178,8 +178,12 @@ func recoveryTestApply(t *testing.T, token *recoveryTestToken, state setupState,
 				t.Fatal(err)
 			}
 			pub = key.PublicKey()
-		case piv.AlgorithmEC384:
-			key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		case piv.AlgorithmEC256, piv.AlgorithmEC384:
+			curve := elliptic.P384()
+			if sc.Algorithm == piv.AlgorithmEC256 {
+				curve = elliptic.P256()
+			}
+			key, err := ecdsa.GenerateKey(curve, rand.Reader)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1328,8 +1332,19 @@ func TestPendingReplacementAuthenticatesOldSeed(t *testing.T) {
 }
 
 func TestResumeBeforeHybridCertificatePublication(t *testing.T) {
+	testResumeBeforeHybridCertificatePublication(t, defaultSplitSigningSlots()[0])
+}
+
+func TestResumePendingP256Hybrid(t *testing.T) {
+	testResumeBeforeHybridCertificatePublication(t, slotConfig{
+		Slot: piv.SlotKeyManagement, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p256",
+	})
+}
+
+func testResumeBeforeHybridCertificatePublication(t *testing.T, sc slotConfig) {
+	t.Helper()
 	card := newRecoveryTestToken()
-	slots := defaultSplitSigningSlots()
+	slots := []slotConfig{sc}
 	state, plan, err := recoveryTestPlan(t, card, slots)
 	if err != nil {
 		t.Fatal(err)
@@ -1338,23 +1353,31 @@ func TestResumeBeforeHybridCertificatePublication(t *testing.T) {
 	if _, err := recoveryTestApply(t, card, state, plan, true); err == nil {
 		t.Fatal("expected a failed certificate write")
 	}
-	seedObject := bytes.Clone(card.objects[cardPQDataTag(byte(piv.SlotAuthentication.Key))])
+	tag := cardPQDataTag(byte(sc.Slot.Key))
+	seedObject := bytes.Clone(card.objects[tag])
 	card.failCertificate, card.verified = false, false
 	state, plan, err = recoveryTestPlan(t, card, slots)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if i, ok := plan.recoverPQ[byte(piv.SlotAuthentication.Key)]; plan.changes[0].generate || !plan.changes[0].newPQ || !ok || i != 0 {
+	if i, ok := plan.recoverPQ[byte(sc.Slot.Key)]; plan.changes[0].generate || !plan.changes[0].newPQ || !ok || i != 0 {
 		t.Fatalf("owned pending seed was not selected for recovery: %+v", plan)
 	}
 	result, err := recoveryTestApply(t, card, state, plan, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := readHybridRecord(card, piv.SlotAuthentication)
-	if err != nil || !bytes.Equal(got.Pub, result.Keys[0].Pub) ||
-		!bytes.Equal(seedObject, card.objects[cardPQDataTag(byte(piv.SlotAuthentication.Key))]) {
+	record, err := sc.pqRecord(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := readHybridRecord(card, sc.Slot)
+	if err != nil || !bytes.Equal(got.Pub, record.Pub) || !bytes.Equal(seedObject, card.objects[tag]) {
 		t.Fatalf("recovery changed the sealed record or public key: %v", err)
+	}
+	pins, err := readEnrollmentPins(card, card.serial)
+	if err != nil || pins.Pending || len(pins.Slots) != 1 || pins.Slots[0].KEMCurve != sc.KEMCurve {
+		t.Fatalf("recovered %s enrollment: %+v, %v", sc.pqSuite(), pins, err)
 	}
 }
 
@@ -1559,6 +1582,32 @@ func TestSetupReplacesExternalP256Hybrid(t *testing.T) {
 	}
 }
 
+func TestSetupReplacesExternalP256SigningHybrid(t *testing.T) {
+	card := newRecoveryTestToken()
+	slot := reconcileRetired(t, 0x82)
+	slots := []slotConfig{{Slot: slot, Name: "sign", Purpose: PurposeSignature, Provider: "split"}}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mustSetup(t, err)
+	card.infos[slot] = reconcileInfo(key.Public(), piv.AlgorithmEC256)
+	sign := pqTestInputs(t)[0]
+	extension, _, err := hybridPublicSPKI(&pqRecord{Slot: byte(slot.Key), Pub: sign.Pub})
+	mustSetup(t, err)
+	setCertificate := func(value []byte) {
+		t.Helper()
+		cert, err := unsignedSlotCertificate(key.Public(), []pkix.Extension{{Id: hybridExtensionOID, Critical: true, Value: value}}, "hybrid")
+		mustSetup(t, err)
+		card.certs = map[piv.Slot]*x509.Certificate{slot: cert}
+	}
+	setCertificate(extension)
+	state, plan, err := recoveryTestPlan(t, card, slots)
+	mustSetup(t, err)
+	requireExternalReplacementDiff(t, state, plan)
+	setCertificate(append(extension, 0))
+	if _, _, err := recoveryTestPlan(t, card, slots); err == nil {
+		t.Fatal("accepted trailing data in the ML-DSA-44 extension")
+	}
+}
+
 func requireExternalReplacementDiff(t *testing.T, state setupState, plan setupReconciliation) {
 	t.Helper()
 	var diff bytes.Buffer
@@ -1568,11 +1617,11 @@ func requireExternalReplacementDiff(t *testing.T, state setupState, plan setupRe
 	}
 }
 
-func externalP384HybridFixture(t *testing.T) (*recoveryTestToken, slotConfig, []byte) {
+func externalKEMHybridFixture(t *testing.T, curve string) (*recoveryTestToken, slotConfig, []byte) {
 	t.Helper()
 	card := newRecoveryTestToken()
 	slot, _ := piv.RetiredKeyManagementSlot(0x82)
-	sc := slotConfig{Slot: slot, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: "p384"}
+	sc := slotConfig{Slot: slot, Name: "kem", Purpose: PurposeEncryption, Provider: "split", KEMCurve: curve}
 	state, plan, err := recoveryTestPlan(t, card, []slotConfig{sc})
 	if err != nil {
 		t.Fatal(err)
@@ -1595,8 +1644,17 @@ func externalP384HybridFixture(t *testing.T) (*recoveryTestToken, slotConfig, []
 	return card, sc, first.Keys[0].Pub
 }
 
+func TestAdoptExternalP256HybridWithoutRewritingIt(t *testing.T) {
+	testAdoptExternalHybridWithoutRewritingIt(t, "p256")
+}
+
 func TestAdoptExternalP384HybridWithoutRewritingIt(t *testing.T) {
-	card, sc, oldPublic := externalP384HybridFixture(t)
+	testAdoptExternalHybridWithoutRewritingIt(t, "p384")
+}
+
+func testAdoptExternalHybridWithoutRewritingIt(t *testing.T, curve string) {
+	t.Helper()
+	card, sc, oldPublic := externalKEMHybridFixture(t, curve)
 	slot := sc.Slot
 	id := cardPQDataTag(byte(slot.Key))
 	external := bytes.Clone(card.objects[id])
@@ -1605,12 +1663,13 @@ func TestAdoptExternalP384HybridWithoutRewritingIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := bytes.Clone(card.certs[slot].Raw)
-	card.writes = nil
+	card.writes, card.certMutations = nil, 0
 	adopted, err := recoveryTestApply(t, card, state, plan, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(adopted.Keys[0].Pub, oldPublic) ||
+	record, err := sc.pqRecord(adopted)
+	if err != nil || !bytes.Equal(record.Pub, oldPublic) || card.certMutations != 0 ||
 		!bytes.Equal(card.objects[id], external) || !bytes.Equal(card.certs[slot].Raw, raw) ||
 		slices.Contains(card.writes, id) || slices.Contains(card.writes, cardPQIrisObject) {
 		t.Fatal("adoption changed the existing hybrid identity")
@@ -1630,6 +1689,43 @@ func TestAdoptExternalP384HybridWithoutRewritingIt(t *testing.T) {
 	}
 }
 
+func TestSetupReplacesAdoptedP256Hybrid(t *testing.T) {
+	card, sc, oldPublic := externalKEMHybridFixture(t, "p256")
+	tag := cardPQDataTag(byte(sc.Slot.Key))
+	external := bytes.Clone(card.objects[tag])
+	recoveryTestEnroll(t, card, []slotConfig{sc})
+	if !bytes.Equal(card.objects[tag], external) {
+		t.Fatal("adoption rewrote the external seed")
+	}
+
+	sc.pinPolicy = piv.PINPolicyNever
+	slots := []slotConfig{sc}
+	shared, err := cardPQEncodeEntry("other.example/data", cardPQEntryPlain, []byte{1})
+	mustSetup(t, err)
+	card.objects[tag] = append(bytes.Clone(external), shared...)
+	card.writes = nil
+	if _, _, err := recoveryTestPlan(t, card, slots); err == nil || len(card.writes) != 0 {
+		t.Fatalf("replacement did not protect the shared object: %v", err)
+	}
+	card.objects[tag] = external
+	state, plan, err := recoveryTestPlan(t, card, slots)
+	mustSetup(t, err)
+	if state.pins == nil || state.store == nil {
+		t.Fatal("adoption did not pin the external hybrid")
+	}
+	requireExternalReplacementDiff(t, state, plan)
+	index, err := recoveryTestApply(t, card, state, plan, true)
+	mustSetup(t, err)
+	record, err := sc.pqRecord(index)
+	mustSetup(t, err)
+	obj, err := readCardPQObject(card, record.Slot)
+	mustSetup(t, err)
+	defer clearCardPQObject(obj)
+	if !obj.ownsHybrid() || bytes.Equal(record.Pub, oldPublic) || card.infos[sc.Slot].PINPolicy != piv.PINPolicyNever {
+		t.Fatal("replacement did not install a new owned P-256 hybrid with the requested policy")
+	}
+}
+
 func TestSetupReplacesIncompatibleExternalP384Hybrid(t *testing.T) {
 	for _, changeSuite := range []bool{true, false} {
 		name := "PIN policy"
@@ -1637,7 +1733,7 @@ func TestSetupReplacesIncompatibleExternalP384Hybrid(t *testing.T) {
 			name = "signing suite"
 		}
 		t.Run(name, func(t *testing.T) {
-			card, sc, _ := externalP384HybridFixture(t)
+			card, sc, _ := externalKEMHybridFixture(t, "p384")
 			oldInfo := card.infos[sc.Slot]
 			wantPIN := piv.PINPolicyOnce
 			if changeSuite {

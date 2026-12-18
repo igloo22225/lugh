@@ -141,34 +141,45 @@ func manifestTestResealRoot(root []byte) {
 }
 
 func TestCardManifestKEMCurveWireCompatibility(t *testing.T) {
-	card, pins, slots := manifestTestCertificatePins(t)
-	records, _ := hybridTestRecords(t)
-	record := *records[3]
-	record.Slot = byte(slots[0].Slot.Key)
-	cert, err := hybridCertificate(&record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	card.certs[slots[0].Slot.Key] = cert
-	slots[0].Purpose, slots[0].KEMCurve = PurposeEncryption, "p384"
-	pins.Slots[0] = pinSlot(slots[0], record.Pub)
-	pins.Records[0].Public = bytes.Clone(record.Pub)
-	if err := writeEnrollmentPins(card, nil, pins, false); err != nil {
-		t.Fatal(err)
-	}
-	manifest, err := readCardManifest(card, pins.Serial, false)
-	if err != nil || !cardManifestSamePins(&manifest.pins, pins) {
-		t.Fatalf("P-384 manifest did not round trip: %v", err)
-	}
-	root := card.data[cardManifestObject]
-	curve := len(cardManifestMagic) + 9 + len(manifest.blobs)*(2+sha256.Size) + 5
-	if root[curve] != 2 {
-		t.Fatalf("P-384 encoded as %d, want 2", root[curve])
-	}
-	root[curve] = 1
-	manifestTestResealRoot(root)
-	if got, err := readEnrollmentPins(card, pins.Serial); err == nil || got != nil {
-		t.Fatal("reserved curve value was accepted")
+	for _, tc := range []struct {
+		curve string
+		key   *ecdh.PrivateKey
+		wire  byte
+	}{
+		{"p256", testKEMPrivateKey(t, ecdh.P256(), 32, 0x23), 1},
+		{"p384", testKEMPrivateKey(t, ecdh.P384(), 48, 0x23), 2},
+	} {
+		sc := slotConfig{Slot: piv.SlotKeyManagement, Name: "kem", Provider: "split", Purpose: PurposeEncryption, KEMCurve: tc.curve}
+		record, err := deriveSetupPQRecord(sc, tc.key.PublicKey(), bytes.Repeat([]byte{0x52}, mlkem.SeedSize))
+		mustSetup(t, err)
+		cert, err := hybridCertificate(record)
+		mustSetup(t, err)
+		card := &manifestTestCard{
+			enrollmentTestToken: enrollmentTestToken{serial: 12345678},
+			data:                make(map[uint32][]byte),
+			certs:               map[uint32]*x509.Certificate{sc.Slot.Key: cert},
+		}
+		pins, err := makeEnrollmentPins(card, card.serial, []slotConfig{sc}, &pqIndex{Serial: card.serial, Keys: []pqRecord{*record}})
+		mustSetup(t, err)
+		mustSetup(t, writeEnrollmentPins(card, nil, pins, false))
+		manifest, err := readCardManifest(card, pins.Serial, false)
+		if err != nil || !cardManifestSamePins(&manifest.pins, pins) {
+			t.Fatalf("%s manifest did not round trip: %v", tc.curve, err)
+		}
+		root := card.data[cardManifestObject]
+		curve := len(cardManifestMagic) + 9 + len(manifest.blobs)*(2+sha256.Size) + 5
+		if root[curve] != tc.wire {
+			t.Fatalf("%s encoded as %d, want %d", tc.curve, root[curve], tc.wire)
+		}
+		if tc.curve == "p384" {
+			for _, invalid := range []byte{1, 3} {
+				root[curve] = invalid
+				manifestTestResealRoot(root)
+				if got, err := readEnrollmentPins(card, pins.Serial); err == nil || got != nil {
+					t.Fatalf("accepted curve value %d with P-384 certificate", invalid)
+				}
+			}
+		}
 	}
 }
 
