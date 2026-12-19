@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -18,6 +19,7 @@ func TestNewPIVCredentialLength(t *testing.T) {
 		valid   bool
 	}{
 		{"legacy counts bytes", legacy, false, "£££", true},
+		{"legacy FIPS counts six bytes", legacy, true, "£££", true},
 		{"modern rejects fewer than six code points", modern, false, "£££", false},
 		{"modern accepts six code points", modern, false, "A£7890", true},
 		{"modern rejects more than eight bytes", modern, false, "£££123", false},
@@ -34,39 +36,38 @@ func TestNewPIVCredentialLength(t *testing.T) {
 	}
 }
 
-type pinTestToken struct{ pin string }
-
-func (t *pinTestToken) SetPIN(old, pin string) error {
-	if old != t.pin {
-		return piv.AuthErr{Retries: 2}
-	}
-	t.pin = pin
-	return nil
-}
-
-func TestSetupRerunAfterPINChange(t *testing.T) {
-	token := &pinTestToken{pin: "234567"} // changed by an interrupted setup
-	err := setDefaultPIN(token, "345678", func() ([]byte, error) { return []byte("234567"), nil })
-	if err != nil || token.pin != "345678" {
-		t.Fatalf("rerun did not use the current PIN: %q, %v", token.pin, err)
+func TestSetupCurrentPIN(t *testing.T) {
+	if setupCurrentPIN(nil) != piv.DefaultPIN || setupCurrentPIN([]byte("234567")) != "234567" {
+		t.Fatal("only an empty current PIN should select the factory default")
 	}
 }
 
-type blockedPINChangeToken struct{ calls int }
-
-func (t *blockedPINChangeToken) SetPIN(_, _ string) error {
-	t.calls++
-	return piv.AuthErr{Retries: 0}
+func TestStoredManagementKeyFlag(t *testing.T) {
+	for _, data := range [][]byte{
+		{0x80, 3, 0x81, 1, 2, 0},          // trailing byte
+		{0x80, 6, 0x81, 1, 2, 0x81, 1, 2}, // duplicate flags
+		{0x80, 4, 0x81, 2, 2, 0},          // wrong length
+		{0x80, 4, 0x81, 1, 2, 0x82},       // malformed sibling
+	} {
+		if hasStoredManagementKeyFlag(&cardStoreTestCard{objects: map[uint32][]byte{0x5fff00: data}}) {
+			t.Fatalf("accepted malformed pivman flags: %x", data)
+		}
+	}
 }
 
-func TestSetDefaultPINDoesNotPromptAfterLockout(t *testing.T) {
-	card := &blockedPINChangeToken{}
-	err := setDefaultPIN(card, "234567", func() ([]byte, error) {
-		t.Fatal("prompted for current PIN after lockout")
-		return nil, nil
-	})
-	if !isPINBlocked(err) || card.calls != 1 {
-		t.Fatalf("expected one failed attempt and a lockout error: calls=%d, error=%v", card.calls, err)
+func TestSetupManagementKeyFields(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 16)
+	field := append([]byte{0x89, 16}, key...)
+	data := append([]byte{0x88, 20, 0x81, 0}, field...)
+	data = append(data, 0)
+	got, err := setupManagementKey(data)
+	clear(data)
+	if err != nil || !bytes.Equal(got, key) {
+		t.Fatalf("key with unrelated fields and trailing data: %x, %v", got, err)
+	}
+	duplicate := append(append([]byte{0x88, 36}, field...), field...)
+	if _, err := setupManagementKey(duplicate); err == nil || err.Error() != setupMsgInvalidProtectedManagementKey {
+		t.Fatalf("duplicate key: %v", err)
 	}
 }
 

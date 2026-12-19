@@ -101,36 +101,32 @@ type setupCardSlot struct {
 // but never evidence of the on-device policy. On older cards a verified slot
 // attestation supplies the same public key and policy as metadata.
 func inspectSetupSlot(yk runtimeToken, serial uint32, slot piv.Slot) (setupCardSlot, error) {
-	var info piv.KeyInfo
+	metadata := supportsKeyInfo(yk)
+	pre43 := !metadata && !supportsSlotAttestation(yk.Version())
+	_, attester := yk.(attestationSource)
 	var err error
 	canProveEmpty := false
-	if supportsKeyInfo(yk) {
-		info, err = yk.KeyInfo(slot)
-		if errors.Is(err, piv.ErrNotFound) {
+	switch {
+	case pre43:
+		err = errors.New(setupMsgMetadataAndAttestationUnavailable)
+	case !metadata && !attester:
+		err = errors.New(setupMsgAttestationUnavailable)
+	default:
+		var info piv.KeyInfo
+		info, err = splitKeyInfo(yk, serial)(slot)
+		switch {
+		case err == nil:
+			if info.PublicKey == nil {
+				return setupCardSlot{}, fmt.Errorf(setupMsgSlotMetadataNoPublicKey, slot)
+			}
+			return setupCardSlot{info: info, occupied: true, knownPolicy: true}, nil
+		case errors.Is(err, piv.ErrNotFound):
 			canProveEmpty = true
-		} else if err != nil && !metadataCommandUnsupported(err) {
+		case !metadata:
+			return setupCardSlot{}, fmt.Errorf(setupMsgAttestSlot, slot, err)
+		case !metadataCommandUnsupported(err):
 			return setupCardSlot{}, fmt.Errorf(setupMsgReadSlotMetadata, slot, err)
 		}
-	} else if supportsSlotAttestation(yk.Version()) {
-		if _, ok := yk.(attestationSource); ok {
-			info, err = splitKeyInfo(yk, serial)(slot)
-			if errors.Is(err, piv.ErrNotFound) {
-				canProveEmpty = true
-			} else if err != nil {
-				return setupCardSlot{}, fmt.Errorf(setupMsgAttestSlot, slot, err)
-			}
-		} else {
-			err = errors.New(setupMsgAttestationUnavailable)
-		}
-	} else {
-		// Firmware before 4.3 cannot prove that a certificate-free slot is empty.
-		err = errors.New(setupMsgMetadataAndAttestationUnavailable)
-	}
-	if err == nil {
-		if info.PublicKey == nil {
-			return setupCardSlot{}, fmt.Errorf(setupMsgSlotMetadataNoPublicKey, slot)
-		}
-		return setupCardSlot{info: info, occupied: true, knownPolicy: true}, nil
 	}
 	cert, certErr := yk.Certificate(slot)
 	if certErr == nil {
@@ -142,13 +138,15 @@ func inspectSetupSlot(yk runtimeToken, serial uint32, slot piv.Slot) (setupCardS
 	if !errors.Is(certErr, piv.ErrNotFound) {
 		return setupCardSlot{}, fmt.Errorf(setupMsgReadSlotCertificate, slot, certErr)
 	}
-	if !supportsKeyInfo(yk) && !supportsSlotAttestation(yk.Version()) {
+	// Before 4.3 a missing certificate is the only evidence available.
+	if pre43 {
 		return setupCardSlot{}, nil
 	}
 	if !canProveEmpty {
 		return setupCardSlot{}, fmt.Errorf(setupMsgCannotDetermineEmptySlot, slot, err)
 	}
-	return setupCardSlot{unverifiedEmpty: !supportsKeyInfo(yk)}, nil
+	// Before 5.3 attestation can miss imported keys.
+	return setupCardSlot{unverifiedEmpty: !metadata}, nil
 }
 
 func setupPublicAlgorithm(pub crypto.PublicKey) piv.Algorithm {

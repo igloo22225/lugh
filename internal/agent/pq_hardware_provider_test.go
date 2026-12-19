@@ -601,6 +601,11 @@ func TestMovingNativePQSlotFailsClosedAndRollbackWorks(t *testing.T) {
 	}
 }
 
+func hardwarePairedPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) {
+	public, _, err := hardwarePairedPublicKeyInfo(yk, sc)
+	return public, err
+}
+
 type fixtureHardwareToken struct {
 	enrollmentTestToken
 	private      map[piv.Slot]crypto.PrivateKey
@@ -1120,13 +1125,18 @@ func TestNativeMLKEMDecapsulationPolicies(t *testing.T) {
 			card.infos[slot.Slot] = piv.KeyInfo{PublicKey: kem.EncapsulationKey(), PINPolicy: tc.pin, TouchPolicy: tc.touch}
 			card.infos[slot.PairedSlot] = piv.KeyInfo{PublicKey: classical.PublicKey(), PINPolicy: tc.pin, TouchPolicy: piv.TouchPolicyNever}
 			before := card.privateCalls
-			sig, err := a.hardwareDecapsulate(public, req)
+			k, err := a.publicKey()
 			if !tc.allowed {
-				if err == nil || sig != nil || card.privateCalls != before {
-					t.Fatalf("unsupported policy reached private key: signature=%v, calls=%d, error=%v", sig, card.privateCalls-before, err)
+				if err == nil || card.privateCalls != before {
+					t.Fatalf("expected policy rejection before private key access: calls=%d, error=%v", card.privateCalls-before, err)
 				}
 				return
 			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.clearPairedPIN()
+			sig, err := k.decapsulate(public, req)
 			if err != nil {
 				t.Fatal(err)
 			}

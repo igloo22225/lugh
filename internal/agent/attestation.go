@@ -150,7 +150,7 @@ func printConfiguredPublicKey(out io.Writer, yk attestationToken, sc slotConfig,
 	return nil
 }
 
-func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAttestations bool, index *pqIndex) error {
+func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAttestations bool, serial uint32, index *pqIndex) error {
 	for _, sc := range slots {
 		if sc.componentOnly() {
 			continue
@@ -174,8 +174,9 @@ func printKeys(out io.Writer, yk attestationToken, slots []slotConfig, includeAt
 		case sc.isPaired():
 			key, err = configuredPublicKey(yk, sc)
 		case sc.isClassicalP384():
-			var serial uint32
-			serial, err = yk.Serial()
+			if serial == 0 {
+				serial, err = yk.Serial()
+			}
 			if err == nil {
 				key, err = verifyClassicalP384Slot(yk, serial, sc, nil)
 			}

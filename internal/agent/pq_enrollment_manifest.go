@@ -813,6 +813,16 @@ func checkCardManifestBank(card pqObjectReader, serial uint32, bank byte, count 
 	return nil
 }
 
+func cardManifestShardDemand(slots []slotConfig) int {
+	shardBlobs := 0
+	for _, sc := range slots {
+		if !sc.isSplit() && !sc.componentOnly() {
+			shardBlobs++
+		}
+	}
+	return (shardBlobs*cardManifestPublicMax + cardManifestShardPayload - 1) / cardManifestShardPayload
+}
+
 func preflightEnrollmentPins(yk runtimeToken, serial uint32, slots []slotConfig, old *enrollmentPins) error {
 	card, ok := yk.(pqObjectReader)
 	if !ok {
@@ -825,42 +835,9 @@ func preflightEnrollmentPins(yk runtimeToken, serial uint32, slots []slotConfig,
 	for _, sc := range slots {
 		candidate.Slots = append(candidate.Slots, pinSlot(sc, nil))
 	}
-	candidate, err := normalizeCardManifestPins(candidate)
-	if err != nil {
+	// With 24 physical slots the root is at most 3,030 bytes, below the 3,052-byte PIV limit.
+	if _, err := normalizeCardManifestPins(candidate); err != nil {
 		return err
-	}
-	normalized, err := candidate.configs()
-	if err != nil {
-		return err
-	}
-	blobCount, shardBlobs, recordCount, nameBytes := 0, 0, 0, 0
-	for i, sc := range normalized {
-		nameBytes += len(candidate.Slots[i].Name)
-		if !sc.componentOnly() {
-			blobCount++
-			if !sc.isSplit() {
-				shardBlobs++
-			}
-		}
-		if sc.isSplit() {
-			recordCount++
-		}
-	}
-	// Existing certificate references can remain dormant.
-	if old != nil {
-		blobCount += len(old.Records)
-		recordCount += len(old.Records)
-	}
-	if recordCount > cardManifestMaxSlots {
-		recordCount = cardManifestMaxSlots
-	}
-	if blobCount > cardManifestMaxBlobs {
-		return errors.New("too many card enrollment public blobs")
-	}
-	manifestMax := len(cardManifestMagic) + 9 + sha256.Size + blobCount*(2+sha256.Size) + len(slots)*10 + nameBytes + recordCount*2
-	count := (shardBlobs*cardManifestPublicMax + cardManifestShardPayload - 1) / cardManifestShardPayload
-	if manifestMax > cardManifestObjectMax || count > cardManifestMaxShards {
-		return errors.New("card enrollment layout exceeds object limits")
 	}
 	current, err := readCardManifest(card, serial, true)
 	if errors.Is(err, piv.ErrNotFound) {
@@ -886,22 +863,28 @@ func preflightEnrollmentPins(yk runtimeToken, serial uint32, slots []slotConfig,
 	if current != nil {
 		bank = cardManifestOtherBank(current.bank)
 	}
-	return checkCardManifestBank(card, serial, bank, count)
+	return checkCardManifestBank(card, serial, bank, cardManifestShardDemand(slots))
 }
 
 func writeCardManifestObject(card pqObjectCard, mgmt []byte, tag uint32, data []byte) error {
+	return writeVerifiedPIVObject(card, mgmt, tag, data, "card enrollment object")
+}
+
+func writeVerifiedPIVObject(card pqObjectCard, mgmt []byte, tag uint32, data []byte, label string) error {
 	if len(data) > cardManifestObjectMax {
-		return fmt.Errorf("card enrollment object %#x contents are %d bytes; maximum is %d", tag, len(data), cardManifestObjectMax)
+		return fmt.Errorf("%s %#x contents are %d bytes; maximum is %d", label, tag, len(data), cardManifestObjectMax)
 	}
 	if err := card.WriteObject(mgmt, tag, data); err != nil {
-		return fmt.Errorf("writing card enrollment object %#x (%d bytes): %w", tag, len(data), err)
+		return fmt.Errorf("writing %s %#x (%d bytes): %w", label, tag, len(data), err)
 	}
+	// Read-back detects silent PUT DATA failures on older firmware.
 	got, err := card.ReadObject(tag)
+	defer clear(got)
 	if err != nil {
-		return fmt.Errorf("reading back card enrollment object %#x: %w", tag, err)
+		return fmt.Errorf("reading back %s %#x: %w", label, tag, err)
 	}
 	if !bytes.Equal(got, data) {
-		return fmt.Errorf("card enrollment object %#x read-back mismatch", tag)
+		return fmt.Errorf("%s %#x read-back mismatch", label, tag)
 	}
 	return nil
 }
@@ -975,26 +958,29 @@ func writeManifestAndShards(card pqObjectCard, mgmt []byte, p *enrollmentPins, b
 	return verifyPublishedEnrollment(card, p)
 }
 
+type recoveredEnrollmentBank struct {
+	bank   byte
+	data   []byte
+	shards [][]byte
+}
+
 // Recovery may find the public shards from an earlier attempt. Prefer a
 // complete matching bank; never replace an existing PIV object.
-func selectRecoveredEnrollmentBank(card pqObjectReader, p *enrollmentPins) (byte, []byte, [][]byte, error) {
+func selectRecoveredEnrollmentBank(card pqObjectReader, p *enrollmentPins) (*recoveredEnrollmentBank, error) {
 	if _, err := card.ReadObject(cardManifestObject); err == nil {
-		return 0, nil, nil, errors.New("card enrollment already exists")
+		return nil, errors.New("card enrollment already exists")
 	} else if !errors.Is(err, piv.ErrNotFound) {
-		return 0, nil, nil, fmt.Errorf("checking card enrollment manifest: %w", err)
+		return nil, fmt.Errorf("checking card enrollment manifest: %w", err)
 	}
 	if err := checkManifestCertificates(card, p); err != nil {
-		return 0, nil, nil, err
+		return nil, err
 	}
-	var fallbackBank byte
-	var fallbackData []byte
-	var fallbackShards [][]byte
-	var found bool
+	var fallback *recoveredEnrollmentBank
 banks:
 	for _, bank := range [...]byte{1, 0} {
 		data, shards, err := cardManifestEncode(p, bank)
 		if err != nil {
-			return 0, nil, nil, err
+			return nil, err
 		}
 		complete := true
 		for i, shard := range shards {
@@ -1003,37 +989,36 @@ banks:
 				complete = false
 				continue
 			} else if err != nil {
-				return 0, nil, nil, fmt.Errorf("checking card enrollment public object %d: %w", i, err)
+				return nil, fmt.Errorf("checking card enrollment public object %d: %w", i, err)
 			} else if !bytes.Equal(got, shard) {
 				continue banks
 			}
 			shards[i] = nil
 		}
 		if complete {
-			return bank, data, shards, nil
+			return &recoveredEnrollmentBank{bank, data, shards}, nil
 		}
-		if !found {
-			fallbackBank, fallbackData, fallbackShards = bank, data, shards
-			found = true
+		if fallback == nil {
+			fallback = &recoveredEnrollmentBank{bank, data, shards}
 		}
 	}
-	if found {
-		return fallbackBank, fallbackData, fallbackShards, nil
+	if fallback != nil {
+		return fallback, nil
 	}
-	return 0, nil, nil, errors.New("neither enrollment public bank can be recovered without overwriting an existing PIV object")
+	return nil, errors.New("neither enrollment public bank can be recovered without overwriting an existing PIV object")
 }
 
 func preflightRecoveredEnrollmentPins(card pqObjectReader, p *enrollmentPins) error {
-	_, _, _, err := selectRecoveredEnrollmentBank(card, p)
+	_, err := selectRecoveredEnrollmentBank(card, p)
 	return err
 }
 
 func createRecoveredEnrollmentPins(card pqObjectCard, mgmt []byte, p *enrollmentPins) error {
-	bank, data, shards, err := selectRecoveredEnrollmentBank(card, p)
+	selected, err := selectRecoveredEnrollmentBank(card, p)
 	if err != nil {
 		return err
 	}
-	return writeManifestAndShards(card, mgmt, p, bank, data, shards)
+	return writeManifestAndShards(card, mgmt, p, selected.bank, selected.data, selected.shards)
 }
 
 func checkManifestCertificates(card pqObjectReader, p *enrollmentPins) error {

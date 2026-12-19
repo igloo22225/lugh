@@ -204,12 +204,7 @@ func keepRecoveredClassicalP384(yk runtimeToken, card pqObjectReader, s setupSta
 	slot := change.slot.Slot
 	state, ok := plan.cardSlots[slot.Key]
 	if !ok {
-		var err error
-		state, err = inspectSetupSlot(yk, s.serial, slot)
-		if err != nil {
-			return false, err
-		}
-		plan.cardSlots[slot.Key] = state
+		return false, fmt.Errorf(setupMsgCannotDetermineEmptySlot, slot, errors.New("missing inspected slot state"))
 	}
 	matches, err := matchesClassicalP384Enrollment(yk, card, s, plan, slot, state, cert, change.slot.PINPolicy, change.slot.TouchPolicy)
 	if err != nil || !matches {

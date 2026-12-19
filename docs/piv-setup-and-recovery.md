@@ -99,12 +99,8 @@ required shared objects):
   unknown tags, setup reports the foreign data and asks once (**default-No**) to run the full scan of
   all 65,536 writable IDs in `0x5F0000`–`0x5FFFFF` (estimated at about 60 seconds, not a timeout).
   Declining stops before backup or staging.
-* **Fresh, create-only enrollment** (empty destinations and no existing enrollment metadata, large
-  objects, or foreign-data evidence): setup skips the shuffling question and full scan. It still saves
-  recovery checkpoints and publishes large certificates and the final root last. Adding an identity to
-  a populated card can rewrite metadata, so an Add is not necessarily create-only.
-* **Other shuffling with no detected foreign data:** setup asks a **default-No** question about other
-  applications' PIV use (the ~60-second full scan estimate is not a timeout):
+* **No foreign data detected:** even for a fresh enrollment, setup asks a **default-No** question
+  about other applications' PIV use (the ~60-second full scan estimate is not a timeout):
   * **No or empty:** reuse the known-object inventory. This assumes no other PIV data exists outside
     those tags; it does not prove that none exists.
   * **Yes:** scan all 65,536 writable IDs in `0x5F0000`–`0x5FFFFF`, including foreign and protected

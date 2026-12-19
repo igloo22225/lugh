@@ -59,11 +59,6 @@ func runPIVStorage() error {
 	return errors.Join(err, yk.Close())
 }
 
-func pivStorageReadBlocked(err error) bool {
-	status, ok := apduStatus(err)
-	return ok && status == 0x6985
-}
-
 // verifyPIN is a callback so PIN prompts wait for protected reads and tests can stub them.
 func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageReport, error) {
 	v := yk.Version()
@@ -75,25 +70,18 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		return nil, errors.New(msgPIVStorageObjectSupportRequired)
 	}
 	r := &pivStorageReport{version: v}
-	var unlock func() error
 	read := func(tag uint32) ([]byte, error) {
 		data, err := card.ReadObject(tag)
-		if unlock != nil && cardPQPINRequired(err) {
-			clear(data)
-			if err := unlock(); err != nil {
-				return nil, fmt.Errorf(msgPIVStorageUnlock, err)
-			}
-			unlock = nil
-			data, err = card.ReadObject(tag)
-		}
 		if err == nil {
 			return data, nil
 		}
 		clear(data)
-		switch {
-		case errors.Is(err, piv.ErrNotFound):
+		if errors.Is(err, piv.ErrNotFound) {
 			return nil, nil
-		case cardPQPINRequired(err), metadataCommandUnsupported(err), pivStorageReadBlocked(err):
+		}
+		status, _ := apduStatus(err)
+		switch status {
+		case apduStatusPINRequired, apduStatusConditionsNotSatisfied, apduStatusFunctionNotSupported, apduStatusInstructionNotSupported:
 			r.unreadable = append(r.unreadable, tag)
 			return nil, nil
 		default:
@@ -204,10 +192,13 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 			r.warnings = append(r.warnings, msgPIVStorageUnattributedPublicData)
 		}
 	}
-	// Serial() can reselect PIV on older cards and clear PIN authorization.
-	// Verify, if needed, only after all other card metadata has been read.
-	unlock = verifyPIN
-	for _, tag := range []uint32{0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisObject} {
+	// Serial() can clear PIN authorization on pre-5.3 cards.
+	if verifyPIN != nil {
+		if err := verifyPIN(); err != nil {
+			return nil, fmt.Errorf(msgPIVStorageUnlock, err)
+		}
+	}
+	for _, tag := range pivPINProtectedTags {
 		data, err := read(tag)
 		if err != nil {
 			return nil, err

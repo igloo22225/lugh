@@ -179,17 +179,8 @@ func ensureCardPQKey(card pqObjectCard, managementKey []byte) ([]byte, error) {
 		}
 	}
 	defer clear(encoded)
-	if err := card.WriteObject(managementKey, cardPQIrisObject, encoded); err != nil {
-		return nil, fmt.Errorf("writing Iris sealing key: %w", err)
-	}
-	check, err := card.ReadObject(cardPQIrisObject)
-	if err != nil {
-		clear(check)
-		return nil, fmt.Errorf("reading back Iris sealing key: %w", err)
-	}
-	defer clear(check)
-	if !bytes.Equal(check, encoded) {
-		return nil, errors.New("Iris sealing key read-back mismatch")
+	if err := writeVerifiedPIVObject(card, managementKey, cardPQIrisObject, encoded, "Iris sealing key"); err != nil {
+		return nil, err
 	}
 	return bytes.Clone(key), nil
 }
@@ -353,18 +344,9 @@ func clearCardPQObject(obj *cardPQObject) {
 	}
 }
 
-// A foreign entry can be retained only if its existing binding will remain
-// unchanged; before generating a key the new binding is not yet known.
-func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord, binding []byte, bindingKnown bool, currentBinding []byte) error {
-	if slot == 0 {
-		return errors.New("hybrid record requires a physical slot")
-	}
-	if _, ok := lookupSlotID(uint32(slot)); !ok {
-		return errors.New("invalid hybrid slot")
-	}
-	if previous == nil && obj != nil && !bytes.Equal(obj.binding, currentBinding) {
-		obj = nil
-	}
+// obj must come from readCardPQObjectBound(card, slot, currentBinding, previous == nil).
+// A nil new binding cannot preserve a foreign entry's existing binding.
+func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord, binding []byte) error {
 	if previous != nil {
 		if previous.Slot != slot {
 			return errors.New("previous PQ record has the wrong slot")
@@ -404,7 +386,7 @@ func cardPQCheckHybridPrevious(obj *cardPQObject, slot byte, previous *pqRecord,
 		if i == obj.hybrid || i == obj.owner {
 			continue
 		}
-		if !bindingKnown || !bytes.Equal(binding, obj.binding) {
+		if !bytes.Equal(binding, obj.binding) {
 			return errors.New("associated PIV data object contains other applications' entries; refusing replacement")
 		}
 	}
@@ -420,7 +402,7 @@ func preflightHybridPQRecord(card pqObjectReader, slot byte, previous *pqRecord,
 		return err
 	}
 	defer clearCardPQObject(obj)
-	return cardPQCheckHybridPrevious(obj, slot, previous, nil, false, currentBinding)
+	return cardPQCheckHybridPrevious(obj, slot, previous, nil)
 }
 
 func cardPQAAD(slot byte, binding []byte, name string) []byte {
@@ -490,19 +472,7 @@ func cardPQEncodeEntry(name string, entryType byte, value []byte) ([]byte, error
 
 func cardPQWriteVerified(card pqObjectCard, managementKey []byte, slot byte, data []byte) error {
 	defer clear(data)
-	tag := cardPQDataTag(slot)
-	if err := card.WriteObject(managementKey, tag, data); err != nil {
-		return fmt.Errorf("writing PQ data for slot %02x: %w", slot, err)
-	}
-	check, err := card.ReadObject(tag)
-	defer clear(check)
-	if err != nil {
-		return fmt.Errorf("reading back PQ data for slot %02x: %w", slot, err)
-	}
-	if !bytes.Equal(data, check) {
-		return errors.New("on-card PQ data read-back mismatch")
-	}
-	return nil
+	return writeVerifiedPIVObject(card, managementKey, cardPQDataTag(slot), data, "PQ data object")
 }
 
 func cardPQCheckKey(card pqObjectReader, key []byte) error {
@@ -547,7 +517,7 @@ func writeCardPQRecord(card pqObjectCard, managementKey, key []byte, record *pqR
 		return err
 	}
 	defer clearCardPQObject(obj)
-	if err := cardPQCheckHybridPrevious(obj, record.Slot, previous, binding, true, currentBinding); err != nil {
+	if err := cardPQCheckHybridPrevious(obj, record.Slot, previous, binding); err != nil {
 		return err
 	}
 	if previous != nil {

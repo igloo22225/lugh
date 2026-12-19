@@ -390,6 +390,23 @@ func TestConfigDeviceRequirements(t *testing.T) {
 			t.Fatalf("selected identities: %+v", slots)
 		}
 	})
+	t.Run("5.7 only needs attestation for FIPS-dependent requirements", func(t *testing.T) {
+		token := &profileTestToken{
+			enrollmentTestToken: enrollmentTestToken{version: piv.Version{Major: 5, Minor: 7, Patch: 4}},
+			attestationErr:      errors.New("attestation unavailable"),
+		}
+		for _, requirement := range []string{"ed25519", "fips", "x25519"} {
+			cfg := loadPlacementConfig(t, "identities:\n  - algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n    requires: "+requirement+"\n")
+			resolved, err := cfg.forDevice(token)
+			if requirement == "ed25519" {
+				if err != nil || len(resolved.Slots) != 1 {
+					t.Fatalf("ed25519 without attestation: %+v, %v", resolved, err)
+				}
+			} else if !errors.Is(err, token.attestationErr) {
+				t.Fatalf("%s without attestation: got %v, want attestation error", requirement, err)
+			}
+		}
+	})
 	t.Run("native-pq skips attestation", func(t *testing.T) {
 		nativeCfg := loadPlacementConfig(t, "identities:\n  - algorithm: ssh-classical\n    piv-slot: \"9a\"\n    requires: native-pq\n")
 		token := &profileTestToken{
@@ -584,6 +601,11 @@ func TestAutomaticHybridUsesHardwarePins(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(selected, explicit.Slots) {
 		t.Fatalf("setup changed pinned hardware pair: %+v, %v", selected, err)
 	}
+	card.version = piv.Version{Major: 5, Minor: 7}
+	if slots, err := selectSetupForToken(card, cfg, nil); err != nil || !reflect.DeepEqual(slots, explicit.Slots) {
+		t.Fatalf("firmware change discarded saved hardware placement: %+v, %v", slots, err)
+	}
+	card.version = piv.Version{Major: 6}
 	online, err := resolveRuntimeSlots(card, cfg)
 	if err != nil || !reflect.DeepEqual(online, explicit.Slots) {
 		t.Fatalf("online ignored hardware pair pins: %+v, %v", online, err)
@@ -653,7 +675,7 @@ func TestSavedAutoPQMatchesNISTProfiles(t *testing.T) {
 	} {
 		pq := slotConfig{Slot: piv.SlotSignature, Purpose: tc.base.Purpose, Provider: "hardware", PostQuantum: PostQuantumPQ, PairedSlot: tc.base.Slot}
 		pins := &enrollmentPins{Slots: []enrollmentSlot{{Public: tc.wire}}}
-		if got, err := savedAutoPQ(tc.base, []slotConfig{pq}, pins, nil, false); err != nil || got.Slot != pq.Slot {
+		if got, err := savedAutoPQ(tc.base, []slotConfig{pq}, pins, false); err != nil || got.Slot != pq.Slot {
 			t.Fatalf("saved %s profile not reused: %+v, %v", tc.base.pqSuite(), got, err)
 		}
 		wrong := tc.base
@@ -661,7 +683,7 @@ func TestSavedAutoPQMatchesNISTProfiles(t *testing.T) {
 		if tc.base.KEMCurve == "p256" {
 			wrong.KEMCurve = "p384"
 		}
-		if _, err := savedAutoPQ(wrong, []slotConfig{pq}, pins, nil, false); err == nil {
+		if _, err := savedAutoPQ(wrong, []slotConfig{pq}, pins, false); err == nil {
 			t.Fatalf("accepted a saved %s pair for %s", tc.base.pqSuite(), wrong.pqSuite())
 		}
 	}

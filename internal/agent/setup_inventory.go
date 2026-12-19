@@ -62,25 +62,31 @@ type stagingCredentialCard interface {
 }
 
 // PIN-protected PIV objects return 0x6982 before PIN verification even when absent.
-var stagingPINProtectedTags = []uint32{0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisObject}
+var pivPINProtectedTags = []uint32{0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisObject}
 
 // Initializing default credentials writes protected metadata (0x5fc109) before
 // staging can inventory and protect existing large objects. Run this only when
 // the card still has the default management key so existing cards with custom
 // management keys take their normal read-only retrieval path.
 func checkStagingDefaultCredentials(card stagingCredentialCard) error {
+	check := func(tag uint32) error {
+		v, err := readSetupObject(card, tag)
+		if err != nil {
+			return err
+		}
+		clear(v.Data)
+		if len(v.Data) > setupLargeObject || tag == 0x5fc109 && v.Present {
+			return errors.New(setupMsgStagingDefaultCredentialsPopulated)
+		}
+		return nil
+	}
+	// Check public objects before spending a PIN attempt on a populated card.
 	for _, tag := range knownSetupTags() {
-		if slices.Contains(stagingPINProtectedTags, tag) {
+		if slices.Contains(pivPINProtectedTags, tag) {
 			continue
 		}
-		data, err := card.ReadObject(tag)
-		large := len(data) > setupLargeObject
-		clear(data)
-		if err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return fmt.Errorf(setupMsgReadObject, tag, err)
-		}
-		if large {
-			return errors.New(setupMsgStagingDefaultCredentialsPopulated)
+		if err := check(tag); err != nil {
+			return err
 		}
 	}
 	if err := card.VerifyPIN(piv.DefaultPIN); err != nil {
@@ -90,24 +96,9 @@ func checkStagingDefaultCredentials(card stagingCredentialCard) error {
 		}
 		return err
 	}
-	for _, tag := range stagingPINProtectedTags {
-		data, err := card.ReadObject(tag)
-		large := len(data) > setupLargeObject
-		clear(data)
-		if tag == 0x5fc109 {
-			if err == nil {
-				return errors.New(setupMsgStagingDefaultCredentialsPopulated)
-			}
-			if !errors.Is(err, piv.ErrNotFound) {
-				return fmt.Errorf(setupMsgReadObject, tag, err)
-			}
-			continue
-		}
-		if err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return fmt.Errorf(setupMsgReadObject, tag, err)
-		}
-		if large {
-			return errors.New(setupMsgStagingDefaultCredentialsPopulated)
+	for _, tag := range pivPINProtectedTags {
+		if err := check(tag); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -152,15 +143,23 @@ func inventorySetupObjects(card pqObjectReader, scope string) (map[uint32]setupO
 	return values, nil
 }
 
-func inventoryHasForeignData(values map[uint32]setupObjectValue, plan setupReconciliation) bool {
-	if raw := values[setupOrderObject]; raw.Present {
-		var order setupAllocationOrder
-		if json.Unmarshal(raw.Data, &order) == nil && order.Format == "lugh/allocation-order/v1" {
-			known := knownSetupTags()
-			for _, obj := range order.Objects {
-				if !slices.Contains(known, obj.Tag) {
-					return true
-				}
+func decodeSetupOrder(values map[uint32]setupObjectValue, serial uint32) (*setupAllocationOrder, error) {
+	raw := values[setupOrderObject]
+	if !raw.Present {
+		return nil, nil
+	}
+	var order setupAllocationOrder
+	if len(raw.Data) > setupLargeObject || json.Unmarshal(raw.Data, &order) != nil || !order.valid(serial) {
+		return nil, errors.New(setupMsgForeignAllocationOrderBeforeStage)
+	}
+	return &order, nil
+}
+
+func inventoryHasForeignData(values map[uint32]setupObjectValue, order *setupAllocationOrder, plan setupReconciliation) bool {
+	if order != nil {
+		for _, obj := range order.Objects {
+			if _, known := values[obj.Tag]; !known {
+				return true
 			}
 		}
 	}
@@ -190,48 +189,18 @@ func inventoryHasForeignData(values map[uint32]setupObjectValue, plan setupRecon
 	return false
 }
 
-// Creating new objects cannot relocate existing allocations. Skip the shuffling
-// question only when the known inventory and approved plan establish that no
-// object needs replacement, cleanup, or staging. The recovery coordinator still
-// checkpoints new seeds and publishes any new large certificates/root last.
-func setupCreatesOnlyObjects(values map[uint32]setupObjectValue, s setupState, plan setupReconciliation) bool {
-	if s.pins != nil || s.store != nil || len(plan.slots) == 0 || len(plan.dropPQ) != 0 || len(plan.recoverPQ) != 0 || plan.recoveringManifest || inventoryHasForeignData(values, plan) {
+func (order *setupAllocationOrder) matchesInventory(values map[uint32]setupObjectValue, largeCount int) bool {
+	if order == nil || len(order.Objects) != largeCount {
 		return false
 	}
-	for _, v := range values {
-		if len(v.Data) > setupLargeObject {
+	for _, obj := range order.Objects {
+		v := values[obj.Tag]
+		digest := sha256.Sum256(v.Data)
+		if !v.Present || len(v.Data) <= setupLargeObject || !bytes.Equal(digest[:], obj.SHA256) {
 			return false
 		}
 	}
-	if values[cardManifestObject].Present || values[setupOrderObject].Present {
-		return false
-	}
-	for bank := byte(0); bank < 2; bank++ {
-		for i := range cardManifestMaxShards {
-			if values[cardManifestShardTag(bank, i)].Present {
-				return false
-			}
-		}
-	}
-	creates := false
-	for _, change := range plan.changes {
-		if change.replace || change.certificate != nil || change.previous != nil || change.adopt != nil || change.staleCertificate {
-			return false
-		}
-		if change.generate || change.newPQ {
-			if values[change.slot.Slot.Object].Present || values[cardPQDataTag(byte(change.slot.Slot.Key))].Present || plan.cardSlots[change.slot.Slot.Key].occupied {
-				return false
-			}
-			creates = true
-		}
-	}
-	if iris := values[cardPQIrisObject]; iris.Present {
-		_, _, key, err := cardPQParseIris(iris.Data)
-		if err != nil || (key == nil && planNeedsNewIrisKey(plan)) {
-			return false
-		}
-	}
-	return creates
+	return true
 }
 
 // confirm is injected so setup staging tests can stub interactive prompts.
@@ -264,13 +233,11 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 			clear(v.Data)
 		}
 	}()
-	if raw := values[setupOrderObject]; raw.Present {
-		var order setupAllocationOrder
-		if len(raw.Data) > setupLargeObject || json.Unmarshal(raw.Data, &order) != nil || !order.valid(serial) {
-			return nil, errors.New(setupMsgForeignAllocationOrderBeforeStage)
-		}
+	order, err := decodeSetupOrder(values, serial)
+	if err != nil {
+		return nil, err
 	}
-	if inventoryHasForeignData(values, plan) {
+	if inventoryHasForeignData(values, order, plan) {
 		ok, err := confirm(promptSetupForeignInventoryQuestion)
 		if err != nil {
 			return nil, err
@@ -279,7 +246,7 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 			return nil, errors.New(setupMsgFullInventoryDeclined)
 		}
 		b.Scope = "all-piv"
-	} else if !setupCreatesOnlyObjects(values, s, plan) {
+	} else {
 		b.Scope, err = setupInventoryScope(confirm)
 		if err != nil {
 			return nil, err
@@ -293,6 +260,10 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 		if err != nil {
 			return nil, err
 		}
+		order, err = decodeSetupOrder(values, serial)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// The pinned driver's WriteObject caps raw contents at 3052 bytes (the
 	// same limit used by the manifest encoder). Every larger object would need
@@ -303,7 +274,7 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 			return nil, fmt.Errorf(setupMsgObjectExceedsWriteLimitStaging, tag, len(v.Data), cardManifestObjectMax)
 		}
 	}
-	if err := preflightSetupOrder(serial, values, nil, plan); err != nil {
+	if err := preflightSetupOrder(serial, values, plan); err != nil {
 		return nil, err
 	}
 	needsExistingKey := planNeedsExistingIrisKey(card, s, plan, nil)
@@ -388,28 +359,14 @@ func prepareSetupObjects(card setupObjectCard, serial uint32, version piv.Versio
 			}
 		}
 	}
-	slices.Sort(b.RemoveOrder)
-	if raw := values[setupOrderObject]; raw.Present {
-		var saved setupAllocationOrder
-		if json.Unmarshal(raw.Data, &saved) == nil && saved.valid(serial) && len(saved.Objects) == len(b.RemoveOrder) {
-			var order []uint32
-			for _, obj := range saved.Objects {
-				v := values[obj.Tag]
-				digest := sha256.Sum256(v.Data)
-				if !v.Present || len(v.Data) <= setupLargeObject || !bytes.Equal(digest[:], obj.SHA256) || slices.Contains(order, obj.Tag) {
-					order = nil
-					break
-				}
-				order = append(order, obj.Tag)
-			}
-			if len(order) == len(b.RemoveOrder) {
-				slices.Reverse(order)
-				b.RemoveOrder = order
-			}
+	if order.matchesInventory(values, len(b.RemoveOrder)) {
+		for i, obj := range order.Objects {
+			b.RemoveOrder[len(b.RemoveOrder)-1-i] = obj.Tag
 		}
+	} else {
+		slices.Sort(b.RemoveOrder)
 	}
 	t := &setupObjects{card: card, path: path, b: b}
-	t.resetView()
 	if err := t.save(); err != nil {
 		return nil, err
 	}
