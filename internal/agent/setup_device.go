@@ -382,6 +382,37 @@ func recoveryManagementKey(c *setupDevice) ([]byte, error) {
 	return setupManagementKey(data)
 }
 
+// The unprotected pivman object is readable even when FIPS blocks Metadata.
+func hasStoredManagementKeyFlag(card pqObjectReader) (bool, error) {
+	data, err := card.ReadObject(0x5fff00)
+	if errors.Is(err, piv.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	s := cryptobyte.String(data)
+	var container cryptobyte.String
+	if !s.ReadASN1(&container, 0x80) || !s.Empty() {
+		return false, nil
+	}
+	var flags cryptobyte.String
+	for !container.Empty() {
+		var field cryptobyte.String
+		var tag cryptobyte_asn1.Tag
+		if !container.ReadAnyASN1(&field, &tag) {
+			return false, nil
+		}
+		if tag == 0x81 {
+			if flags != nil || len(field) != 1 {
+				return false, nil
+			}
+			flags = field
+		}
+	}
+	return flags != nil && flags[0]&0x02 != 0, nil
+}
+
 func setupManagementKey(data []byte) ([]byte, error) {
 	s := cryptobyte.String(data)
 	var container cryptobyte.String
