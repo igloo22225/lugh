@@ -203,6 +203,64 @@ func parseTouchPolicy(s string) (piv.TouchPolicy, error) {
 	}
 }
 
+type storedManagementKeyToken interface {
+	Metadata(pin string) (*piv.Metadata, error)
+	ReadObject(tag uint32) ([]byte, error)
+	SetPIN(oldPIN, newPIN string) error
+	SetPUK(oldPUK, newPUK string) error
+}
+
+func isConditionsNotSatisfied(err error) bool {
+	status, ok := apduStatus(err)
+	return ok && status == 0x6985
+}
+
+var errNoStoredManagementKey = errors.New(setupMsgNoStoredManagementKey)
+
+func retrieveStoredManagementKey(yk storedManagementKeyToken, pin []byte, readNewPIN func() ([]byte, error)) (mgmtKey, activePIN []byte, err error) {
+	activePIN = pin
+	md, err := yk.Metadata(string(pin))
+	if err != nil && isConditionsNotSatisfied(err) {
+		// FIPS can block protected metadata after PIN verification while a
+		// credential is still at its default. Confirm storage before changes.
+		if stored, serr := hasStoredManagementKeyFlag(yk); serr != nil || !stored {
+			return nil, nil, err
+		}
+		if string(pin) == piv.DefaultPIN {
+			newPIN, nerr := readNewPIN()
+			if nerr != nil {
+				clear(newPIN)
+				return nil, nil, nerr
+			}
+			defer func() {
+				if err != nil {
+					clear(newPIN)
+				}
+			}()
+			if serr := yk.SetPIN(piv.DefaultPIN, string(newPIN)); serr != nil {
+				return nil, nil, fmt.Errorf(setupMsgChangePINFailed, explainPIVCredentialRejection(serr))
+			}
+			activePIN = newPIN
+			md, err = yk.Metadata(string(activePIN))
+		}
+		// The management key and PIN are non-default. Only try the factory
+		// PUK if metadata is still blocked, so a custom PUK loses no retries.
+		if err != nil && isConditionsNotSatisfied(err) {
+			if serr := yk.SetPUK(piv.DefaultPUK, string(activePIN)); serr != nil {
+				return nil, nil, fmt.Errorf(setupMsgChangePUKFailed, explainPIVCredentialRejection(serr))
+			}
+			md, err = yk.Metadata(string(activePIN))
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if md == nil || md.ManagementKey == nil {
+		return nil, nil, errNoStoredManagementKey
+	}
+	return *md.ManagementKey, activePIN, nil
+}
+
 func (c *setupDevice) retrieveManagementKey() []byte {
 	fmt.Print(setupMsgPINPrompt)
 	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
@@ -211,18 +269,41 @@ func (c *setupDevice) retrieveManagementKey() []byte {
 	if err != nil {
 		log.Fatalln(setupMsgReadPINFailed, err)
 	}
-	md, err := c.YubiKey.Metadata(string(pin))
+	readNewPIN := func() ([]byte, error) {
+		policy := newPIVCredentialPolicy(c.Version(), isKnownFIPSModel(c.YubiKey))
+		fmt.Printf(setupMsgChooseCredential, policy.lengthDescription())
+		fmt.Println(setupMsgSharedCredential)
+		fmt.Println(setupMsgCredentialLockout)
+		fmt.Println(setupMsgCredentialLockoutErases)
+		fmt.Println("")
+		newPIN, err := readNewPIVCredential(policy)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Print(setupMsgRepeatCredential)
+		repeat, err := term.ReadPassword(int(os.Stdin.Fd()))
+		defer clear(repeat)
+		fmt.Println()
+		if err == nil && !bytes.Equal(repeat, newPIN) {
+			err = errors.New(setupMsgPINMismatch)
+		}
+		return newPIN, err
+	}
+	mgmtKey, activePIN, err := retrieveStoredManagementKey(c.YubiKey, pin, readNewPIN)
 	if err != nil {
+		if err == errNoStoredManagementKey {
+			log.Fatalln(err)
+		}
 		if isPINBlocked(err) {
 			printPINLockout(os.Stderr)
 		}
 		log.Fatalln(setupMsgRetrieveManagementKeyFailed, err)
 	}
-	if md == nil || md.ManagementKey == nil {
-		log.Fatalln(setupMsgNoStoredManagementKey)
+	if !bytes.Equal(activePIN, pin) {
+		defer clear(activePIN)
 	}
-	c.rememberPIN(pin)
-	return *md.ManagementKey
+	c.rememberPIN(activePIN)
+	return mgmtKey
 }
 
 func connectForSetup() *piv.YubiKey {
@@ -600,7 +681,7 @@ func (p pivCredentialPolicy) validate(pin []byte) error {
 
 func explainPIVCredentialRejection(err error) error {
 	// For CHANGE REFERENCE DATA, 0x6985 is a rejection of the new value.
-	if status, ok := apduStatus(err); ok && status == 0x6985 {
+	if isConditionsNotSatisfied(err) {
 		return fmt.Errorf(setupMsgCredentialCardRejection, err)
 	}
 	return err

@@ -59,6 +59,11 @@ func runPIVStorage() error {
 	return errors.Join(err, yk.Close())
 }
 
+func pivStorageReadBlocked(err error) bool {
+	status, ok := apduStatus(err)
+	return ok && status == 0x6985
+}
+
 // verifyPIN is a callback so PIN prompts wait for protected reads and tests can stub them.
 func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageReport, error) {
 	v := yk.Version()
@@ -88,7 +93,7 @@ func collectPIVStorage(yk pivStorageToken, verifyPIN func() error) (*pivStorageR
 		switch {
 		case errors.Is(err, piv.ErrNotFound):
 			return nil, nil
-		case cardPQPINRequired(err), metadataCommandUnsupported(err):
+		case cardPQPINRequired(err), metadataCommandUnsupported(err), pivStorageReadBlocked(err):
 			r.unreadable = append(r.unreadable, tag)
 			return nil, nil
 		default:
