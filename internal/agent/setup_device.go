@@ -383,58 +383,49 @@ func recoveryManagementKey(c *setupDevice) ([]byte, error) {
 }
 
 // The unprotected pivman object is readable even when FIPS blocks Metadata.
-func hasStoredManagementKeyFlag(card pqObjectReader) (bool, error) {
+func hasStoredManagementKeyFlag(card pqObjectReader) bool {
 	data, err := card.ReadObject(0x5fff00)
-	if errors.Is(err, piv.ErrNotFound) {
-		return false, nil
-	}
 	if err != nil {
-		return false, err
+		return false
 	}
 	s := cryptobyte.String(data)
-	var container cryptobyte.String
-	if !s.ReadASN1(&container, 0x80) || !s.Empty() {
-		return false, nil
-	}
-	var flags cryptobyte.String
-	for !container.Empty() {
-		var field cryptobyte.String
-		var tag cryptobyte_asn1.Tag
-		if !container.ReadAnyASN1(&field, &tag) {
-			return false, nil
-		}
-		if tag == 0x81 {
-			if flags != nil || len(field) != 1 {
-				return false, nil
-			}
-			flags = field
-		}
-	}
-	return flags != nil && flags[0]&0x02 != 0, nil
+	flags, err := readManagementField(&s, 0x80, 0x81)
+	return err == nil && s.Empty() && len(flags) == 1 && flags[0]&0x02 != 0
 }
 
 func setupManagementKey(data []byte) ([]byte, error) {
 	s := cryptobyte.String(data)
+	key, err := readManagementField(&s, 0x88, 0x89)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) != 16 && len(key) != 24 && len(key) != 32 {
+		return nil, errors.New(setupMsgInvalidProtectedManagementKey)
+	}
+	return bytes.Clone(key), nil
+}
+
+func readManagementField(s *cryptobyte.String, containerTag, fieldTag cryptobyte_asn1.Tag) ([]byte, error) {
 	var container cryptobyte.String
-	if !s.ReadASN1(&container, 0x88) {
+	if !s.ReadASN1(&container, containerTag) {
 		return nil, errors.New(setupMsgInvalidProtectedManagementMetadata)
 	}
-	var key []byte
+	var value []byte
 	for !container.Empty() {
 		var field cryptobyte.String
 		var tag cryptobyte_asn1.Tag
 		if !container.ReadAnyASN1(&field, &tag) {
 			return nil, errors.New(setupMsgInvalidProtectedMetadataField)
 		}
-		if tag == 0x89 {
-			if key != nil || (len(field) != 16 && len(field) != 24 && len(field) != 32) {
+		if tag == fieldTag {
+			if value != nil {
 				return nil, errors.New(setupMsgInvalidProtectedManagementKey)
 			}
-			key = field
+			value = field
 		}
 	}
-	if key == nil {
-		return nil, errors.New(setupMsgNoStoredManagementKey)
+	if value == nil {
+		return nil, errNoStoredManagementKey
 	}
-	return bytes.Clone(key), nil
+	return value, nil
 }

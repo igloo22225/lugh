@@ -694,7 +694,7 @@ func supportsKeyInfo(yk interface{ Version() piv.Version }) bool {
 func metadataCommandUnsupported(err error) bool {
 	status, ok := apduStatus(err)
 	// Function or instruction not supported, not a missing slot or other error.
-	return ok && (status == 0x6a81 || status == 0x6d00)
+	return ok && (status == apduStatusFunctionNotSupported || status == apduStatusInstructionNotSupported)
 }
 
 func (a *Agent) Signers() ([]ssh.Signer, error) {

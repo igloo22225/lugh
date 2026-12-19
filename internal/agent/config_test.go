@@ -390,6 +390,23 @@ func TestConfigDeviceRequirements(t *testing.T) {
 			t.Fatalf("selected identities: %+v", slots)
 		}
 	})
+	t.Run("5.7 only needs attestation for FIPS-dependent requirements", func(t *testing.T) {
+		token := &profileTestToken{
+			enrollmentTestToken: enrollmentTestToken{version: piv.Version{Major: 5, Minor: 7, Patch: 4}},
+			attestationErr:      errors.New("attestation unavailable"),
+		}
+		for _, requirement := range []string{"ed25519", "fips", "x25519"} {
+			cfg := loadPlacementConfig(t, "identities:\n  - algorithm: ssh-mldsa44-ed25519\n    piv-slot: \"9a\"\n    requires: "+requirement+"\n")
+			resolved, err := cfg.forDevice(token)
+			if requirement == "ed25519" {
+				if err != nil || len(resolved.Slots) != 1 {
+					t.Fatalf("ed25519 without attestation: %+v, %v", resolved, err)
+				}
+			} else if !errors.Is(err, token.attestationErr) {
+				t.Fatalf("%s without attestation: got %v, want attestation error", requirement, err)
+			}
+		}
+	})
 	t.Run("native-pq skips attestation", func(t *testing.T) {
 		nativeCfg := loadPlacementConfig(t, "identities:\n  - algorithm: ssh-classical\n    piv-slot: \"9a\"\n    requires: native-pq\n")
 		token := &profileTestToken{

@@ -314,7 +314,7 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 	needsFIPS := slices.ContainsFunc(cfg.conditional, func(id identityConfig) bool {
 		return id.Requires == "fips" || id.Requires == "x25519"
 	})
-	if modern && (needsFIPS || !tokenSupportsNativePQ(v)) {
+	if modern && needsFIPS {
 		token, ok := yk.(interface {
 			AttestationCertificate() (*x509.Certificate, error)
 		})

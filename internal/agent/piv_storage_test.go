@@ -17,10 +17,10 @@ type storagePINTestToken struct {
 func (t *storagePINTestToken) ReadObject(tag uint32) ([]byte, error) {
 	switch tag {
 	case 0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisObject:
-		if t.verified {
-			return nil, cardStoreTestStatus(0x6985)
+		if !t.verified {
+			return nil, errors.New("protected object read before PIN verification")
 		}
-		return nil, cardStoreTestStatus(0x6982)
+		return nil, cardStoreTestStatus(0x6985)
 	}
 	return t.enrollmentTestToken.ReadObject(tag)
 }

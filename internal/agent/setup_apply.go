@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/go-piv/piv-go/v2/piv"
 	"golang.org/x/crypto/ssh"
@@ -133,16 +134,18 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 			return err
 		}
 	}
-	var defaultMgmtKeyChecked, defaultMgmtKey bool
-	isDefaultMgmtKey := func() bool {
-		if !defaultMgmtKeyChecked {
-			defaultMgmtKeyChecked = true
-			defaultMgmtKey = hasDefaultManagementKey(yk.YubiKey)
-		}
-		return defaultMgmtKey
-	}
+	isDefaultMgmtKey := sync.OnceValue(func() bool {
+		// Resuming publication must reuse the current credentials without a write probe.
+		return !plan.recoveringManifest && (s.pins == nil || !s.pins.Pending) && hasDefaultManagementKey(yk.YubiKey)
+	})
 	if unverified := unverifiedPre53Slots(plan); len(unverified) > 0 && s.pins == nil && !isDefaultMgmtKey() {
 		if err := confirmUnverifiedPre53Slots(unverified, hasConfigFile); err != nil {
+			return err
+		}
+	}
+	stageObjects := needsSetupObjectStaging(version) && !plan.recoveringManifest
+	if stageObjects && isDefaultMgmtKey() {
+		if err := checkStagingDefaultCredentials(yk.YubiKey); err != nil {
 			return err
 		}
 	}
@@ -152,9 +155,8 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		if managementKey != nil {
 			return managementKey
 		}
-		// Resuming publication must reuse the current credentials.
-		if !plan.recoveringManifest && (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
-			managementKey = yk.setupPINAndManagementKey(planNeedsIrisKey(yk, s, plan))
+		if isDefaultMgmtKey() {
+			managementKey = yk.setupPINAndManagementKey(stageObjects)
 		} else {
 			fmt.Println(setupMsgExistingDevice)
 			managementKey = yk.retrieveManagementKey()
@@ -163,17 +165,9 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	}
 	plan.confirmPendingRekey = pendingRekeyConfirmation(os.Stdout, confirmSetupReplacement)
 	var index *pqIndex
-	if needsSetupObjectStaging(version) && !plan.recoveringManifest {
-		if (s.pins == nil || !s.pins.Pending) && isDefaultMgmtKey() {
-			if err := checkStagingDefaultCredentials(yk.YubiKey); err != nil {
-				return err
-			}
-		}
-		// Credential initialization precedes the recoverable object phase.
+	if stageObjects {
+		// Pre-5.3 Serial and attestation calls would clear PIN authorization before inventory.
 		mgmt := authorize()
-		if err := yk.verifyPIN(); err != nil {
-			return err
-		}
 		yk.objects, err = prepareSetupObjects(yk.YubiKey, s.serial, version, s, plan, setupConfirm)
 		if err != nil {
 			return err
@@ -236,9 +230,6 @@ func unverifiedPre53Slots(plan setupReconciliation) []slotConfig {
 }
 
 func hasDefaultManagementKey(yk *piv.YubiKey) bool {
-	if checker, ok := any(yk).(interface{ HasDefaultManagementKey() bool }); ok {
-		return checker.HasDefaultManagementKey()
-	}
 	return yk.SetManagementKey(piv.DefaultManagementKey, piv.DefaultManagementKey) == nil
 }
 

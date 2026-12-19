@@ -62,7 +62,7 @@ type stagingCredentialCard interface {
 }
 
 // PIN-protected PIV objects return 0x6982 before PIN verification even when absent.
-var stagingPINProtectedTags = []uint32{0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisObject}
+var pivPINProtectedTags = []uint32{0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisObject}
 
 // Initializing default credentials writes protected metadata (0x5fc109) before
 // staging can inventory and protect existing large objects. Run this only when
@@ -70,7 +70,7 @@ var stagingPINProtectedTags = []uint32{0x5fc103, 0x5fc108, 0x5fc109, cardPQIrisO
 // management keys take their normal read-only retrieval path.
 func checkStagingDefaultCredentials(card stagingCredentialCard) error {
 	for _, tag := range knownSetupTags() {
-		if slices.Contains(stagingPINProtectedTags, tag) {
+		if slices.Contains(pivPINProtectedTags, tag) {
 			continue
 		}
 		data, err := card.ReadObject(tag)
@@ -90,7 +90,7 @@ func checkStagingDefaultCredentials(card stagingCredentialCard) error {
 		}
 		return err
 	}
-	for _, tag := range stagingPINProtectedTags {
+	for _, tag := range pivPINProtectedTags {
 		data, err := card.ReadObject(tag)
 		large := len(data) > setupLargeObject
 		clear(data)

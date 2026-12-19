@@ -541,7 +541,7 @@ type stagingCredentialTestCard struct {
 }
 
 func (c *stagingCredentialTestCard) ReadObject(tag uint32) ([]byte, error) {
-	if slices.Contains(stagingPINProtectedTags, tag) && !c.verified {
+	if slices.Contains(pivPINProtectedTags, tag) && !c.verified {
 		return nil, cardStoreTestStatus(0x6982)
 	}
 	data, ok := c.objects[tag]
