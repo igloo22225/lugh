@@ -37,6 +37,7 @@ type testPQToken struct {
 	deny         bool
 	ops          int
 	preparations int
+	infoReads    int
 	certs        map[piv.Slot]*x509.Certificate
 }
 
@@ -66,6 +67,10 @@ func (token *testPQToken) AttestationCertificate() (*x509.Certificate, error) {
 func (*testPQToken) Retries() (int, error) { return 3, nil }
 func (*testPQToken) Close() error          { return nil }
 func (token *testPQToken) KeyInfo(slot piv.Slot) (piv.KeyInfo, error) {
+	token.infoReads++
+	return token.slotInfo(slot)
+}
+func (token *testPQToken) slotInfo(slot piv.Slot) (piv.KeyInfo, error) {
 	info := piv.KeyInfo{PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyAlways}
 	if token.pinPolicy != 0 {
 		info.PINPolicy = token.pinPolicy
@@ -143,7 +148,7 @@ func (s testTokenAgreement) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
 }
 func (token *testPQToken) PrivateKey(slot piv.Slot, public crypto.PublicKey, auth piv.KeyAuth) (crypto.PrivateKey, error) {
 	token.preparations++
-	info, err := token.KeyInfo(slot)
+	info, err := token.slotInfo(slot)
 	if err != nil {
 		return nil, err
 	}
@@ -233,9 +238,13 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 	}
 
 	msg := []byte("agent signing challenge")
+	beforeInfo := card.infoReads
 	sig, err := signClient.Sign(listedSign[0], msg)
 	if err != nil || signing.Verify(msg, sig) != nil {
 		t.Fatalf("hybrid signing: %v", err)
+	}
+	if reads := card.infoReads - beforeInfo; reads != 2 {
+		t.Fatalf("signing read metadata %d times; want once per enrolled record", reads)
 	}
 	ss, ct := hybrid.PQ().Encapsulate()
 	peer, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{5}, 32))
@@ -247,9 +256,13 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	challenge := append(ct, peer.PublicKey().Bytes()...)
+	beforeInfo = card.infoReads
 	reply, err := kemClient.SignWithFlags(listedKEM[0], challenge, pqwire.SignatureFlagMLKEM768X25519)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if reads := card.infoReads - beforeInfo; reads != 2 {
+		t.Fatalf("decapsulation read metadata %d times; want once per enrolled record", reads)
 	}
 	wantSecret := hybrid.CombineSecrets(ss, xss, peer.PublicKey())
 	if reply.Format != pqwire.KeyAlgoMLKEM768X25519 || !bytes.Equal(reply.Blob, wantSecret) {
@@ -264,6 +277,9 @@ func TestSplitAgentCardEnrollment(t *testing.T) {
 	}
 	if _, err := signClient.Sign(listedSign[0], msg); err == nil {
 		t.Fatal("signed after token swap")
+	}
+	if s.serial != card.serial || s.token != nil {
+		t.Fatal("failed reconnect published the replacement token or serial")
 	}
 	for id, data := range before {
 		if !bytes.Equal(data, card.objects[id]) {

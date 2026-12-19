@@ -412,12 +412,16 @@ func TestClassicalP384SigningAndRejectsECDH(t *testing.T) {
 	}
 	a := &Agent{session: &ykSession{token: card, serial: card.serial, slots: []slotConfig{sc}}, slotConfig: sc}
 	message := []byte("standalone P-384 signing")
+	beforeInfo := card.infoCalls
 	sig, err := a.SignWithFlags(public, message, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sig.Format != ssh.KeyAlgoECDSA384 || public.Verify(message, sig) != nil {
 		t.Fatal("invalid P-384 signature")
+	}
+	if card.infoCalls != beforeInfo+1 {
+		t.Fatal("P-384 signing did not reuse the validated slot policy")
 	}
 	before := card.operations
 	if _, err := a.SignWithFlags(public, peer.PublicKey().Bytes(), SignatureFlagECDH); err == nil || card.operations != before {
@@ -447,7 +451,8 @@ func TestPrintClassicalP384WithLegacyAttestation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := printKeys(&out, token, []slotConfig{sc}, false, nil); err != nil {
+	token.serialErr = errors.New("dump re-read the serial")
+	if err := printKeys(&out, token, []slotConfig{sc}, false, token.serial, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Contains(out.Bytes(), ssh.MarshalAuthorizedKey(public)) {
@@ -463,7 +468,8 @@ func TestPrintClassicalP384WithLegacyAttestation(t *testing.T) {
 		t.Fatal("runtime verifier accepted a stale certificate")
 	}
 	out.Reset()
-	if err := printKeys(&out, token, []slotConfig{sc}, false, nil); err != nil {
+	token.serialErr = nil
+	if err := printKeys(&out, token, []slotConfig{sc}, false, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(out.Bytes(), ssh.MarshalAuthorizedKey(public)) || !bytes.Contains(out.Bytes(), []byte(verifyErr.Error())) {

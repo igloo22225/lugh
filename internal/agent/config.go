@@ -284,9 +284,6 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 		if id.PQSlot != "" && !hardwarePQEnabled {
 			return parsedConfig{}, fmt.Errorf(msgConfigIdentityError, i+1, errHardwareBuildRequired)
 		}
-		if hardwarePQEnabled && id.PQSlot == "" && len(slots) == 1 && slots[0].isSplit() {
-			cfg.AutoPQ = append(cfg.AutoPQ, len(cfg.Slots))
-		}
 		cfg.Slots = append(cfg.Slots, slots...)
 	}
 	if len(cfg.Slots) == 0 {
@@ -299,9 +296,6 @@ func (cfg parsedConfig) expandIdentities(identities []identityConfig, enabled fu
 }
 
 func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
-	if cfg.conditional == nil {
-		return cfg.forAutomaticPQVersion(yk.Version()), nil
-	}
 	v := yk.Version()
 	if v == (piv.Version{Patch: 1}) {
 		if !hardwarePQEnabled {
@@ -309,12 +303,15 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 		}
 		return parsedConfig{}, fmt.Errorf(msgConfigDevelopmentFirmwareUnresolved)
 	}
+	if cfg.conditional == nil {
+		return cfg.withAutoPQ(v), nil
+	}
 	modern := supportsEd25519(v)
 	var fips bool
 	needsFIPS := slices.ContainsFunc(cfg.conditional, func(id identityConfig) bool {
 		return id.Requires == "fips" || id.Requires == "x25519"
 	})
-	if modern && (needsFIPS || !tokenSupportsNativePQ(v)) {
+	if modern && needsFIPS {
 		token, ok := yk.(interface {
 			AttestationCertificate() (*x509.Certificate, error)
 		})
@@ -351,7 +348,7 @@ func (cfg parsedConfig) forDevice(yk runtimeToken) (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, err
 	}
-	return cfg.forAutomaticPQVersion(v), nil
+	return cfg.withAutoPQ(v), nil
 }
 
 func defaultSlotConfig() []slotConfig {

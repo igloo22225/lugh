@@ -169,6 +169,25 @@ func TestSetupLostGenerationReplyIsAmbiguous(t *testing.T) {
 	}
 }
 
+func TestSetupMultipleGenerationGapsRefuseApproval(t *testing.T) {
+	tx := prepareObjectTest(t, &setupObjectFake{data: map[uint32][]byte{}}, false)
+	tx.b.Firmware, tx.b.Phase = piv.Version{Major: 5, Minor: 3}, "applying"
+	card := &setupGenerationFake{enrollmentTestToken: enrollmentTestToken{serial: tx.b.Serial, version: tx.b.Firmware, infos: map[piv.Slot]piv.KeyInfo{}}}
+	policy := piv.Key{Algorithm: piv.AlgorithmEC384, PINPolicy: piv.PINPolicyOnce, TouchPolicy: piv.TouchPolicyNever}
+	for _, slot := range []piv.Slot{piv.SlotAuthentication, piv.SlotSignature} {
+		tx.b.Keys[slot.Key] = &setupSavedKey{Generate: true, Started: true, Target: policy}
+		_, err := card.GenerateKey(nil, slot, policy)
+		mustSetup(t, err)
+	}
+	err := tx.approveAmbiguousKeys(card, nil, func(string) (bool, error) {
+		t.Fatal("offered approval for multiple uncheckpointed keys")
+		return false, nil
+	})
+	if err == nil || errors.Is(err, errAmbiguousSetupKey) || err.Error() != setupMsgMultipleAmbiguousKeys {
+		t.Fatalf("expected corrupt recovery journal error, got %v", err)
+	}
+}
+
 type confirmationAttestationCard struct {
 	*legacyAttestationToken
 	generations int

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -14,33 +13,28 @@ func tokenSupportsNativePQ(v piv.Version) bool { return v.Major >= 6 }
 
 func hardwarePQCapable(v piv.Version) bool { return hardwarePQEnabled && tokenSupportsNativePQ(v) }
 
-// Automatic placement of P-256 and P-384 hybrids requires firmware 6 or later.
-func (cfg parsedConfig) forAutomaticPQVersion(v piv.Version) parsedConfig {
-	if tokenSupportsNativePQ(v) {
+func (cfg parsedConfig) withAutoPQ(v piv.Version) parsedConfig {
+	cfg.AutoPQ = nil
+	if !hardwarePQEnabled {
 		return cfg
 	}
-	isNISTHybrid := func(i int) bool {
-		sc := cfg.Slots[i]
-		return sc.SignatureAlgorithm == pqwire.KeyAlgoMLDSA87P384 || sc.KEMCurve == "p256" || sc.KEMCurve == "p384"
-	}
-	if slices.ContainsFunc(cfg.AutoPQ, isNISTHybrid) {
-		cfg.AutoPQ = slices.DeleteFunc(slices.Clone(cfg.AutoPQ), isNISTHybrid)
+	native := tokenSupportsNativePQ(v)
+	for i, sc := range cfg.Slots {
+		if !sc.isSplit() {
+			continue
+		}
+		// Before firmware 6, Ed25519 and X25519 still need saved placement checks.
+		if !native && (sc.SignatureAlgorithm == pqwire.KeyAlgoMLDSA87P384 || sc.KEMCurve == "p256" || sc.KEMCurve == "p384") {
+			continue
+		}
+		cfg.AutoPQ = append(cfg.AutoPQ, i)
 	}
 	return cfg
 }
 
-func autoPQPins(yk runtimeToken, serial uint32) (*enrollmentPins, error) {
-	pins, err := readEnrollmentPinsForSetup(yk, serial, true)
-	if errors.Is(err, piv.ErrNotFound) {
-		return nil, nil
-	}
-	return pins, err
-}
-
-// Only setup may allocate slots. Runtime can use on-token placement only if
-// it was saved for this token, so a firmware change does not move enrolled keys.
-// occupied and verify are nilable callbacks: setup allocates slots, runtime verifies saved pins.
-func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Slot) (bool, error), verify func(slotConfig, []byte) error) ([]slotConfig, error) {
+// Only setup supplies occupied to allocate slots. Runtime uses saved placement
+// so a firmware change does not move enrolled keys.
+func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Slot) (bool, error)) ([]slotConfig, error) {
 	if pins == nil && occupied == nil {
 		return cfg.Slots, nil
 	}
@@ -52,9 +46,6 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 			saved, err = pins.configs()
 			if err != nil {
 				return nil, err
-			}
-			if err := checkSetupLayout(saved); err != nil {
-				return nil, fmt.Errorf(msgAutoPQInvalidPinnedLayout, err)
 			}
 		}
 		for _, sc := range saved {
@@ -83,7 +74,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 	allowRekey := occupied != nil && (pins == nil || !pins.Pending)
 	for _, i := range cfg.AutoPQ {
 		base := cfg.Slots[i]
-		pq, err := savedAutoPQ(base, saved, pins, verify, allowRekey)
+		pq, err := savedAutoPQ(base, saved, pins, allowRekey)
 		if err != nil {
 			return nil, err
 		}
@@ -159,8 +150,7 @@ func (cfg parsedConfig) resolveAutoPQ(pins *enrollmentPins, occupied func(piv.Sl
 	return resolved, nil
 }
 
-// verify is non-nil only at runtime; setup and unit tests pass nil.
-func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, verify func(slotConfig, []byte) error, allowRekey bool) (slotConfig, error) {
+func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, allowRekey bool) (slotConfig, error) {
 	want := base.pqSuite()
 	for i, sc := range saved {
 		if sc.isSplit() || sc.PostQuantum != PostQuantumPQ || sc.Purpose != base.Purpose || sc.PairedSlot != base.Slot {
@@ -173,11 +163,6 @@ func savedAutoPQ(base slotConfig, saved []slotConfig, pins *enrollmentPins, veri
 		}
 		if key.Type() != want && !allowRekey {
 			return slotConfig{}, fmt.Errorf(msgAutoPQAlgorithmMismatch, slotDisplayName(sc), want)
-		}
-		if verify != nil {
-			if err := verify(sc, wire); err != nil {
-				return slotConfig{}, err
-			}
 		}
 		return sc, nil
 	}

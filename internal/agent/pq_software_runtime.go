@@ -5,17 +5,8 @@ import (
 	"crypto/mldsa"
 	"crypto/mlkem"
 	"errors"
-	"fmt"
 	"io"
 )
-
-func boundPQIndex(yk runtimeToken, slots []slotConfig) (*pqIndex, error) {
-	serial, err := yk.Serial()
-	if err != nil {
-		return nil, fmt.Errorf(daemonReadPQSerialFailed, err)
-	}
-	return readAndValidateSplit(yk, serial, slots)
-}
 
 // withPQSeed keeps neither the Iris key nor the seed in the session.
 // Hybrid callers reach this only after the classical operation.

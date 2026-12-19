@@ -9,7 +9,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/go-piv/piv-go/v2/piv"
 )
@@ -104,9 +103,6 @@ func (b *setupBackup) savePlan(s setupState, p setupReconciliation) error {
 }
 
 func (t *setupObjects) checkpointPlan(s setupState, p setupReconciliation) error {
-	if err := preflightSetupOrder(t.b.Serial, nil, t.b.Objects, p); err != nil {
-		return err
-	}
 	if err := t.b.savePlan(s, p); err != nil {
 		return err
 	}
@@ -260,8 +256,8 @@ func (t *setupObjects) validateKeys(card runtimeToken) error {
 	if err != nil {
 		return err
 	}
-	for id := range ambiguous {
-		return ambiguousSetupKey(id)
+	if ambiguous != nil {
+		return ambiguousSetupKey(ambiguous.id)
 	}
 	return nil
 }
@@ -270,10 +266,14 @@ func ambiguousSetupKey(id uint32) error {
 	return fmt.Errorf(setupMsgAmbiguousSetupKeyDetail, errAmbiguousSetupKey, id)
 }
 
-// Collect candidates without adopting any. An unrelated mismatch must be found
-// before we ask about even one ambiguous generation result.
-func (t *setupObjects) checkKeys(card runtimeToken) (map[uint32][]byte, error) {
-	ambiguous := make(map[uint32][]byte)
+type ambiguousSetupKeyCandidate struct {
+	id  uint32
+	pub []byte
+}
+
+// Check every other key before offering approval for a lost generation reply.
+func (t *setupObjects) checkKeys(card runtimeToken) (*ambiguousSetupKeyCandidate, error) {
+	var ambiguous *ambiguousSetupKeyCandidate
 	for id, k := range t.b.Keys {
 		if !k.KnownPolicy && !k.Generate && !k.Started && len(k.New) == 0 && !t.b.keyNeedsVerification(id) {
 			continue // Object preservation only, never an identity assertion.
@@ -306,7 +306,11 @@ func (t *setupObjects) checkKeys(card runtimeToken) (map[uint32][]byte, error) {
 			if setupPublicAlgorithm(info.PublicKey) != k.Target.Algorithm || info.PINPolicy != k.Target.PINPolicy || info.TouchPolicy != k.Target.TouchPolicy {
 				return nil, fmt.Errorf(setupMsgUncheckpointedKeyMismatch, id)
 			}
-			ambiguous[id] = pub
+			// Each generation is checkpointed before the next can start.
+			if ambiguous != nil {
+				return nil, errors.New(setupMsgMultipleAmbiguousKeys)
+			}
+			ambiguous = &ambiguousSetupKeyCandidate{id: id, pub: pub}
 			continue
 		}
 		return nil, fmt.Errorf(setupMsgUnexplainedKeyChange, id)
@@ -324,7 +328,7 @@ func setupPublicFingerprint(der []byte) string {
 
 // Called only by affected -setup resume. Approval is operator attribution, not
 // cryptographic proof of which process generated the key. Nothing is persisted
-// until all controls, all other keys, and all confirmations have passed.
+// until the controls and all keys have been rechecked after confirmation.
 // verifyPIN restores PIN verification after pre-5.3 attestation calls;
 // confirm is injected so recovery tests can stub interactive approval prompts.
 func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, verifyPIN func() error, confirm func(string) (bool, error)) error {
@@ -343,29 +347,24 @@ func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, verifyPIN func() 
 	if err := t.validateInventory(); err != nil {
 		return err
 	}
-	if len(ambiguous) == 0 {
+	if ambiguous == nil {
 		return nil
 	}
 	if t.b.Phase != "applying" || t.b.Intent != nil {
 		return errors.New(setupMsgUncheckpointedKeyOutsidePhase)
 	}
-	var ids []uint32
-	for id := range ambiguous {
-		ids = append(ids, id)
+	id := ambiguous.id
+	if confirm == nil {
+		return ambiguousSetupKey(id)
 	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		if confirm == nil {
-			return ambiguousSetupKey(id)
-		}
-		question := fmt.Sprintf(promptSetupAmbiguousKeyQuestion, t.b.Serial, id, setupPublicFingerprint(t.b.Keys[id].Old), setupPublicFingerprint(ambiguous[id]))
-		approved, err := confirm(question)
-		if err != nil {
-			return fmt.Errorf(setupMsgAmbiguousKeyApprovalUnavailable, ambiguousSetupKey(id), err)
-		}
-		if !approved {
-			return fmt.Errorf(setupMsgAmbiguousKeyNotApproved, ambiguousSetupKey(id))
-		}
+	key := t.b.Keys[id]
+	question := fmt.Sprintf(promptSetupAmbiguousKeyQuestion, t.b.Serial, id, setupPublicFingerprint(key.Old), setupPublicFingerprint(ambiguous.pub))
+	approved, err := confirm(question)
+	if err != nil {
+		return fmt.Errorf(setupMsgAmbiguousKeyApprovalUnavailable, ambiguousSetupKey(id), err)
+	}
+	if !approved {
+		return fmt.Errorf(setupMsgAmbiguousKeyNotApproved, ambiguousSetupKey(id))
 	}
 	// The exclusive card session remains held across the prompt. Still check
 	// the exact approved public bytes and controls again before checkpointing.
@@ -373,13 +372,11 @@ func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, verifyPIN func() 
 	if err != nil {
 		return err
 	}
-	if len(current) != len(ambiguous) {
+	if current == nil || current.id != id {
 		return errors.New(setupMsgHardwareKeysChangedDuringConfirm)
 	}
-	for id, pub := range ambiguous {
-		if !bytes.Equal(current[id], pub) {
-			return fmt.Errorf(setupMsgKeyChangedDuringConfirm, id)
-		}
+	if !bytes.Equal(current.pub, ambiguous.pub) {
+		return fmt.Errorf(setupMsgKeyChangedDuringConfirm, id)
 	}
 	if verifyPIN != nil {
 		if err := verifyPIN(); err != nil {
@@ -389,13 +386,9 @@ func (t *setupObjects) approveAmbiguousKeys(card runtimeToken, verifyPIN func() 
 	if err := t.validateObjects(); err != nil {
 		return err
 	}
-	for id, pub := range ambiguous {
-		t.b.Keys[id].New = bytes.Clone(pub)
-	}
+	key.New = ambiguous.pub
 	if err := t.save(); err != nil {
-		for id := range ambiguous {
-			t.b.Keys[id].New = nil
-		}
+		key.New = nil
 		return err
 	}
 	return nil

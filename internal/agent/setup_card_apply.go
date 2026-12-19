@@ -121,17 +121,6 @@ func planNeedsExistingIrisKey(card pqObjectReader, s setupState, plan setupRecon
 	return false
 }
 
-func planNeedsIrisKey(yk runtimeToken, s setupState, plan setupReconciliation) bool {
-	card, ok := yk.(pqObjectReader)
-	if !ok {
-		return true
-	}
-	if planNeedsExistingIrisKey(card, s, plan, nil) {
-		return true
-	}
-	return planNeedsNewIrisKey(plan)
-}
-
 func planNeedsNewIrisKey(plan setupReconciliation) bool {
 	for _, change := range plan.changes {
 		if !change.newPQ || change.slot.PINPolicy == piv.PINPolicyNever {

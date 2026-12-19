@@ -91,9 +91,12 @@ func reloadObjectTest(t *testing.T, tx *setupObjects) *setupObjects {
 	b, err := loadSetupBackup(tx.path, tx.b.Serial, tx.b.Firmware)
 	mustSetup(t, err)
 	next := &setupObjects{card: tx.card, path: tx.path, b: b}
-	next.resetView()
 	mustSetup(t, next.validateObjects())
-	mustSetup(t, next.reconcileIntent())
+	_, err = next.reconcileIntent(false)
+	mustSetup(t, err)
+	if b.Phase == "applying" {
+		next.resetView()
+	}
 	return next
 }
 
@@ -181,10 +184,12 @@ func TestSetupDrainAndSmallToLargePublicationRecovery(t *testing.T) {
 				tx.b.Phase = "complete"
 				mustSetup(t, tx.save())
 				tx = reloadObjectTest(t, tx)
+				mustSetup(t, tx.validateFinalObjects())
+				delete(card.data, cardManifestObject)
 				writes := len(card.writes)
 				mustSetup(t, tx.publish(nil))
-				if len(card.writes) != writes {
-					t.Fatal("completed checkpoint replayed writes")
+				if len(card.writes) != writes || tx.validateFinalObjects() == nil {
+					t.Fatal("completed checkpoint repaired or accepted a missing root")
 				}
 			})
 		}
@@ -231,7 +236,7 @@ func TestSetupIntentAndRestoreGuards(t *testing.T) {
 		tx.b = b
 		writes := len(card.writes)
 		mustSetup(t, tx.validateObjects())
-		if tx.reconcileIntent() == nil || len(card.writes) != writes {
+		if _, err := tx.reconcileIntent(false); err == nil || len(card.writes) != writes {
 			t.Fatal("unchanged-state retry was not bounded")
 		}
 	})
@@ -519,7 +524,7 @@ func freshObjectSetupPlan() setupReconciliation {
 	return setupReconciliation{slots: []slotConfig{sc.slotConfig}, changes: []setupChange{{slot: sc, generate: true, newPQ: true}}, cardSlots: map[uint32]setupCardSlot{sc.Slot.Key: {unverifiedEmpty: true}}}
 }
 
-func TestFreshSetupSkipsInventoryQuestionButKeepsRecovery(t *testing.T) {
+func TestFreshSetupDecliningFullInventoryKeepsRecovery(t *testing.T) {
 	for _, existingIris := range []bool{false, true} {
 		t.Run(fmt.Sprintf("existing-Iris=%t", existingIris), func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
@@ -528,9 +533,16 @@ func TestFreshSetupSkipsInventoryQuestionButKeepsRecovery(t *testing.T) {
 			if existingIris {
 				card.data[cardPQIrisObject] = append([]byte{0xe1, 0x22, 0xc1, 0x20}, bytes.Repeat([]byte{4}, 32)...)
 			}
-			tx, err := prepareSetupObjects(card, 1234, setupTestVersion, setupState{serial: 1234}, plan, func(string) (bool, error) { t.Fatal("fresh create-only setup prompted"); return false, nil })
+			var prompts []string
+			tx, err := prepareSetupObjects(card, 1234, setupTestVersion, setupState{serial: 1234}, plan, func(q string) (bool, error) {
+				prompts = append(prompts, q)
+				return false, nil
+			})
 			mustSetup(t, err)
-			if tx.b.Scope != "agent-only" || len(tx.b.RemoveOrder) != 0 || len(card.reads) != len(knownSetupTags()) || tx.b.Objects[cardPQIrisObject] != nil || tx.b.Objects[0x5fc109] != nil {
+			if !slices.Equal(prompts, []string{promptSetupInventoryQuestion}) || tx.b.Scope != "agent-only" {
+				t.Fatalf("unexpected inventory prompts or scope: %q, %s", prompts, tx.b.Scope)
+			}
+			if len(tx.b.RemoveOrder) != 0 || len(card.reads) != len(knownSetupTags()) || tx.b.Objects[cardPQIrisObject] != nil || tx.b.Objects[0x5fc109] != nil {
 				t.Fatal("fresh setup scanned, staged, or exported shared secrets")
 			}
 			_, err = loadSetupBackup(tx.path, 1234, setupTestVersion)
@@ -621,14 +633,11 @@ func TestSetupInventoryQuestionAndForeignEscalation(t *testing.T) {
 					}
 				} else {
 					mustSetup(t, err)
-					wantScope, wantCalls, wantPrompt := "agent-only", 1, promptSetupInventoryQuestion
-					switch {
-					case tc.foreign:
-						wantScope, wantCalls, wantPrompt = "all-piv", 1, promptSetupForeignInventoryQuestion
-					case tc.name == "owned-hybrid":
-						wantCalls, wantPrompt = 0, ""
+					wantScope, wantPrompt := "agent-only", promptSetupInventoryQuestion
+					if tc.foreign {
+						wantScope, wantPrompt = "all-piv", promptSetupForeignInventoryQuestion
 					}
-					if calls != wantCalls || tx.b.Scope != wantScope || prompt != wantPrompt {
+					if calls != 1 || tx.b.Scope != wantScope || prompt != wantPrompt {
 						t.Fatalf("wrong inventory scope, prompt count, or prompt: %d, %s, %q", calls, tx.b.Scope, prompt)
 					}
 					if tc.name == "foreign-order" && !bytes.Equal(tx.b.Objects[0x5f4567].Original.Data, foreign) {

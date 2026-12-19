@@ -231,14 +231,15 @@ func TestUpstreamConfiglessUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 		token.verified = false
-		slots, err := resolveRuntimeSlots(token, parsedConfig{})
+		layout, err := resolveRuntimeLayout(token, parsedConfig{})
+		slots := layout.slots
 		if err != nil || !slices.Equal(slots, want) {
 			t.Fatalf("%v: configless runtime: %+v, %v", tc.version, slots, err)
 		}
 		if a, b := socketPathForSlot("/run/lugh.sock", slots[0]), socketPathForSlot("/run/lugh.sock", slots[1]); a != "/run/lugh.sock" || b != "/run/lugh.sock-pq" {
 			t.Fatalf("sockets %q, %q", a, b)
 		}
-		if upstreamUpgradeAvailable(token) {
+		if layout.enrollmentAbsent && upstreamUpgradeEligible(token) {
 			t.Fatal("upgrade still offered after setup")
 		}
 	}

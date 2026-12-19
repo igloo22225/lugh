@@ -178,6 +178,13 @@ func TestCardPQRejectsSlotZero(t *testing.T) {
 	}
 }
 
+func TestCardPQRejectsOversizedWrite(t *testing.T) {
+	card := &cardStoreTestCard{objects: make(map[uint32][]byte)}
+	if err := cardPQWriteVerified(card, nil, 0x82, make([]byte, 3053)); err == nil || card.writes != 0 {
+		t.Fatalf("oversized PQ data: writes = %d, error = %v", card.writes, err)
+	}
+}
+
 func TestCardPQRejectsMalformedAndFailedWrite(t *testing.T) {
 	card := &cardStoreTestCard{objects: make(map[uint32][]byte)}
 	key, err := ensureCardPQKey(card, nil)

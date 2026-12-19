@@ -210,20 +210,14 @@ type storedManagementKeyToken interface {
 	SetPUK(oldPUK, newPUK string) error
 }
 
-func isConditionsNotSatisfied(err error) bool {
-	status, ok := apduStatus(err)
-	return ok && status == 0x6985
-}
-
 var errNoStoredManagementKey = errors.New(setupMsgNoStoredManagementKey)
 
 func retrieveStoredManagementKey(yk storedManagementKeyToken, pin []byte, readNewPIN func() ([]byte, error)) (mgmtKey, activePIN []byte, err error) {
 	activePIN = pin
 	md, err := yk.Metadata(string(pin))
 	if err != nil && isConditionsNotSatisfied(err) {
-		// FIPS can block protected metadata after PIN verification while a
-		// credential is still at its default. Confirm storage before changes.
-		if stored, serr := hasStoredManagementKeyFlag(yk); serr != nil || !stored {
+		// 5.7.4 FIPS can block protected metadata while a credential is still at its default.
+		if !hasStoredManagementKeyFlag(yk) {
 			return nil, nil, err
 		}
 		if string(pin) == piv.DefaultPIN {
@@ -243,8 +237,7 @@ func retrieveStoredManagementKey(yk storedManagementKeyToken, pin []byte, readNe
 			activePIN = newPIN
 			md, err = yk.Metadata(string(activePIN))
 		}
-		// The management key and PIN are non-default. Only try the factory
-		// PUK if metadata is still blocked, so a custom PUK loses no retries.
+		// Retry metadata before changing the factory PUK to spare custom PUK retries.
 		if err != nil && isConditionsNotSatisfied(err) {
 			if serr := yk.SetPUK(piv.DefaultPUK, string(activePIN)); serr != nil {
 				return nil, nil, fmt.Errorf(setupMsgChangePUKFailed, explainPIVCredentialRejection(serr))
@@ -269,27 +262,7 @@ func (c *setupDevice) retrieveManagementKey() []byte {
 	if err != nil {
 		log.Fatalln(setupMsgReadPINFailed, err)
 	}
-	readNewPIN := func() ([]byte, error) {
-		policy := newPIVCredentialPolicy(c.Version(), isKnownFIPSModel(c.YubiKey))
-		fmt.Printf(setupMsgChooseCredential, policy.lengthDescription())
-		fmt.Println(setupMsgSharedCredential)
-		fmt.Println(setupMsgCredentialLockout)
-		fmt.Println(setupMsgCredentialLockoutErases)
-		fmt.Println("")
-		newPIN, err := readNewPIVCredential(policy)
-		if err != nil {
-			return nil, err
-		}
-		fmt.Print(setupMsgRepeatCredential)
-		repeat, err := term.ReadPassword(int(os.Stdin.Fd()))
-		defer clear(repeat)
-		fmt.Println()
-		if err == nil && !bytes.Equal(repeat, newPIN) {
-			err = errors.New(setupMsgPINMismatch)
-		}
-		return newPIN, err
-	}
-	mgmtKey, activePIN, err := retrieveStoredManagementKey(c.YubiKey, pin, readNewPIN)
+	mgmtKey, activePIN, err := retrieveStoredManagementKey(c.YubiKey, pin, c.readConfirmedNewCredential)
 	if err != nil {
 		if err == errNoStoredManagementKey {
 			log.Fatalln(err)
@@ -338,42 +311,22 @@ func runReset(yk *piv.YubiKey) {
 }
 
 func slotOccupied(yk *piv.YubiKey, slot piv.Slot) (bool, error) {
-	var metadataErr error
 	if supportsKeyInfo(yk) {
-		info, err := yk.KeyInfo(slot)
-		switch {
-		case err == nil:
-			if info.PublicKey == nil {
-				return false, errors.New(setupMsgMetadataNoPublicKey)
-			}
-			return true, nil
-		case errors.Is(err, piv.ErrNotFound):
-			// A certificate object may still exist even when the key is absent.
-		case metadataCommandUnsupported(err):
-			metadataErr = err
-		default:
-			return false, fmt.Errorf(setupMsgGetKeyMetadata, err)
-		}
+		state, err := inspectSetupSlot(yk, 0, slot)
+		return state.occupied, err
 	}
-	_, err := yk.Certificate(slot)
-	switch {
-	case err == nil:
+	// Check certificates first: pre-5.3 attestation fails on imported keys and clears PIN authorization.
+	if _, err := yk.Certificate(slot); err == nil {
 		return true, nil
-	case errors.Is(err, piv.ErrNotFound):
-		if metadataErr != nil {
-			return false, fmt.Errorf(setupMsgCannotConfirmEmptySlot, metadataErr)
-		}
-		if !supportsKeyInfo(yk) && supportsSlotAttestation(yk.Version()) {
-			// Pre-metadata firmware can still detect generated keys that
-			// don't have a stored slot certificate.
-			if _, err := yk.Attest(slot); !errors.Is(err, piv.ErrNotFound) {
-				return err == nil, err
-			}
-		}
-		return false, nil
-	default:
+	} else if !errors.Is(err, piv.ErrNotFound) {
 		return false, fmt.Errorf(setupMsgGetCertificate, err)
 	}
+	if supportsSlotAttestation(yk.Version()) {
+		if _, err := yk.Attest(slot); !errors.Is(err, piv.ErrNotFound) {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 // PIV attestation can identify a FIPS model for PIN/PUK length checks.
@@ -634,13 +587,14 @@ type pivCredentialPolicy struct {
 	countCharacters bool
 }
 
+func pivCredentialCountsCharacters(v piv.Version) bool {
+	return v.Major > 5 || (v.Major == 5 && v.Minor >= 7)
+}
+
 func newPIVCredentialPolicy(version piv.Version, fips bool) pivCredentialPolicy {
-	policy := pivCredentialPolicy{minimum: 6}
-	if version.Major > 5 || (version.Major == 5 && version.Minor >= 7) {
-		policy.countCharacters = true
-		if fips {
-			policy.minimum = pivCredentialMaxBytes
-		}
+	policy := pivCredentialPolicy{minimum: 6, countCharacters: pivCredentialCountsCharacters(version)}
+	if policy.countCharacters && fips {
+		policy.minimum = pivCredentialMaxBytes
 	}
 	return policy
 }
@@ -663,15 +617,10 @@ func (p pivCredentialPolicy) validate(pin []byte) error {
 	}
 	length, unit := len(pin), setupMsgCredentialUnitBytes
 	if p.countCharacters {
-		length, unit = 0, setupMsgCredentialUnitCharacters
-		for remaining := pin; len(remaining) != 0; {
-			r, size := utf8.DecodeRune(remaining)
-			if r == utf8.RuneError && size == 1 {
-				return errors.New(setupMsgCredentialInvalidUTF8)
-			}
-			length++
-			remaining = remaining[size:]
+		if !utf8.Valid(pin) {
+			return errors.New(setupMsgCredentialInvalidUTF8)
 		}
+		length, unit = utf8.RuneCount(pin), setupMsgCredentialUnitCharacters
 	}
 	if length < p.minimum {
 		return fmt.Errorf(setupMsgCredentialTooShort, length, unit, p.minimum)
@@ -705,37 +654,66 @@ func readNewPIVCredential(policy pivCredentialPolicy) ([]byte, error) {
 	}
 }
 
-func (c *setupDevice) setupPINAndManagementKey(authorizePIN bool) []byte {
-	policy := newPIVCredentialPolicy(c.Version(), isKnownFIPSModel(c.YubiKey))
+func (c *setupDevice) readConfirmedNewCredential() ([]byte, error) {
+	v := c.Version()
+	// Only firmware 5.7+ changes the minimum credential length on FIPS models.
+	fips := pivCredentialCountsCharacters(v) && isKnownFIPSModel(c.YubiKey)
+	policy := newPIVCredentialPolicy(v, fips)
 	fmt.Printf(setupMsgChooseCredential, policy.lengthDescription())
 	fmt.Println(setupMsgSharedCredential)
 	fmt.Println(setupMsgCredentialLockout)
 	fmt.Println(setupMsgCredentialLockoutErases)
 	fmt.Println("")
-	pin, err := readNewPIVCredential(policy)
+	newPIN, err := readNewPIVCredential(policy)
 	if err != nil {
+		return nil, err
+	}
+	fmt.Print(setupMsgRepeatCredential)
+	repeat, err := term.ReadPassword(int(os.Stdin.Fd()))
+	defer clear(repeat)
+	fmt.Println()
+	if err == nil && !bytes.Equal(repeat, newPIN) {
+		err = errors.New(setupMsgPINMismatch)
+	}
+	if err != nil {
+		clear(newPIN)
+		return nil, err
+	}
+	return newPIN, nil
+}
+
+func setupCurrentPIN(input []byte) string {
+	if len(input) == 0 {
+		return piv.DefaultPIN
+	}
+	return string(input)
+}
+
+func (c *setupDevice) setupPINAndManagementKey(defaultPINVerified bool) []byte {
+	var current []byte
+	if !defaultPINVerified {
+		fmt.Print(setupMsgCurrentPINPrompt)
+		var err error
+		current, err = term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			clear(current)
+			log.Fatalln(setupMsgReadPINFailed, err)
+		}
+	}
+	pin, err := c.readConfirmedNewCredential()
+	if err != nil {
+		clear(current)
 		log.Fatalln(setupMsgReadPINFailed, err)
 	}
 	defer clear(pin)
-	fmt.Print(setupMsgRepeatCredential)
-	repeat, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Print("\n")
-	if err != nil {
-		log.Fatalln(setupMsgReadPINFailed, err)
-	} else if !bytes.Equal(repeat, pin) {
-		log.Fatalln(setupMsgPINMismatch)
-	}
-	defer clear(repeat)
-
-	fmt.Println("")
+	fmt.Println()
 	fmt.Println(setupMsgReticulating)
 
 	// Let the card validate both new codes before replacing its management key.
-	if err := setDefaultPIN(c.YubiKey, string(pin), func() ([]byte, error) {
-		fmt.Print(setupMsgCurrentPINPrompt)
-		defer fmt.Print("\n")
-		return term.ReadPassword(int(os.Stdin.Fd()))
-	}); err != nil {
+	err = c.YubiKey.SetPIN(setupCurrentPIN(current), string(pin))
+	clear(current)
+	if err != nil {
 		if isPINBlocked(err) {
 			printPINLockout(os.Stderr)
 		}
@@ -757,35 +735,15 @@ func (c *setupDevice) setupPINAndManagementKey(authorizePIN bool) []byte {
 	}); err != nil {
 		log.Fatalln(setupMsgSaveManagementKeyFailed, err)
 	}
-	if authorizePIN {
-		if err := c.YubiKey.VerifyPIN(string(pin)); err != nil {
-			if isPINBlocked(err) {
-				printPINLockout(os.Stderr)
-			}
-			log.Fatalf(setupMsgVerifyNewPINFailed, err)
+	if err := c.YubiKey.VerifyPIN(string(pin)); err != nil {
+		if isPINBlocked(err) {
+			printPINLockout(os.Stderr)
 		}
+		log.Fatalf(setupMsgVerifyNewPINFailed, err)
 	}
 
 	c.rememberPIN(pin)
 	return key
-}
-
-// setDefaultPIN replaces the factory PIN. A setup that stopped after this
-// step left the default management key, so a rerun asks for the PIN it set.
-// currentPIN is a callback so it prompts only on non-default PINs and tests can stub it.
-func setDefaultPIN(yk interface{ SetPIN(string, string) error }, pin string, currentPIN func() ([]byte, error)) error {
-	err := yk.SetPIN(piv.DefaultPIN, pin)
-	var authErr piv.AuthErr
-	if !errors.As(err, &authErr) || authErr.Retries == 0 {
-		return err
-	}
-	fmt.Println(setupMsgNonDefaultPIN)
-	current, err := currentPIN()
-	if err != nil {
-		return err
-	}
-	defer clear(current)
-	return yk.SetPIN(string(current), pin)
 }
 
 func generateAndStoreKey(yk *piv.YubiKey, managementKey []byte, sc setupSlot) crypto.PublicKey {
