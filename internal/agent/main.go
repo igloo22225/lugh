@@ -168,18 +168,11 @@ func Run() {
 		log.SetFlags(0)
 		yk := connectForSetup()
 		defer yk.Close()
-		slots, err := resolveRuntimeSlots(yk, cfg)
+		layout, err := resolveRuntimeLayout(yk, cfg)
 		if err != nil {
 			log.Fatal(err)
 		}
-		var index *pqIndex
-		if hasSplitSlots(slots) {
-			index, err = boundPQIndex(yk, slots)
-			if err != nil {
-				log.Fatal(err)
-			}
-		}
-		if err := printKeys(os.Stdout, yk, slots, cfg.Attestation, index); err != nil {
+		if err := printKeys(os.Stdout, yk, layout.slots, cfg.Attestation, layout.serial, layout.index); err != nil {
 			log.Fatal(err)
 		}
 	} else if *setupFlag {
@@ -268,18 +261,10 @@ func runAgent(socketPath string, cfg parsedConfig) {
 	yks := &ykSession{cfg: cfg, socketPath: socketPath, connect: func() (agentToken, error) { return openYK() }, notify: showNotification}
 	var err error
 	if yk, openErr := yks.connect(); openErr == nil {
-		if isYKPINBlocked(yk) {
-			logPINLockout()
-		}
-		yks.slots, err = resolveRuntimeSlots(yk, cfg)
-		if err == nil && !cfg.ExplicitSlots && upstreamUpgradeAvailable(yk) {
+		var layout runtimeLayout
+		layout, err = yks.installToken(yk)
+		if err == nil && !cfg.ExplicitSlots && layout.enrollmentAbsent && upstreamUpgradeEligible(yk) {
 			log.Printf(daemonPQUpgradeSuggestion, socketPath)
-		}
-		if err == nil {
-			err = yks.setToken(yk, true)
-		}
-		if err != nil {
-			yk.Close()
 		}
 	} else {
 		yks.slots, err = offlineRuntimeSlots(cfg)
@@ -290,13 +275,9 @@ func runAgent(socketPath string, cfg parsedConfig) {
 	}
 
 	yks.mu.Lock()
-	for _, sc := range yks.slots {
-		if sc.componentOnly() {
-			continue
-		}
-		if err := yks.listen(sc); err != nil {
-			log.Fatalln(err)
-		}
+	if err := yks.listen(yks.slots...); err != nil {
+		yks.closeToken()
+		log.Fatalln(err)
 	}
 	yks.mu.Unlock()
 	defer func() {
@@ -321,84 +302,87 @@ func runAgent(socketPath string, cfg parsedConfig) {
 	}
 }
 
-// listen serves sc on its UNIX socket. The caller must hold s.mu.
-func (s *ykSession) listen(sc slotConfig) error {
-	agentSocketPath := socketPathForSlot(s.socketPath, sc)
-	a := &Agent{session: s, slotConfig: sc}
-
-	if info, err := os.Lstat(agentSocketPath); err == nil && info.Mode().Type() == os.ModeSocket {
-		if err := os.Remove(agentSocketPath); err != nil {
-			return fmt.Errorf(daemonRemoveSocketFailed, err)
+// Open all new sockets before changing an offline identity or serving requests.
+// The caller must hold s.mu.
+func (s *ykSession) listen(slots ...slotConfig) error {
+	existing := len(s.agents)
+	for _, sc := range slots {
+		if sc.componentOnly() || slices.ContainsFunc(s.agents, func(a *Agent) bool { return a.slotConfig.Name == sc.Name }) {
+			continue
 		}
-	}
-	if err := os.MkdirAll(filepath.Dir(agentSocketPath), 0700); err != nil {
-		return fmt.Errorf(daemonCreateSocketFolderFailed, err)
-	}
-	l, err := net.Listen("unix", agentSocketPath)
-	if err != nil {
-		return fmt.Errorf(daemonListenFailed, err)
-	}
-	if err := os.Chmod(agentSocketPath, 0600); err != nil {
-		l.Close()
-		return fmt.Errorf(daemonSocketPermissionsFailed, err)
-	}
-	s.agents = append(s.agents, a)
-	s.listeners = append(s.listeners, l)
-
-	log.Printf(daemonListening, agentSocketPath, slotDisplayName(sc))
-	if sc.isClassicalP384() {
-		log.Printf(daemonNonPQWarning, agentSocketPath, slotDisplayName(sc))
-	}
-
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) {
-					return
-				}
-				type temporary interface {
-					Temporary() bool
-				}
-				if err, ok := err.(temporary); ok && err.Temporary() {
-					log.Println(daemonTemporaryAcceptError, err)
-					time.Sleep(1 * time.Second)
-					continue
-				}
-				log.Fatalln(daemonAcceptFailed, err)
+		l, err := listenSocket(socketPathForSlot(s.socketPath, sc))
+		if err != nil {
+			for _, opened := range s.listeners[existing:] {
+				opened.Close()
 			}
-			go a.serveConn(c)
+			s.listeners = slices.Delete(s.listeners, existing, len(s.listeners))
+			s.agents = slices.Delete(s.agents, existing, len(s.agents))
+			return err
 		}
-	}()
+		s.listeners = append(s.listeners, l)
+		s.agents = append(s.agents, &Agent{session: s, slotConfig: sc})
+	}
+	for _, a := range s.agents[:existing] {
+		i := slices.IndexFunc(slots, func(sc slotConfig) bool { return !sc.componentOnly() && sc.Name == a.slotConfig.Name })
+		if i < 0 {
+			continue
+		}
+		sc := slots[i]
+		if sc.isClassicalP384() && !a.slotConfig.isClassicalP384() {
+			log.Printf(daemonNonPQWarning, socketPathForSlot(s.socketPath, sc), slotDisplayName(sc))
+		}
+		a.slotConfig = sc
+	}
+	for i := existing; i < len(s.agents); i++ {
+		a, l := s.agents[i], s.listeners[i]
+		log.Printf(daemonListening, l.Addr(), slotDisplayName(a.slotConfig))
+		if a.slotConfig.isClassicalP384() {
+			log.Printf(daemonNonPQWarning, l.Addr(), slotDisplayName(a.slotConfig))
+		}
+		go a.serve(l)
+	}
 	return nil
 }
 
-// adopt replaces the layout guessed at an offline start with the one on the
-// first connected token, opening sockets for any new identities.
-func (s *ykSession) adopt(yk agentToken) error {
-	slots, err := resolveRuntimeSlots(yk, s.cfg)
-	if err == nil {
-		err = validateSlotPurposes(yk, slots)
+func listenSocket(path string) (net.Listener, error) {
+	if info, err := os.Lstat(path); err == nil && info.Mode().Type() == os.ModeSocket {
+		if err := os.Remove(path); err != nil {
+			return nil, fmt.Errorf(daemonRemoveSocketFailed, err)
+		}
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, fmt.Errorf(daemonCreateSocketFolderFailed, err)
+	}
+	l, err := net.Listen("unix", path)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf(daemonListenFailed, err)
 	}
-	for _, sc := range slots {
-		if sc.componentOnly() {
-			continue
-		}
-		i := slices.IndexFunc(s.agents, func(a *Agent) bool { return a.slotConfig.Name == sc.Name })
-		if i >= 0 {
-			if sc.isClassicalP384() && !s.agents[i].slotConfig.isClassicalP384() {
-				log.Printf(daemonNonPQWarning, socketPathForSlot(s.socketPath, sc), slotDisplayName(sc))
+	if err := os.Chmod(path, 0600); err != nil {
+		l.Close()
+		return nil, fmt.Errorf(daemonSocketPermissionsFailed, err)
+	}
+	return l, nil
+}
+
+func (a *Agent) serve(l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
-			s.agents[i].slotConfig = sc
-		} else if err := s.listen(sc); err != nil {
-			return err
+			type temporary interface {
+				Temporary() bool
+			}
+			if err, ok := err.(temporary); ok && err.Temporary() {
+				log.Println(daemonTemporaryAcceptError, err)
+				time.Sleep(1 * time.Second)
+				continue
+			}
+			log.Fatalln(daemonAcceptFailed, err)
 		}
+		go a.serveConn(c)
 	}
-	s.slots, s.offline = slots, false
-	return nil
 }
 
 // ykSession holds the shared YubiKey connection state. All Agent instances
@@ -428,22 +412,35 @@ type agentToken interface {
 	Close() error
 }
 
-func (s *ykSession) setToken(token agentToken, validate bool) error {
-	serial, err := token.Serial()
-	if err != nil {
-		return fmt.Errorf(daemonIdentifyFailed, err)
-	}
-	if serial == 0 {
-		return errors.New(msgNoUsableSerial)
-	}
-	s.serial = serial
-	if validate {
-		if err := validateSlotPurposes(token, s.slots); err != nil {
-			return err
+func (s *ykSession) installToken(yk agentToken) (layout runtimeLayout, err error) {
+	defer func() {
+		if err != nil {
+			yk.Close()
+			wslDetachLastConnectedBusID()
 		}
+	}()
+	if isYKPINBlocked(yk) {
+		logPINLockout()
 	}
-	s.token = token
-	return nil
+	layout, err = resolveRuntimeLayout(yk, s.cfg)
+	if err != nil {
+		return runtimeLayout{}, err
+	}
+	if layout.serial == 0 {
+		return runtimeLayout{}, errors.New(msgNoUsableSerial)
+	}
+	if err := validateSlotPurposes(yk, layout.slots); err != nil {
+		return runtimeLayout{}, err
+	}
+	if s.offline {
+		if err := s.listen(layout.slots...); err != nil {
+			return runtimeLayout{}, err
+		}
+	} else if s.slots != nil && !slices.Equal(layout.slots, s.slots) {
+		return runtimeLayout{}, errors.New(daemonEnrollmentMismatch)
+	}
+	s.token, s.serial, s.slots, s.offline = yk, layout.serial, layout.slots, false
+	return layout, nil
 }
 
 func (s *ykSession) closeToken() error {
@@ -503,31 +500,8 @@ func (s *ykSession) reconnect() error {
 	if err != nil {
 		return err
 	}
-	if isYKPINBlocked(yk) {
-		logPINLockout()
-	}
-	adopted := s.offline
-	if adopted {
-		err = s.adopt(yk)
-	}
-	if err == nil {
-		err = s.setToken(yk, !adopted)
-	}
-	if err != nil {
-		yk.Close()
-		return err
-	}
-	if !adopted {
-		slots, err := resolveRuntimeSlots(yk, s.cfg)
-		if err == nil && !slices.Equal(slots, s.slots) {
-			err = errors.New(daemonEnrollmentMismatch)
-		}
-		if err != nil {
-			s.closeToken()
-			return err
-		}
-	}
-	return nil
+	_, err = s.installToken(yk)
+	return err
 }
 
 func openYK() (yk *piv.YubiKey, err error) {
@@ -568,20 +542,12 @@ func (s *ykSession) promptPIN() (string, error) {
 	return getPIN(s.serial, retries)
 }
 
-func (a *Agent) getPIN() (string, error) {
-	// attempt to remove the notification if there's a PIN prompt and notify again later
+func (k *runtimeKey) getPIN() (string, error) {
 	removeNotification()
-	pin, err := a.session.promptPIN()
-
-	// re-notify if a PIN was successfully entered (not cancelled, or errored)
+	pin, err := k.session.promptPIN()
 	if err == nil {
-		err := a.showNotification()
-		if err != nil {
-			// notification failure is not a hard failure
-			log.Println(daemonRenotifyFailed, err)
-		}
+		k.notify(daemonRenotifyFailed)
 	}
-
 	return pin, err
 }
 
@@ -593,38 +559,44 @@ func (a *Agent) List() ([]*agent.Key, error) {
 		return nil, fmt.Errorf(daemonReachFailed, err)
 	}
 
-	pk, _, err := a.publicKey()
+	k, err := a.publicKey()
 	if err != nil {
 		return nil, err
 	}
 	return []*agent.Key{{
-		Format:  pk.Type(),
-		Blob:    pk.Marshal(),
+		Format:  k.public.Type(),
+		Blob:    k.public.Marshal(),
 		Comment: fmt.Sprintf("YubiKey #%d PIV Slot %s", a.session.serial, slotDisplayName(a.slotConfig)),
 	}}, nil
 }
 
 func configuredPublicKey(yk runtimeToken, sc slotConfig) (ssh.PublicKey, error) {
+	public, _, err := configuredPublicKeyInfo(yk, sc)
+	return public, err
+}
+
+func configuredPublicKeyInfo(yk runtimeToken, sc slotConfig) (ssh.PublicKey, piv.KeyInfo, error) {
 	if sc.isSplit() {
-		return nil, errors.New(daemonSplitNeedsRecord)
+		return nil, piv.KeyInfo{}, errors.New(daemonSplitNeedsRecord)
 	}
 	if sc.isPaired() {
-		if _, err := readClassicalCertificate(yk, sc.Slot); err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return nil, err
+		for _, slot := range [...]piv.Slot{sc.Slot, sc.PairedSlot} {
+			if _, err := readClassicalCertificate(yk, slot); err != nil && !errors.Is(err, piv.ErrNotFound) {
+				return nil, piv.KeyInfo{}, err
+			}
 		}
-		if _, err := readClassicalCertificate(yk, sc.PairedSlot); err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return nil, err
-		}
-		return hardwarePairedPublicKey(yk, sc)
+		return hardwarePairedPublicKeyInfo(yk, sc)
 	}
 	if sc.PostQuantum == PostQuantumPQ && !hardwarePQEnabled {
-		return nil, errHardwareBuildRequired
+		return nil, piv.KeyInfo{}, errHardwareBuildRequired
 	}
-	pub, err := getCryptoPublicKey(yk, sc.Slot)
+	info, err := getCryptoPublicKeyInfo(yk, sc.Slot)
 	if err != nil {
-		return nil, err
+		return nil, piv.KeyInfo{}, err
 	}
-	return unpairedPublicKey(sc, pub)
+	public, err := unpairedPublicKey(sc, info.PublicKey)
+	info.PINPolicy = 0 // Leave unmanaged key authorization to piv-go.
+	return public, info, err
 }
 
 func unpairedPublicKey(sc slotConfig, pubKey crypto.PublicKey) (ssh.PublicKey, error) {
@@ -650,26 +622,31 @@ func unpairedPublicKey(sc slotConfig, pubKey crypto.PublicKey) (ssh.PublicKey, e
 }
 
 func getCryptoPublicKey(yk runtimeToken, slot piv.Slot) (crypto.PublicKey, error) {
+	info, err := getCryptoPublicKeyInfo(yk, slot)
+	return info.PublicKey, err
+}
+
+func getCryptoPublicKeyInfo(yk runtimeToken, slot piv.Slot) (piv.KeyInfo, error) {
 	cert, certErr := readClassicalCertificate(yk, slot)
 	if certErr != nil && !errors.Is(certErr, piv.ErrNotFound) {
-		return nil, certErr
+		return piv.KeyInfo{}, certErr
 	}
 	if supportsKeyInfo(yk) {
 		info, err := yk.KeyInfo(slot)
 		if err == nil {
 			if info.PublicKey == nil {
-				return nil, errors.New(daemonMetadataMissingPublicKey)
+				return piv.KeyInfo{}, errors.New(daemonMetadataMissingPublicKey)
 			}
-			return info.PublicKey, nil
+			return info, nil
 		}
 		if !metadataCommandUnsupported(err) {
-			return nil, fmt.Errorf(daemonGetMetadataFailed, err)
+			return piv.KeyInfo{}, fmt.Errorf(daemonGetMetadataFailed, err)
 		}
 	}
 	if certErr != nil {
-		return nil, fmt.Errorf(daemonGetCertificateFailed, certErr)
+		return piv.KeyInfo{}, fmt.Errorf(daemonGetCertificateFailed, certErr)
 	}
-	return cert.PublicKey, nil
+	return piv.KeyInfo{PublicKey: cert.PublicKey}, nil
 }
 
 func readClassicalCertificate(yk runtimeToken, slot piv.Slot) (*x509.Certificate, error) {
@@ -705,69 +682,45 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 		return nil, fmt.Errorf(daemonReachFailed, err)
 	}
 
-	pk, _, err := a.publicKey()
+	k, err := a.publicKey()
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := pk.(*pqwire.KEMPublicKey); ok {
+	if _, ok := k.public.(*pqwire.KEMPublicKey); ok {
 		return nil, errors.New(daemonKEMCannotSign)
 	}
-	return []ssh.Signer{&agentSigner{agent: a, public: pk}}, nil
+	return []ssh.Signer{&agentSigner{agent: a, public: k.public}}, nil
 }
 
-func (a *Agent) privateKey(slot piv.Slot, public crypto.PublicKey) (crypto.PrivateKey, error) {
-	return a.privateKeyWithPolicy(slot, public, 0, nil)
-}
-
-// prompt overrides a.getPIN so paired hardware PQ operations can share one PINPolicyAlways prompt.
-func (a *Agent) privateKeyWithPolicy(slot piv.Slot, public crypto.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (crypto.PrivateKey, error) {
-	var auth piv.KeyAuth
-	if pinPolicy == piv.PINPolicyNever {
-		auth = piv.KeyAuth{PINPolicy: piv.PINPolicyNever}
-	} else {
+func (k *runtimeKey) privateKeyWithPolicy(slot piv.Slot, public crypto.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (crypto.PrivateKey, error) {
+	auth := piv.KeyAuth{PINPolicy: pinPolicy}
+	if pinPolicy != piv.PINPolicyNever {
 		if prompt == nil {
-			prompt = a.getPIN
+			prompt = k.getPIN
 		}
-		auth = piv.KeyAuth{PINPrompt: prompt, PINPolicy: pinPolicy}
+		auth.PINPrompt = prompt
 	}
-	return a.session.token.PrivateKey(slot, public, auth)
+	return k.session.token.PrivateKey(slot, public, auth)
 }
 
-func (a *Agent) signer(pk ssh.PublicKey, index *pqIndex) (ssh.AlgorithmSigner, error) {
-	if public, ok := pk.(*pqwire.CompositePublicKey); ok {
-		if index != nil {
-			record, err := a.slotConfig.pqRecord(index)
-			if err != nil {
-				return nil, err
-			}
-			info, err := a.splitSlotInfo(a.slotConfig.Slot)
-			if err != nil {
-				return nil, err
-			}
-			classical, err := a.privateKeyWithPolicy(a.slotConfig.Slot, public.Classical(), info.PINPolicy, nil)
-			if err != nil {
-				return nil, err
-			}
-			return pqwire.NewCompositeSigner(public, &lazyPQSigner{agent: a, index: index, record: record, publicKey: public.PQ(), sealed: info.PINPolicy != piv.PINPolicyNever}, classical)
+func (k *runtimeKey) signer() (ssh.AlgorithmSigner, error) {
+	pin := k.info.PINPolicy
+	if public, ok := k.public.(*pqwire.CompositePublicKey); ok {
+		if k.index == nil {
+			return k.hardwareSigner(public, pin)
 		}
-		return a.hardwareSigner(public)
+		classical, err := k.privateKeyWithPolicy(k.slotConfig.Slot, public.Classical(), pin, nil)
+		if err != nil {
+			return nil, err
+		}
+		pq := &lazyPQSigner{agent: k.Agent, index: k.index, record: k.record, publicKey: public.PQ(), sealed: pin != piv.PINPolicyNever}
+		return pqwire.NewCompositeSigner(public, pq, classical)
 	}
-	cryptoKey, ok := pk.(ssh.CryptoPublicKey)
+	cryptoKey, ok := k.public.(ssh.CryptoPublicKey)
 	if !ok {
-		return nil, fmt.Errorf(daemonKeyTypeCannotSign, pk.Type())
+		return nil, fmt.Errorf(daemonKeyTypeCannotSign, k.public.Type())
 	}
-	public := cryptoKey.CryptoPublicKey()
-	var priv crypto.PrivateKey
-	var err error
-	if a.slotConfig.isClassicalP384() {
-		info, infoErr := a.splitSlotInfo(a.slotConfig.Slot)
-		if infoErr != nil {
-			return nil, infoErr
-		}
-		priv, err = a.privateKeyWithPolicy(a.slotConfig.Slot, public, info.PINPolicy, nil)
-	} else {
-		priv, err = a.privateKey(a.slotConfig.Slot, public)
-	}
+	priv, err := k.privateKeyWithPolicy(k.slotConfig.Slot, cryptoKey.CryptoPublicKey(), pin, nil)
 	if err != nil {
 		return nil, fmt.Errorf(daemonPreparePrivateKeyFailed, err)
 	}
@@ -793,23 +746,26 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		}()
 	}
 
-	pk, index, err := a.publicKey()
+	k, err := a.publicKey()
 	if err != nil {
 		return nil, err
 	}
+	pk := k.public
 	if key == nil || !bytes.Equal(pk.Marshal(), key.Marshal()) {
 		return nil, fmt.Errorf(daemonNoMatchingKey)
+	}
+	if a.slotConfig.isPaired() {
+		defer k.clearPairedPIN()
 	}
 	if public, ok := pk.(*pqwire.KEMPublicKey); ok {
 		req, err := pqwire.ParseKEMRequest(public, data, flags)
 		if err != nil {
 			return nil, err
 		}
-		if err := a.showNotification(); err != nil {
-			log.Println(daemonNotifyFailed, err)
-		}
+		k.notifyTouch = k.shouldNotifyTouch()
+		k.notify(daemonNotifyFailed)
 		defer removeNotification()
-		sig, err := a.decapsulate(public, req, index)
+		sig, err := k.decapsulate(public, req)
 		if err != nil && isPINBlocked(err) {
 			logPINLockout()
 		}
@@ -833,16 +789,13 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if peer == nil && a.slotConfig.Purpose == PurposeEncryption {
 		return nil, fmt.Errorf(daemonSignPurposeMismatch, slotDisplayName(a.slotConfig))
 	}
-	s, err := a.signer(pk, index)
+	k.notifyTouch = k.shouldNotifyTouch()
+	s, err := k.signer()
 	if err != nil {
 		return nil, err
 	}
 
-	err = a.showNotification()
-	if err != nil {
-		// notification failure is not a hard failure
-		log.Println(daemonNotifyFailed, err)
-	}
+	k.notify(daemonNotifyFailed)
 	defer removeNotification()
 
 	var sig *ssh.Signature
@@ -880,12 +833,7 @@ func standaloneSignAlgorithm(pk ssh.PublicKey, data []byte, flags agent.Signatur
 	return KeyAlgoECDH256, peer, err
 }
 
-func (a *Agent) pivECDH(slot piv.Slot, public *ecdh.PublicKey) (ecdhKeyAgreement, error) {
-	return a.pivECDHWithPolicy(slot, public, 0, nil)
-}
-
-// prompt overrides a.getPIN so paired hardware KEM operations can share one PINPolicyAlways prompt.
-func (a *Agent) pivECDHWithPolicy(slot piv.Slot, public *ecdh.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (ecdhKeyAgreement, error) {
+func (k *runtimeKey) pivECDHWithPolicy(slot piv.Slot, public *ecdh.PublicKey, pinPolicy piv.PINPolicy, prompt func() (string, error)) (ecdhKeyAgreement, error) {
 	var pivPublic crypto.PublicKey = public
 	var curve elliptic.Curve
 	switch public.Curve() {
@@ -899,7 +847,7 @@ func (a *Agent) pivECDHWithPolicy(slot piv.Slot, public *ecdh.PublicKey, pinPoli
 		// piv-go selects its NIST EC private key from an ECDSA public key.
 		pivPublic = &ecdsa.PublicKey{Curve: curve, X: x, Y: y}
 	}
-	key, err := a.privateKeyWithPolicy(slot, pivPublic, pinPolicy, prompt)
+	key, err := k.privateKeyWithPolicy(slot, pivPublic, pinPolicy, prompt)
 	if err != nil {
 		return nil, err
 	}
@@ -910,43 +858,37 @@ func (a *Agent) pivECDHWithPolicy(slot piv.Slot, public *ecdh.PublicKey, pinPoli
 	return agreement, nil
 }
 
-func (a *Agent) decapsulate(public *pqwire.KEMPublicKey, req pqwire.KEMRequest, index *pqIndex) (*ssh.Signature, error) {
-	if index != nil {
-		record, err := a.slotConfig.pqRecord(index)
-		if err != nil {
-			return nil, err
-		}
-		info, err := a.splitSlotInfo(a.slotConfig.Slot)
-		if err != nil {
-			return nil, err
-		}
-		agreement, err := a.pivECDHWithPolicy(a.slotConfig.Slot, public.Classical(), info.PINPolicy, nil)
-		if err != nil {
-			return nil, err
-		}
-		pq := &lazyPQDecapsulator{agent: a, index: index, record: record, sealed: info.PINPolicy != piv.PINPolicyNever}
-		return pqwire.DecapsulateKEM(public, pq, agreement, req)
+func (k *runtimeKey) decapsulate(public *pqwire.KEMPublicKey, req pqwire.KEMRequest) (*ssh.Signature, error) {
+	pin := k.info.PINPolicy
+	if k.index == nil {
+		return k.hardwareDecapsulateWithPolicy(public, req, pin)
 	}
-	return a.hardwareDecapsulate(public, req)
+	agreement, err := k.pivECDHWithPolicy(k.slotConfig.Slot, public.Classical(), pin, nil)
+	if err != nil {
+		return nil, err
+	}
+	pq := &lazyPQDecapsulator{agent: k.Agent, index: k.index, record: k.record, sealed: pin != piv.PINPolicyNever}
+	return pqwire.DecapsulateKEM(public, pq, agreement, req)
 }
 
-func (a *Agent) splitSlotInfo(slot piv.Slot) (piv.KeyInfo, error) {
-	return splitKeyInfo(a.session.token, a.session.serial)(slot)
+func (k *runtimeKey) shouldNotifyTouch() bool {
+	if k.session.notify == nil || k.slotConfig.SkipTouch {
+		return false
+	}
+	if k.info.TouchPolicy != 0 || k.slotConfig.isClassicalP384() || supportsKeyInfo(k.session.token) {
+		return k.info.TouchPolicy != piv.TouchPolicyNever
+	}
+	// Pre-5.3 attestation clears PIN authorization, so probe unmanaged slots only before prompting.
+	info, err := splitKeyInfo(k.session.token, k.session.serial)(k.slotConfig.Slot)
+	return err != nil || info.TouchPolicy != piv.TouchPolicyNever
 }
 
-func (a *Agent) slotTouchNever() bool {
-	if a.slotConfig.SkipTouch {
-		return true
+func (k *runtimeKey) notify(msg string) {
+	if k.notifyTouch {
+		if err := k.session.notify(k.slotConfig); err != nil {
+			log.Println(msg, err)
+		}
 	}
-	info, err := a.splitSlotInfo(a.slotConfig.Slot)
-	return err == nil && info.TouchPolicy == piv.TouchPolicyNever
-}
-
-func (a *Agent) showNotification() error {
-	if a.session.notify == nil || a.slotTouchNever() {
-		return nil
-	}
-	return a.session.notify(a.slotConfig)
 }
 
 func (a *Agent) Extension(extensionType string, contents []byte) ([]byte, error) {

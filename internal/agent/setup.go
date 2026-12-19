@@ -311,42 +311,22 @@ func runReset(yk *piv.YubiKey) {
 }
 
 func slotOccupied(yk *piv.YubiKey, slot piv.Slot) (bool, error) {
-	var metadataErr error
 	if supportsKeyInfo(yk) {
-		info, err := yk.KeyInfo(slot)
-		switch {
-		case err == nil:
-			if info.PublicKey == nil {
-				return false, errors.New(setupMsgMetadataNoPublicKey)
-			}
-			return true, nil
-		case errors.Is(err, piv.ErrNotFound):
-			// A certificate object may still exist even when the key is absent.
-		case metadataCommandUnsupported(err):
-			metadataErr = err
-		default:
-			return false, fmt.Errorf(setupMsgGetKeyMetadata, err)
-		}
+		state, err := inspectSetupSlot(yk, 0, slot)
+		return state.occupied, err
 	}
-	_, err := yk.Certificate(slot)
-	switch {
-	case err == nil:
+	// Check certificates first: pre-5.3 attestation fails on imported keys and clears PIN authorization.
+	if _, err := yk.Certificate(slot); err == nil {
 		return true, nil
-	case errors.Is(err, piv.ErrNotFound):
-		if metadataErr != nil {
-			return false, fmt.Errorf(setupMsgCannotConfirmEmptySlot, metadataErr)
-		}
-		if !supportsKeyInfo(yk) && supportsSlotAttestation(yk.Version()) {
-			// Pre-metadata firmware can still detect generated keys that
-			// don't have a stored slot certificate.
-			if _, err := yk.Attest(slot); !errors.Is(err, piv.ErrNotFound) {
-				return err == nil, err
-			}
-		}
-		return false, nil
-	default:
+	} else if !errors.Is(err, piv.ErrNotFound) {
 		return false, fmt.Errorf(setupMsgGetCertificate, err)
 	}
+	if supportsSlotAttestation(yk.Version()) {
+		if _, err := yk.Attest(slot); !errors.Is(err, piv.ErrNotFound) {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 // PIV attestation can identify a FIPS model for PIN/PUK length checks.

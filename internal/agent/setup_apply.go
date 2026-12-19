@@ -198,8 +198,12 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 			continue
 		}
 		kept := setupSlot{slotConfig: sc}
-		if info, err := yk.KeyInfo(sc.Slot); err == nil {
-			kept.TouchPolicy = info.TouchPolicy
+		if state, ok := plan.cardSlots[sc.Slot.Key]; ok && state.knownPolicy {
+			kept.TouchPolicy = state.info.TouchPolicy
+		} else if !ok && supportsKeyInfo(yk) {
+			if info, err := yk.KeyInfo(sc.Slot); err == nil {
+				kept.TouchPolicy = info.TouchPolicy
+			}
 		}
 		done = append(done, kept)
 	}

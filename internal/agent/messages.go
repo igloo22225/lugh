@@ -112,7 +112,6 @@ const (
 	daemonListening                 = "Listening on %s (%s)"
 	daemonTemporaryAcceptError      = "Temporary Accept error, sleeping 1s:"
 	daemonAcceptFailed              = "Failed to accept connections:"
-	daemonIdentifyFailed            = "cannot identify YubiKey: %w"
 	daemonClientError               = "Agent client connection ended with error:"
 	daemonStopping                  = "agent is stopping"
 	daemonNoSocketIdentity          = "YubiKey enrollment has no identity for this socket"
@@ -145,7 +144,6 @@ const (
 	daemonSignFlagsKeyMismatch      = "operation flags %#x require a %s key, not %s"
 	daemonPIVKeyNoECDH              = "PIV key in slot %s does not support ECDH"
 	daemonOperationUnsupported      = "operation unsupported"
-	daemonReadPQSerialFailed        = "read YubiKey serial for PQ enrollment: %w"
 	daemonInvalidPQUnlock           = "invalid on-card PQ unlock request"
 )
 
@@ -295,9 +293,6 @@ const (
 	setupMsgAborting                    = "Aborting..."
 	setupMsgResetting                   = "Resetting YubiKey PIV applet..."
 	setupMsgResetFailed                 = "Failed to reset YubiKey:"
-	setupMsgMetadataNoPublicKey         = "key metadata has no public key"
-	setupMsgGetKeyMetadata              = "get key metadata: %w"
-	setupMsgCannotConfirmEmptySlot      = "cannot confirm an empty slot without metadata: %w"
 	setupMsgGetCertificate              = "get certificate: %w"
 
 	setupMsgHardwarePQWarningPrefix = "\n🧪 "
@@ -737,7 +732,6 @@ const (
 	hardwareSigningSuiteMismatch   = "signing slots %s and %s must use %s"
 	hardwareSlotNeedsMLKEM         = "PQ slot %s must contain ML-KEM-768"
 	hardwareClassicalCurveMismatch = "classical slot %s must contain %s"
-	hardwareUnsupportedSlotPolicy  = "PQ slot %s has an unsupported PIN or touch policy"
 	hardwareNoDecapsulation        = "PIV key does not support ML-KEM decapsulation"
 
 	signerUnsupportedAlgorithm = "unsupported algorithm %q for %s"

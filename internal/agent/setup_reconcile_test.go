@@ -276,8 +276,17 @@ func TestReconcileCertificateAndReadFailures(t *testing.T) {
 	if err != nil || !plan.changes[0].skip || plan.changes[0].generate || plan.changes[0].replace {
 		t.Fatalf("non-P-256 certificate was not skipped: %+v, %v", plan, err)
 	}
+	card.version = piv.Version{Major: 5, Minor: 7, Patch: 4}
+	unsupported := cardStoreTestStatus(apduStatusInstructionNotSupported)
+	card.infoErrors = map[piv.Slot]error{legacy.Slot: unsupported}
+	if state, err := inspectSetupSlot(card, card.serial, legacy.Slot); err != nil || !state.occupied || state.knownPolicy {
+		t.Fatalf("unsupported metadata lost certificate occupancy: %+v, %v", state, err)
+	}
 	card.certs = nil
-	card.infoErrors = map[piv.Slot]error{legacy.Slot: io.ErrClosedPipe}
+	if _, err := inspectSetupSlot(card, card.serial, legacy.Slot); !errors.Is(err, unsupported) {
+		t.Fatalf("unsupported metadata was treated as an empty slot: %v", err)
+	}
+	card.infoErrors[legacy.Slot] = io.ErrClosedPipe
 	if _, err := planSetupReconciliation(card, card.serial, selected, nil, nil); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("metadata error was not propagated: %v", err)
 	}

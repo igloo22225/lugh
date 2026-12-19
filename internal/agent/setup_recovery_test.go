@@ -288,7 +288,7 @@ func TestClassicalP384AttestedStaleCertificate(t *testing.T) {
 			t.Fatal("runtime accepted a stale standalone certificate")
 		}
 	}
-	if _, _, err := agent.publicKey(); err == nil {
+	if _, err := agent.publicKey(); err == nil {
 		t.Fatal("agent accepted a stale standalone certificate")
 	}
 }
@@ -374,6 +374,10 @@ func TestClassicalP384LostManifestRecovery(t *testing.T) {
 	if err != nil || !cardManifestSamePins(before, after) || token.generations != generations || token.certMutations != certMutations ||
 		!setupPublicEqual(public, token.infos[slot].PublicKey) || !bytes.Equal(cert, token.certs[slot].Raw) || !slices.Equal(token.writes, []uint32{cardManifestObject}) {
 		t.Fatalf("recovery changed the standalone identity: %v", err)
+	}
+	delete(plan.cardSlots, slot.Key)
+	if _, err := keepRecoveredClassicalP384(token, token, state, &plan, &plan.changes[0], token.certs[slot]); err == nil {
+		t.Fatal("allowed P-384 recovery without the inspected key and policy")
 	}
 
 	delete(token.objects, cardManifestObject)

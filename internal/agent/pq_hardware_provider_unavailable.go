@@ -23,14 +23,14 @@ var errHardwareBuildRequired = errors.New(msgHardwareBuildRequired)
 
 func freshHardwareSigningSlots() []slotConfig { return nil }
 
-func hardwarePairedPublicKey(runtimeToken, slotConfig) (ssh.PublicKey, error) {
+func hardwarePairedPublicKeyInfo(runtimeToken, slotConfig) (ssh.PublicKey, piv.KeyInfo, error) {
+	return nil, piv.KeyInfo{}, errHardwareBuildRequired
+}
+
+func (*runtimeKey) hardwareSigner(*pqwire.CompositePublicKey, piv.PINPolicy) (ssh.AlgorithmSigner, error) {
 	return nil, errHardwareBuildRequired
 }
 
-func (*Agent) hardwareSigner(*pqwire.CompositePublicKey) (ssh.AlgorithmSigner, error) {
-	return nil, errHardwareBuildRequired
-}
-
-func (*Agent) hardwareDecapsulate(*pqwire.KEMPublicKey, pqwire.KEMRequest) (*ssh.Signature, error) {
+func (*runtimeKey) hardwareDecapsulateWithPolicy(*pqwire.KEMPublicKey, pqwire.KEMRequest, piv.PINPolicy) (*ssh.Signature, error) {
 	return nil, errHardwareBuildRequired
 }

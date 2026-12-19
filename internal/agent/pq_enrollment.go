@@ -404,22 +404,40 @@ func verifyPinnedToken(yk runtimeToken, p *enrollmentPins, slots []slotConfig) e
 }
 
 func readAndValidateSplit(yk runtimeToken, serial uint32, slots []slotConfig) (*pqIndex, error) {
+	index, _, err := readAndValidateSplitSlot(yk, serial, slots, piv.Slot{})
+	return index, err
+}
+
+func readAndValidateSplitSlot(yk runtimeToken, serial uint32, slots []slotConfig, slot piv.Slot) (*pqIndex, piv.KeyInfo, error) {
 	pins, err := readEnrollmentPins(yk, serial)
 	if errors.Is(err, piv.ErrNotFound) {
-		return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
+		return nil, piv.KeyInfo{}, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
 	}
 	if err != nil {
-		return nil, err
+		return nil, piv.KeyInfo{}, err
 	}
-	return validatePinnedSplit(yk, serial, slots, pins)
+	keyInfo := splitKeyInfo(yk, serial)
+	var selected piv.KeyInfo
+	index, err := validatePinnedSplitWithInfo(serial, slots, pins, func(s piv.Slot) (piv.KeyInfo, error) {
+		info, err := keyInfo(s)
+		if s == slot {
+			selected = info
+		}
+		return info, err
+	})
+	return index, selected, err
 }
 
 func validatePinnedSplit(yk runtimeToken, serial uint32, slots []slotConfig, pins *enrollmentPins) (*pqIndex, error) {
+	return validatePinnedSplitWithInfo(serial, slots, pins, splitKeyInfo(yk, serial))
+}
+
+func validatePinnedSplitWithInfo(serial uint32, slots []slotConfig, pins *enrollmentPins, keyInfo func(piv.Slot) (piv.KeyInfo, error)) (*pqIndex, error) {
 	index, err := cardPQLayout(pins)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateSplitEnrollment(index, serial, slots, splitKeyInfo(yk, serial)); err != nil {
+	if err := validateSplitEnrollment(index, serial, slots, keyInfo); err != nil {
 		return nil, err
 	}
 	if err := checkSplitPins(pins, index, slots); err != nil {
@@ -631,109 +649,119 @@ func verifyEnrolledClassicalP384(yk runtimeToken, serial uint32, pins *enrollmen
 	return err
 }
 
+type runtimeLayout struct {
+	slots            []slotConfig
+	serial           uint32
+	index            *pqIndex
+	enrollmentAbsent bool
+}
+
 func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error) {
+	layout, err := resolveRuntimeLayout(yk, cfg)
+	return layout.slots, err
+}
+
+func resolveRuntimeLayout(yk runtimeToken, cfg parsedConfig) (runtimeLayout, error) {
 	if yk.Version() == (piv.Version{Patch: 1}) {
-		return nil, errors.New(enrollmentUnresolvedFirmware)
+		return runtimeLayout{}, errors.New(enrollmentUnresolvedFirmware)
 	}
 	cfg, err := cfg.forDevice(yk)
 	if err != nil {
-		return nil, err
-	}
-	if cfg.ExplicitSlots {
-		slots := cfg.Slots
-		serial, err := yk.Serial()
-		if err != nil {
-			return nil, fmt.Errorf(enrollmentReadSerialFailed, err)
-		}
-		pins, err := readEnrollmentPins(yk, serial)
-		if err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return nil, err
-		}
-		if len(cfg.AutoPQ) != 0 {
-			slots, err = cfg.resolveAutoPQ(pins, nil, func(sc slotConfig, wire []byte) error {
-				return verifyAutoPQPin(yk, sc, wire)
-			})
-			if err != nil {
-				return nil, err
-			}
-		}
-		if pins == nil && needsSetupObjectStaging(yk.Version()) {
-			if err := checkUnpinnedPQState(yk); err != nil {
-				return nil, err
-			}
-		}
-		if err := rejectSplitOnNative(yk.Version(), slots); err != nil {
-			return nil, err
-		}
-		if pins == nil && hasSplitSlots(slots) {
-			return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
-		}
-		for _, sc := range slots {
-			if sc.isClassicalP384() {
-				if err := verifyEnrolledClassicalP384(yk, serial, pins, sc); err != nil {
-					return nil, err
-				}
-			} else if !sc.isSplit() && !sc.isPaired() && pins != nil && isPinnedHybridSlot(pins, sc.Slot) {
-				return nil, fmt.Errorf(enrollmentLegacyHybridConflict, sc.Slot)
-			}
-		}
-		for _, sc := range cfg.Slots {
-			if !sc.isPaired() || sc.componentOnly() {
-				continue
-			}
-			if pins != nil {
-				i := slices.IndexFunc(pins.Slots, func(p enrollmentSlot) bool {
-					return p.Slot == sc.Slot.Key && p.Pair == sc.PairedSlot.Key && p.Provider == sc.Provider &&
-						p.Purpose == sc.Purpose && p.Role == sc.PostQuantum &&
-						normalizeKEMCurve(p.KEMCurve) == normalizeKEMCurve(sc.KEMCurve) &&
-						normalizeSignatureAlgorithm(p.SignatureAlgorithm) == sc.SignatureAlgorithm
-				})
-				if i >= 0 {
-					if err := verifyAutoPQPin(yk, sc, pins.Slots[i].Public); err != nil {
-						return nil, err
-					}
-					continue
-				}
-			}
-			return nil, fmt.Errorf(enrollmentNativePairNotProvisioned, slotDisplayName(sc), sc.pqSuite(), sc.PairedSlot)
-		}
-		if hasSplitSlots(slots) {
-			if _, err := validatePinnedSplit(yk, serial, slots, pins); err != nil {
-				return nil, err
-			}
-		}
-		return slots, nil
+		return runtimeLayout{}, err
 	}
 	serial, err := yk.Serial()
 	if err != nil {
-		return nil, fmt.Errorf(enrollmentReadSerialFailed, err)
+		return runtimeLayout{}, fmt.Errorf(enrollmentReadSerialFailed, err)
 	}
-	p, err := readEnrollmentPins(yk, serial)
-	if err == nil {
-		slots, err := p.configs()
+	pins, err := readEnrollmentPins(yk, serial)
+	layout := runtimeLayout{serial: serial, enrollmentAbsent: errors.Is(err, piv.ErrNotFound)}
+	if err != nil && !layout.enrollmentAbsent {
+		return runtimeLayout{}, err
+	}
+	switch {
+	case cfg.ExplicitSlots:
+		layout.slots, err = explicitRuntimeSlots(yk, cfg, serial, pins)
+	case layout.enrollmentAbsent:
+		if err := checkUnpinnedPQState(yk); err != nil {
+			return runtimeLayout{}, err
+		}
+		layout.slots = defaultSlotConfig()
+		return layout, nil
+	default:
+		layout.slots, err = pins.configs()
+		if err == nil {
+			err = rejectSplitOnNative(yk.Version(), layout.slots)
+		}
+	}
+	if err != nil {
+		return runtimeLayout{}, err
+	}
+	if hasSplitSlots(layout.slots) || !cfg.ExplicitSlots && len(pins.Records) != 0 {
+		layout.index, err = validatePinnedSplit(yk, serial, layout.slots, pins)
+		if err != nil {
+			return runtimeLayout{}, err
+		}
+	}
+	if !cfg.ExplicitSlots {
+		if err := verifyPinnedToken(yk, pins, layout.slots); err != nil {
+			return runtimeLayout{}, err
+		}
+	}
+	return layout, nil
+}
+
+func explicitRuntimeSlots(yk runtimeToken, cfg parsedConfig, serial uint32, pins *enrollmentPins) ([]slotConfig, error) {
+	slots := cfg.Slots
+	var err error
+	if len(cfg.AutoPQ) != 0 {
+		slots, err = cfg.resolveAutoPQ(pins, nil, func(sc slotConfig, wire []byte) error {
+			return verifyAutoPQPin(yk, sc, wire)
+		})
 		if err != nil {
 			return nil, err
 		}
-		if err := rejectSplitOnNative(yk.Version(), slots); err != nil {
+	}
+	if pins == nil && needsSetupObjectStaging(yk.Version()) {
+		if err := checkUnpinnedPQState(yk); err != nil {
 			return nil, err
 		}
-		if hasSplitSlots(slots) || len(p.Records) != 0 {
-			if _, err := validatePinnedSplit(yk, serial, slots, p); err != nil {
+	}
+	if err := rejectSplitOnNative(yk.Version(), slots); err != nil {
+		return nil, err
+	}
+	if pins == nil && hasSplitSlots(slots) {
+		return nil, setupRecoveryHint(yk, errors.New(enrollmentMissingPublicMetadata))
+	}
+	for _, sc := range slots {
+		if sc.isClassicalP384() {
+			if err := verifyEnrolledClassicalP384(yk, serial, pins, sc); err != nil {
 				return nil, err
 			}
+		} else if !sc.isSplit() && !sc.isPaired() && pins != nil && isPinnedHybridSlot(pins, sc.Slot) {
+			return nil, fmt.Errorf(enrollmentLegacyHybridConflict, sc.Slot)
 		}
-		if err := verifyPinnedToken(yk, p, slots); err != nil {
-			return nil, err
+	}
+	for _, sc := range cfg.Slots {
+		if !sc.isPaired() || sc.componentOnly() {
+			continue
 		}
-		return slots, nil
+		if pins != nil {
+			i := slices.IndexFunc(pins.Slots, func(p enrollmentSlot) bool {
+				return p.Slot == sc.Slot.Key && p.Pair == sc.PairedSlot.Key && p.Provider == sc.Provider &&
+					p.Purpose == sc.Purpose && p.Role == sc.PostQuantum &&
+					normalizeKEMCurve(p.KEMCurve) == normalizeKEMCurve(sc.KEMCurve) &&
+					normalizeSignatureAlgorithm(p.SignatureAlgorithm) == sc.SignatureAlgorithm
+			})
+			if i >= 0 {
+				if err := verifyAutoPQPin(yk, sc, pins.Slots[i].Public); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		return nil, fmt.Errorf(enrollmentNativePairNotProvisioned, slotDisplayName(sc), sc.pqSuite(), sc.PairedSlot)
 	}
-	if !errors.Is(err, piv.ErrNotFound) {
-		return nil, err
-	}
-	if err := checkUnpinnedPQState(yk); err != nil {
-		return nil, err
-	}
-	return defaultSlotConfig(), nil
+	return slots, nil
 }
 
 func offlineRuntimeSlots(cfg parsedConfig) ([]slotConfig, error) {
@@ -969,17 +997,6 @@ func upstreamUpgradeEligible(yk runtimeToken) bool {
 	certKey, ok := cert.PublicKey.(*ecdsa.PublicKey)
 	_, err = unpairedPublicKey(upstreamLegacySlot, pub)
 	return err == nil && ok && certKey.Equal(pub)
-}
-
-// upstreamUpgradeAvailable reports whether configless -setup would offer the
-// upgrade: the token has no enrollment yet.
-func upstreamUpgradeAvailable(yk runtimeToken) bool {
-	serial, err := yk.Serial()
-	if err != nil {
-		return false
-	}
-	_, err = readEnrollmentPins(yk, serial)
-	return errors.Is(err, piv.ErrNotFound) && upstreamUpgradeEligible(yk)
 }
 
 // ownedUpstreamResumeSlots finds an unpublished upstream upgrade before
