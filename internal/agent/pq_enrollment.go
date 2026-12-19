@@ -662,9 +662,6 @@ func resolveRuntimeSlots(yk runtimeToken, cfg parsedConfig) ([]slotConfig, error
 }
 
 func resolveRuntimeLayout(yk runtimeToken, cfg parsedConfig) (runtimeLayout, error) {
-	if yk.Version() == (piv.Version{Patch: 1}) {
-		return runtimeLayout{}, errors.New(enrollmentUnresolvedFirmware)
-	}
 	cfg, err := cfg.forDevice(yk)
 	if err != nil {
 		return runtimeLayout{}, err
@@ -714,9 +711,7 @@ func explicitRuntimeSlots(yk runtimeToken, cfg parsedConfig, serial uint32, pins
 	slots := cfg.Slots
 	var err error
 	if len(cfg.AutoPQ) != 0 {
-		slots, err = cfg.resolveAutoPQ(pins, nil, func(sc slotConfig, wire []byte) error {
-			return verifyAutoPQPin(yk, sc, wire)
-		})
+		slots, err = cfg.resolveAutoPQ(pins, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -741,7 +736,7 @@ func explicitRuntimeSlots(yk runtimeToken, cfg parsedConfig, serial uint32, pins
 			return nil, fmt.Errorf(enrollmentLegacyHybridConflict, sc.Slot)
 		}
 	}
-	for _, sc := range cfg.Slots {
+	for _, sc := range slots {
 		if !sc.isPaired() || sc.componentOnly() {
 			continue
 		}
@@ -785,9 +780,6 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 		return nil, err
 	}
 	v := yk.Version()
-	if v == (piv.Version{Patch: 1}) {
-		return nil, errors.New(enrollmentUnresolvedFirmware)
-	}
 	finish := func(slots []slotConfig, err error) ([]slotConfig, error) {
 		if err != nil {
 			return nil, err
@@ -804,22 +796,22 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 	if err != nil {
 		return nil, fmt.Errorf(enrollmentReadSerialFailed, err)
 	}
+	pins, err := readEnrollmentPinsForSetup(yk, serial, true)
+	if errors.Is(err, piv.ErrNotFound) {
+		pins = nil
+	} else if err != nil {
+		return nil, err
+	}
 	if len(cfg.AutoPQ) != 0 {
-		pins, err := autoPQPins(yk, serial)
-		if err != nil {
-			return nil, err
-		}
 		if !hardwarePQCapable(v) {
 			slotOccupied = nil
 		}
-		slots, err := cfg.resolveAutoPQ(pins, slotOccupied, nil)
-		return finish(slots, err)
+		return finish(cfg.resolveAutoPQ(pins, slotOccupied))
 	}
-	pins, err := readEnrollmentPinsForSetup(yk, serial, true)
-	if err == nil && pins.Pending && (len(pins.ExternalReplacements) != 0 || len(pins.PendingClassical) != 0) {
+	if pins != nil && pins.Pending && (len(pins.ExternalReplacements) != 0 || len(pins.PendingClassical) != 0) {
 		return nil, errors.New(enrollmentPendingNeedsConfig)
 	}
-	if err == nil && len(pins.NativeReplacements) != 0 {
+	if pins != nil && len(pins.NativeReplacements) != 0 {
 		if !hardwarePQCapable(v) {
 			return nil, errHardwareBuildRequired
 		}
@@ -836,7 +828,7 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 		}
 		return slots, nil
 	}
-	if err == nil && len(pins.Slots) != 0 {
+	if pins != nil && len(pins.Slots) != 0 {
 		slots, err := pins.configs()
 		if err != nil {
 			return nil, err
@@ -848,12 +840,9 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 					cfg.AutoPQ = append(cfg.AutoPQ, i)
 				}
 			}
-			slots, err = cfg.resolveAutoPQ(pins, slotOccupied, nil)
+			slots, err = cfg.resolveAutoPQ(pins, slotOccupied)
 		}
 		return finish(slots, err)
-	}
-	if err != nil && !errors.Is(err, piv.ErrNotFound) {
-		return nil, err
 	}
 	if !supportsSlotAttestation(v) {
 		if pub, err := configuredPublicKey(yk, defaultSlotConfig()[0]); err == nil && pub != nil {
@@ -861,75 +850,59 @@ func selectSetupForToken(yk runtimeToken, cfg parsedConfig, slotOccupied func(pi
 		}
 		return nil, errors.New(setupMsgPQFirmwareRequired)
 	}
-	if pins != nil && pins.Pending {
-		if upstreamUpgradeEligible(yk) {
+	pending := pins != nil && pins.Pending
+	var stateErr error
+	if !pending {
+		stateErr = checkUnpinnedPQState(yk)
+		if stateErr != nil && (!errors.Is(stateErr, errUnpinnedPQSeed) || hardwarePQCapable(v)) {
+			return nil, stateErr
+		}
+	}
+	upstream := upstreamUpgradeEligible(yk)
+	if pending || stateErr != nil {
+		if upstream {
 			if slotOccupied != nil {
 				slots, err := ownedUpstreamResumeSlots(yk, slotOccupied)
-				if err != nil {
-					return nil, err
-				}
-				if len(slots) != 0 {
-					return finish(slots, nil)
+				if err != nil || len(slots) != 0 {
+					return finish(slots, err)
 				}
 			}
-			return nil, errors.New(enrollmentPendingNeedsConfig)
-		}
-		owned, err := ownsCardPQSeed(yk, piv.SlotAuthentication)
-		if err != nil {
-			return nil, err
-		}
-		if owned {
-			return finish(freshSigningSlots(v), nil)
-		}
-		if slotOccupied != nil {
-			for _, slot := range pivIdentitySlots() {
-				occupied, err := slotOccupied(slot)
-				if err != nil {
-					return nil, err
-				}
-				if occupied {
-					return nil, errors.New(enrollmentPendingNeedsConfig)
-				}
-			}
-			// A pending setup may have left a seed after its key disappeared.
-			owned, err := hasStructuralOwnedPQSeed(yk)
+		} else {
+			// The setup plan must authenticate and keep this hybrid before republishing.
+			owned, err := ownsCardPQSeed(yk, piv.SlotAuthentication)
 			if err != nil {
 				return nil, err
 			}
 			if owned {
-				return nil, errors.New(enrollmentPendingNeedsConfig)
+				return finish(freshSigningSlots(v), nil)
 			}
-			return finish(freshSigningSlots(v), nil)
 		}
-		return nil, errors.New(enrollmentPendingNeedsConfig)
-	}
-	if stateErr := checkUnpinnedPQState(yk); stateErr != nil {
-		if errors.Is(stateErr, errUnpinnedPQSeed) && !hardwarePQCapable(v) {
-			if upstreamUpgradeEligible(yk) {
-				if slotOccupied != nil {
-					slots, err := ownedUpstreamResumeSlots(yk, slotOccupied)
-					if err != nil {
-						return nil, err
-					}
-					if len(slots) != 0 {
-						return finish(slots, nil)
-					}
-				}
-			} else {
-				// The setup plan must authenticate and keep this hybrid before republishing.
-				owned, err := ownsCardPQSeed(yk, piv.SlotAuthentication)
-				if err != nil {
-					return nil, err
-				}
-				if owned {
-					return finish(freshSigningSlots(v), nil)
-				}
-			}
+		if !pending {
 			return nil, fmt.Errorf(enrollmentSeedWithoutMetadataRetry, stateErr)
 		}
-		return nil, stateErr
+		if upstream || slotOccupied == nil {
+			return nil, errors.New(enrollmentPendingNeedsConfig)
+		}
+		for _, slot := range pivIdentitySlots() {
+			occupied, err := slotOccupied(slot)
+			if err != nil {
+				return nil, err
+			}
+			if occupied {
+				return nil, errors.New(enrollmentPendingNeedsConfig)
+			}
+		}
+		// A pending setup may have left a seed after its key disappeared.
+		owned, err := hasStructuralOwnedPQSeed(yk)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, errors.New(enrollmentPendingNeedsConfig)
+		}
+		return finish(freshSigningSlots(v), nil)
 	}
-	if upstreamUpgradeEligible(yk) {
+	if upstream {
 		return finish(upstreamUpgradeSlots(yk, slotOccupied))
 	}
 	if !supportsEd25519(v) {
@@ -1075,5 +1048,5 @@ func upstreamUpgradeLayout(yk runtimeToken, slot piv.Slot, occupied func(piv.Slo
 		return cfg.Slots, nil
 	}
 	cfg.AutoPQ = []int{1}
-	return cfg.resolveAutoPQ(nil, occupied, nil)
+	return cfg.resolveAutoPQ(nil, occupied)
 }

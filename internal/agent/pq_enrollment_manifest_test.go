@@ -211,6 +211,19 @@ func TestCardManifestClassicalP384(t *testing.T) {
 	}
 }
 
+func TestCardManifestPhysicalBounds(t *testing.T) {
+	const physicalSlots = 24
+	const rootMax = len(cardManifestMagic) + 9 + sha256.Size + cardManifestMaxBlobs*(2+sha256.Size) +
+		physicalSlots*(10+cardManifestNameMax) + cardManifestMaxSlots*2
+	if rootMax > cardManifestObjectMax {
+		t.Fatalf("full-card manifest needs %d bytes, limit %d", rootMax, cardManifestObjectMax)
+	}
+	var slots [physicalSlots]slotConfig
+	if count := cardManifestShardDemand(slots[:]); count > cardManifestMaxShards {
+		t.Fatalf("full-card public data needs %d shards, limit %d", count, cardManifestMaxShards)
+	}
+}
+
 func TestCardManifestRoundTripPendingAndPublish(t *testing.T) {
 	card, pins, slots := manifestTestPins(t)
 	card.version = piv.Version{Major: 5, Minor: 3}

@@ -127,8 +127,15 @@ func TestSplitPreflightAndFreshSelection(t *testing.T) {
 		t.Fatal("default hybrid setup did not protect the occupied Authentication slot")
 	}
 	token.version = piv.Version{Patch: 1}
-	if _, err := selectSlots(); err == nil {
-		t.Fatal("accepted unresolved development firmware")
+	wantErr := msgConfigDevelopmentFirmwareBuild
+	if hardwarePQEnabled {
+		wantErr = msgConfigDevelopmentFirmwareUnresolved
+	}
+	if _, err := selectSlots(); err == nil || err.Error() != wantErr {
+		t.Fatalf("setup firmware error = %v, want %q", err, wantErr)
+	}
+	if _, err := resolveRuntimeSlots(token, cfg); err == nil || err.Error() != wantErr {
+		t.Fatalf("runtime firmware error = %v, want %q", err, wantErr)
 	}
 	token.version = piv.Version{Major: 5, Minor: 7}
 	occupied[piv.SlotAuthentication] = true

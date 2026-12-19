@@ -461,13 +461,7 @@ func preflightSetupOrder(serial uint32, values map[uint32]setupObjectValue, plan
 			large[change.slot.Slot.Object] = nil
 		}
 	}
-	publicBytes := 0
-	for _, sc := range plan.slots {
-		if !sc.isSplit() && !sc.componentOnly() {
-			publicBytes += cardManifestPublicMax
-		}
-	}
-	count := len(large) + (publicBytes+cardManifestShardPayload-1)/cardManifestShardPayload
+	count := len(large) + cardManifestShardDemand(plan.slots)
 	order := setupAllocationOrder{Format: "lugh/allocation-order/v1", Serial: serial}
 	var digest [sha256.Size]byte
 	for i := range count {
