@@ -95,6 +95,14 @@ func (c *setupDevice) verifyPIN() error {
 	return c.YubiKey.VerifyPIN(string(c.pin))
 }
 
+func (c *setupDevice) validateKeysAndVerifyPIN() error {
+	if err := c.objects.validateKeys(c.YubiKey); err != nil {
+		return err
+	}
+	// Pre-5.3 attestation clears PIN authorization for protected objects.
+	return c.verifyPIN()
+}
+
 func (c *setupDevice) ReadObject(tag uint32) ([]byte, error) {
 	if c.objects != nil {
 		return c.objects.ReadObject(tag)
@@ -172,24 +180,10 @@ func finishSetupObjects(c *setupDevice, mgmt []byte) error {
 	if err := t.publish(mgmt); err != nil {
 		return err
 	}
-	if err := t.validateKeys(c.YubiKey); err != nil {
+	if err := c.validateKeysAndVerifyPIN(); err != nil {
 		return err
 	}
-	if err := c.verifyPIN(); err != nil {
-		return err
-	}
-	for tag, obj := range t.b.Objects {
-		v, err := readSetupObject(c.YubiKey, tag)
-		if err != nil {
-			return err
-		}
-		match := v.equal(obj.Final)
-		clear(v.Data)
-		if !match {
-			return fmt.Errorf(setupMsgFinalPhysicalObjectMismatch, tag)
-		}
-	}
-	if err := t.validateObjects(); err != nil {
+	if err := t.validateFinalObjects(); err != nil {
 		return err
 	}
 	// These calls deliberately bypass the setup view, including certificates.
@@ -256,10 +250,7 @@ func applyRecoverableSetup(c *setupDevice, s setupState, p setupReconciliation, 
 			err = fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(t.path))
 		}
 	}()
-	if err := t.validateKeys(c.YubiKey); err != nil {
-		return nil, err
-	}
-	if err := c.verifyPIN(); err != nil {
+	if err := c.validateKeysAndVerifyPIN(); err != nil {
 		return nil, err
 	}
 	if err := t.validateObjects(); err != nil {
@@ -268,27 +259,18 @@ func applyRecoverableSetup(c *setupDevice, s setupState, p setupReconciliation, 
 	if err := t.reconcileIris(); err != nil {
 		return nil, err
 	}
-	if err := t.reconcileIntent(); err != nil {
+	if _, err := t.reconcileIntent(false); err != nil {
 		return nil, err
 	}
-	reconnected := false
-	if c.YubiKey != nil {
-		t.reconnect = func(tag uint32) error {
-			reconnected = true
-			return c.reconnect(t.b.Serial, t.b.Firmware, tag)
+	t.reconnect = func(tag uint32) error {
+		if err := c.reconnect(t.b.Serial, t.b.Firmware, tag); err != nil {
+			return err
 		}
-		defer func() { t.reconnect = nil }()
+		return c.validateKeysAndVerifyPIN()
 	}
+	defer func() { t.reconnect = nil }()
 	if err := t.drain(mgmt); err != nil {
 		return nil, err
-	}
-	if reconnected {
-		if err := t.validateKeys(c.YubiKey); err != nil {
-			return nil, err
-		}
-		if err := c.verifyPIN(); err != nil {
-			return nil, err
-		}
 	}
 	if err := t.validateObjects(); err != nil {
 		return nil, err
@@ -367,16 +349,10 @@ func recoveryManagementKey(c *setupDevice) ([]byte, error) {
 	if err := c.objects.validateObjects(); err != nil {
 		return nil, err
 	}
-	// Oversized Printed Information may itself be absent during staging.
-	// Only in that case use its exact approved snapshot, after PIN verification.
-	var data []byte
-	if saved := c.objects.b.Objects[0x5fc109]; saved != nil {
-		data = bytes.Clone(saved.Original.Data)
-	} else {
-		data, err = c.YubiKey.ReadObject(0x5fc109)
-		if err != nil {
-			return nil, err
-		}
+	// Oversized Printed Information may be physically absent during staging.
+	data, err := c.objects.ReadObject(0x5fc109)
+	if err != nil {
+		return nil, err
 	}
 	defer clear(data)
 	return setupManagementKey(data)

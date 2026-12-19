@@ -526,6 +526,7 @@ const (
 	setupMsgTruncatedRecoverySeed            = "truncated recovery seed"
 	setupMsgOpenRecoverySeed                 = "opening recovery seed: %w"
 	setupMsgAmbiguousSetupKey                = "uncheckpointed hardware key change is ambiguous"
+	setupMsgMultipleAmbiguousKeys            = "corrupt setup recovery journal: multiple uncheckpointed hardware key changes; refusing approval"
 	setupMsgAmbiguousSetupKeyDetail          = "%w in slot %02x: the generation reply/public checkpoint was lost, or another PIV writer replaced the key. Matching policies or attestation cannot distinguish these cases. Recovery file retained; explicit operator approval during -setup recovery is required to use this existing key"
 	setupMsgVerifyRecoveryKey                = "verifying recovery key %02x: %w"
 	setupMsgRecordedReplacementKeyChanged    = "recorded replacement key %02x changed"

@@ -26,7 +26,6 @@ type setupObjects struct {
 	card      setupObjectCard
 	path      string
 	b         *setupBackup
-	view      map[uint32]setupObjectValue
 	reconnect func(tag uint32) error // optional; used only when drain hits a transport failure
 }
 
@@ -44,24 +43,23 @@ func readSetupObject(card pqObjectReader, tag uint32) (setupObjectValue, error) 
 }
 
 func (t *setupObjects) resetView() {
-	t.view = make(map[uint32]setupObjectValue, len(t.b.Objects))
-	for tag, obj := range t.b.Objects {
-		t.view[tag] = obj.Original
+	for _, obj := range t.b.Objects {
+		obj.Final = obj.Original
 	}
 }
 
 func (t *setupObjects) ReadObject(tag uint32) ([]byte, error) {
-	if v, ok := t.view[tag]; ok {
-		if !v.Present {
+	if obj := t.b.Objects[tag]; obj != nil {
+		if !obj.Final.Present {
 			return nil, piv.ErrNotFound
 		}
-		return bytes.Clone(v.Data), nil
+		return bytes.Clone(obj.Final.Data), nil
 	}
 	return t.card.ReadObject(tag)
 }
 
 func (t *setupObjects) Certificate(slot piv.Slot) (*x509.Certificate, error) {
-	if _, ok := t.view[slot.Object]; !ok {
+	if t.b.Objects[slot.Object] == nil {
 		if reader, ok := t.card.(interface {
 			Certificate(piv.Slot) (*x509.Certificate, error)
 		}); ok {
@@ -76,7 +74,7 @@ func (t *setupObjects) Certificate(slot piv.Slot) (*x509.Certificate, error) {
 }
 
 func (t *setupObjects) queue(tag uint32, v setupObjectValue) error {
-	// Match the pinned WriteObject API before saving an impossible replacement.
+	// Match the pinned WriteObject API before staging a replacement.
 	if len(v.Data) > cardManifestObjectMax {
 		return fmt.Errorf(setupMsgObjectReplacementExceedsWriteLimit, tag, len(v.Data), cardManifestObjectMax)
 	}
@@ -96,10 +94,6 @@ func (t *setupObjects) queue(tag uint32, v setupObjectValue) error {
 		t.b.Objects[tag] = obj
 	}
 	obj.Final = setupObjectValue{v.Present, bytes.Clone(v.Data)}
-	if err := t.save(); err != nil {
-		return err
-	}
-	t.view[tag] = obj.Final
 	return nil
 }
 
@@ -204,6 +198,18 @@ func (t *setupObjects) validateObjects() error {
 	return nil
 }
 
+func (t *setupObjects) validateFinalObjects() error {
+	if i := t.b.Intent; i != nil {
+		return fmt.Errorf(setupMsgFinalPhysicalObjectMismatch, i.Tag)
+	}
+	for tag, obj := range t.b.Objects {
+		if !obj.Live.equal(obj.Final) {
+			return fmt.Errorf(setupMsgFinalPhysicalObjectMismatch, tag)
+		}
+	}
+	return t.validateObjects()
+}
+
 // Another application may have used PIV between processes. Repeat the saved
 // inventory scope; matching old snapshots alone cannot detect a new large object.
 func (t *setupObjects) validateInventory() error {
@@ -227,29 +233,32 @@ func (t *setupObjects) validateInventory() error {
 	return t.validateObjects()
 }
 
-func (t *setupObjects) reconcileIntent() error {
+func (t *setupObjects) reconcileIntent(progressOnly bool) (bool, error) {
 	i := t.b.Intent
 	if i == nil {
-		return nil
+		return false, nil
 	}
 	v, err := readSetupObject(t.card, i.Tag)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer clear(v.Data)
 	if v.equal(i.Value) {
 		t.b.Objects[i.Tag].Live = i.Value
 		t.b.Intent = nil
-		return t.save()
+		return true, t.save()
 	}
 	if !v.equal(t.b.Objects[i.Tag].Live) {
-		return errors.New(setupMsgUnexplainedPendingObject)
+		return false, errors.New(setupMsgUnexplainedPendingObject)
+	}
+	if progressOnly {
+		return false, nil // Only manual resume may consume the retry.
 	}
 	if i.Retries >= 1 {
-		return errors.New(setupMsgPendingObjectNoProgress)
+		return false, errors.New(setupMsgPendingObjectNoProgress)
 	}
 	i.Retries++
-	return t.save()
+	return false, t.save()
 }
 
 // An initial Iris PUT may have committed without returning. Once observed,
@@ -301,6 +310,9 @@ func (t *setupObjects) mutate(mgmt []byte, tag uint32, want setupObjectValue) er
 	}
 	defer clear(got.Data)
 	if got.equal(want) {
+		if t.b.Intent == nil && obj.Live.equal(want) {
+			return nil
+		}
 		obj.Live = want
 		return t.save()
 	}
@@ -346,10 +358,7 @@ func (t *setupObjects) drainDelete(mgmt []byte, tag uint32) error {
 	if err == nil || t.reconnect == nil {
 		return err
 	}
-	// On affected firmware, deleting an earlier-allocated object while a
-	// later-allocated >2805-byte neighbor exists can fail the transport even
-	// though the target object was deleted. Reconnect once for this tag and
-	// continue only if the card proves forward progress (target is now absent).
+	// Pre-5.4.3 firmware can lose the delete reply when a later large object exists.
 	if t.b.Intent == nil || t.b.Intent.Tag != tag || t.b.Intent.Value.Present {
 		return err
 	}
@@ -359,17 +368,14 @@ func (t *setupObjects) drainDelete(mgmt []byte, tag uint32) error {
 	if valErr := t.validateObjects(); valErr != nil {
 		return valErr
 	}
-	v, readErr := readSetupObject(t.card, tag)
-	if readErr != nil {
-		return fmt.Errorf(setupMsgDrainPostReconnectCheckFailed, err, readErr)
+	progress, checkErr := t.reconcileIntent(true)
+	if checkErr != nil {
+		return fmt.Errorf(setupMsgDrainPostReconnectCheckFailed, err, checkErr)
 	}
-	absent := !v.Present
-	clear(v.Data)
-	if !absent {
-		// Target was not deleted; stop without consuming the manual-resume retry.
+	if !progress {
 		return err
 	}
-	return t.reconcileIntent()
+	return nil
 }
 
 func (t *setupObjects) drain(mgmt []byte) error {
@@ -433,18 +439,11 @@ func encodeSetupOrder(order setupAllocationOrder) ([]byte, error) {
 // foreign/kept large object, reserve every selected split certificate and the
 // root, and conservatively allow maximum-sized non-split public blobs. Old
 // canonical shards are excluded because setup cleans them before restoration.
-// values is the initial inventory; objects contains checkpointed originals.
-// Only one is provided by each caller.
-func preflightSetupOrder(serial uint32, values map[uint32]setupObjectValue, objects map[uint32]*setupSavedObject, plan setupReconciliation) error {
+func preflightSetupOrder(serial uint32, values map[uint32]setupObjectValue, plan setupReconciliation) error {
 	large := map[uint32][]byte{cardManifestObject: nil}
 	for tag, v := range values {
 		if len(v.Data) > setupLargeObject {
 			large[tag] = v.Data
-		}
-	}
-	for tag, obj := range objects {
-		if len(obj.Original.Data) > setupLargeObject {
-			large[tag] = obj.Original.Data
 		}
 	}
 	for bank := byte(0); bank < 2; bank++ {
@@ -544,6 +543,9 @@ func (t *setupObjects) preparePublication() error {
 }
 
 func (t *setupObjects) publish(mgmt []byte) error {
+	if t.b.Phase == "complete" {
+		return nil
+	}
 	if t.b.Phase == "publishing" {
 		var tags []uint32
 		for tag := range t.b.Objects {
@@ -570,7 +572,7 @@ func (t *setupObjects) publish(mgmt []byte) error {
 			return err
 		}
 	}
-	if t.b.Phase != "restoring" && t.b.Phase != "complete" {
+	if t.b.Phase != "restoring" {
 		return errors.New(setupMsgNoFinalObjectsToRestore)
 	}
 	// Require an exact restored prefix followed by absent tags, even if a
