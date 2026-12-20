@@ -2,6 +2,8 @@
   lib,
   stdenv,
   buildGoModule,
+  buildPackages,
+  fetchurl,
   coreutils,
   darwin,
   pcsclite,
@@ -10,14 +12,30 @@
 
 let
   inherit (stdenv.hostPlatform) isDarwin isLinux;
+  # go.mod requires Go 1.27.5, newer than nixpkgs-unstable's Go 1.27.4
+  # (NixOS/nixpkgs#599489 is still in staging-next). Drop once nixpkgs
+  # provides Go >= 1.27.5.
+  buildGoModule' = buildGoModule.override (
+    lib.optionalAttrs
+      (lib.versionAtLeast buildPackages.go.version "1.27" && lib.versionOlder buildPackages.go.version "1.27.5")
+      {
+        go = buildPackages.go.overrideAttrs {
+          version = "1.27.5";
+          src = fetchurl {
+            url = "https://go.dev/dl/go1.27.5.src.tar.gz";
+            hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
+          };
+        };
+      }
+  );
 in
-buildGoModule {
+buildGoModule' {
   pname = "lugh";
   version = "unstable";
   src = lib.cleanSource ./.;
 
   goSum = ./go.sum;
-  vendorHash = "sha256-DR/JTUIHj+OF6UxCuIqKUOha/1pvnsdlVLydpX9RbOY=";
+  vendorHash = "sha256-gTSuJi4/2IH4eVhBtNNBNw7iLQRvWPxj0Hkt5S76X3k=";
 
   subPackages = [ "." ];
   env.CGO_ENABLED = 1;

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -54,7 +53,8 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	if err := preparePendingSetupRecovery(yk, s, &plan); err != nil {
 		return err
 	}
-	printSetupSkipped(os.Stdout, plan.changes)
+	out := yk.out()
+	printSetupSkipped(out, plan.changes)
 	mutates := len(plan.dropPQ) != 0
 	var replacements bool
 	var hardwarePQ bool
@@ -84,29 +84,29 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	storeChange := len(plan.dropPQ) != 0 || slices.ContainsFunc(plan.changes, func(change setupChange) bool { return change.newPQ })
 	if err := preflightSetupPQRecords(yk, s.store, plan, storeChange); err != nil {
 		if replacements {
-			printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
+			printSetupChanges(out, plan.changes, s.pins, hasConfigFile)
 		}
 		return err
 	}
 	version := yk.Version()
-	printSetupProviderWarnings(os.Stdout, version, plan.slots, hardwarePQ ||
+	printSetupProviderWarnings(out, version, plan.slots, hardwarePQ ||
 		slices.ContainsFunc(plan.slots, func(sc slotConfig) bool { return sc.isPaired() || sc.Provider == "hardware" }))
 	if !mutates && s.pins != nil && !s.pins.Pending {
 		if old, err := s.pins.configs(); err == nil && samePinnedLayout(old, plan.slots) {
-			fmt.Println(setupMsgAlreadyComplete)
-			return printSetupIdentities(os.Stdout, yk, s.store, plan.changes, cfg.Attestation)
+			fmt.Fprintln(out, setupMsgAlreadyComplete)
+			return printSetupIdentities(out, yk, s.store, plan.changes, cfg.Attestation)
 		}
 	}
 	if _, _, err := preflightApplySetup(yk, s, plan); err != nil {
 		return err
 	}
-	printSetupChanges(os.Stdout, plan.changes, s.pins, hasConfigFile)
+	printSetupChanges(out, plan.changes, s.pins, hasConfigFile)
 	if len(plan.omittedClassicalP384) != 0 {
 		names := make([]string, 0, len(plan.omittedClassicalP384))
 		for _, slot := range plan.omittedClassicalP384 {
 			names = append(names, slot.String())
 		}
-		confirmed, err := setupConfirm(fmt.Sprintf(setupMsgOmittedClassicalP384Prompt, strings.Join(names, ", ")))
+		confirmed, err := yk.confirm(fmt.Sprintf(setupMsgOmittedClassicalP384Prompt, strings.Join(names, ", ")))
 		if err != nil {
 			return err
 		}
@@ -118,19 +118,19 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		}
 	}
 	if plan.recoveringManifest {
-		fmt.Println(setupMsgRecoveringManifest)
+		fmt.Fprintln(out, setupMsgRecoveringManifest)
 	} else if !cfg.ExplicitSlots && s.pins == nil && len(slots) > 1 && slots[0].slotConfig == upstreamLegacySlot {
-		if err := confirmUpstreamUpgrade(); err != nil {
+		if err := yk.confirmUpstreamUpgrade(); err != nil {
 			return err
 		}
 	}
 	if replacements {
-		if err := confirmSetupReplacement(); err != nil {
+		if err := yk.confirmReplacement(); err != nil {
 			return err
 		}
 	}
 	if len(newNonPQ) > 0 {
-		if err := confirmNonPQGeneration(newNonPQ); err != nil {
+		if err := yk.confirmNonPQ(newNonPQ); err != nil {
 			return err
 		}
 	}
@@ -139,7 +139,7 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		return !plan.recoveringManifest && (s.pins == nil || !s.pins.Pending) && hasDefaultManagementKey(yk.YubiKey)
 	})
 	if unverified := unverifiedPre53Slots(plan); len(unverified) > 0 && s.pins == nil && !isDefaultMgmtKey() {
-		if err := confirmUnverifiedPre53Slots(unverified, hasConfigFile); err != nil {
+		if err := yk.confirmUnverifiedPre53(unverified, hasConfigFile); err != nil {
 			return err
 		}
 	}
@@ -151,37 +151,48 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 	}
 	var managementKey []byte
 	defer func() { clear(managementKey) }()
-	authorize := func() []byte {
+	authorize := func() ([]byte, error) {
 		if managementKey != nil {
-			return managementKey
+			return managementKey, nil
 		}
+		var err error
 		if isDefaultMgmtKey() {
-			managementKey = yk.setupPINAndManagementKey(stageObjects)
+			managementKey, err = yk.setupPINAndManagementKey(stageObjects)
 		} else {
-			fmt.Println(setupMsgExistingDevice)
-			managementKey = yk.retrieveManagementKey()
+			fmt.Fprintln(out, setupMsgExistingDevice)
+			managementKey, err = yk.retrieveManagementKey()
 		}
-		return managementKey
+		return managementKey, err
 	}
-	plan.confirmPendingRekey = pendingRekeyConfirmation(os.Stdout, confirmSetupReplacement)
+	plan.confirmPendingRekey = pendingRekeyConfirmation(out, yk.confirmReplacement)
 	var index *pqIndex
 	if stageObjects {
 		// Pre-5.3 Serial and attestation calls would clear PIN authorization before inventory.
-		mgmt := authorize()
-		yk.objects, err = prepareSetupObjects(yk.YubiKey, s.serial, version, s, plan, setupConfirm)
+		mgmt, err := authorize()
+		if err != nil {
+			return err
+		}
+		yk.objects, err = prepareSetupObjects(yk.YubiKey, s.serial, version, s, plan, yk.confirm)
 		if err != nil {
 			return err
 		}
 		index, err = applyRecoverableSetup(yk, s, plan, mgmt)
+		if err != nil {
+			return err
+		}
 	} else {
-		index, err = applySetupReconciliation(yk, s, plan, authorize, func(sc setupSlot) crypto.PublicKey {
-			return generateAndStoreKey(yk.YubiKey, authorize(), sc)
+		index, err = applySetupReconciliation(yk, s, plan, authorize, func(sc setupSlot) (crypto.PublicKey, error) {
+			mgmt, err := authorize()
+			if err != nil {
+				return nil, err
+			}
+			return generateAndStoreKey(yk.YubiKey, mgmt, sc)
 		})
+		if err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
-	}
-	err = printSetupIdentities(os.Stdout, yk, index, plan.changes, cfg.Attestation)
+	err = printSetupIdentities(out, yk, index, plan.changes, cfg.Attestation)
 	if err != nil {
 		return err
 	}
@@ -207,7 +218,7 @@ func runSetupReconciliation(yk *setupDevice, slots []setupSlot, cfg parsedConfig
 		}
 		done = append(done, kept)
 	}
-	printSetupComplete(os.Stdout, done)
+	printSetupComplete(out, done)
 	return nil
 }
 

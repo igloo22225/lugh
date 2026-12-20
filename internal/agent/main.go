@@ -166,52 +166,16 @@ func Run() {
 
 	if *dumpFlag {
 		log.SetFlags(0)
-		yk := connectForSetup()
-		defer yk.Close()
-		layout, err := resolveRuntimeLayout(yk, cfg)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if err := printKeys(os.Stdout, yk, layout.slots, cfg.Attestation, layout.serial, layout.index); err != nil {
+		if err := runDumpWithClient(nil, cfg, os.Stdout); err != nil {
 			log.Fatal(err)
 		}
 	} else if *setupFlag {
 		log.SetFlags(0)
-		yk := connectForSetup()
-		card := &setupDevice{YubiKey: yk}
-		if isYKPINBlocked(yk) {
-			printPINLockout(os.Stderr)
-			yk.Close()
-			wslDetachLastConnectedBusID()
-			os.Exit(1)
-		}
-		defer card.Close()
-		if recovered, err := resumeSetup(card); err != nil {
-			card.Close()
-			log.Fatal(err)
-		} else if recovered {
-			return
-		}
-		cfg, hasConfigFile, err := loadCLIConfig(*configPath, visited["config"])
-		if err != nil {
-			card.Close()
-			log.Fatalln(cliConfigLoadFailed, err)
-		}
-		selected, err := selectSetupSlots(yk, cfg)
-		if err != nil {
-			log.Fatal(err)
-		}
-		plan, err := preflightSetup(yk.Version(), selected)
-		if err != nil {
-			log.Fatalln(err)
-		}
-		if !cfg.ExplicitSlots {
-			for i := range plan {
-				plan[i].keepPolicy = true
+		if err := runSetupWithClient(nil, *configPath, visited["config"], nil); err != nil {
+			if errors.Is(err, errSetupPINBlocked) {
+				wslDetachLastConnectedBusID()
+				os.Exit(1)
 			}
-		}
-		if err := runSetupReconciliation(card, plan, cfg, hasConfigFile); err != nil {
-			card.Close()
 			log.Fatal(err)
 		}
 	} else {
@@ -220,6 +184,60 @@ func Run() {
 		}
 		runAgent(*socketPath, cfg)
 	}
+}
+
+// runDumpWithClient prints the configured identities; a nil client uses PC/SC.
+func runDumpWithClient(client *piv.Client, cfg parsedConfig, out io.Writer) error {
+	yk, err := openYKWithClient(client)
+	if err != nil {
+		return fmt.Errorf("%s %w", setupMsgConnectFailed, err)
+	}
+	defer yk.Close()
+	layout, err := resolveRuntimeLayout(yk, cfg)
+	if err != nil {
+		return err
+	}
+	return printKeys(out, yk, layout.slots, cfg.Attestation, layout.serial, layout.index)
+}
+
+// errSetupPINBlocked reports that setup stopped after printing the lockout notice.
+var errSetupPINBlocked = errors.New("PIN blocked")
+
+// runSetupWithClient runs -setup; a nil client uses PC/SC and nil sio uses the terminal.
+func runSetupWithClient(client *piv.Client, cfgPath string, explicitCfg bool, sio *setupIO) error {
+	yk, err := openYKWithClient(client)
+	if err != nil {
+		return fmt.Errorf("%s %w", setupMsgConnectFailed, err)
+	}
+	card := &setupDevice{YubiKey: yk, client: client, io: sio}
+	defer card.Close()
+	if isYKPINBlocked(yk) {
+		printPINLockout(card.errOut())
+		return errSetupPINBlocked
+	}
+	if recovered, err := resumeSetup(card); err != nil {
+		return err
+	} else if recovered {
+		return nil
+	}
+	cfg, hasConfigFile, err := loadCLIConfig(cfgPath, explicitCfg)
+	if err != nil {
+		return fmt.Errorf("%s %w", cliConfigLoadFailed, err)
+	}
+	selected, err := selectSetupSlots(yk, cfg)
+	if err != nil {
+		return err
+	}
+	plan, err := preflightSetup(yk.Version(), selected)
+	if err != nil {
+		return err
+	}
+	if !cfg.ExplicitSlots {
+		for i := range plan {
+			plan[i].keepPolicy = true
+		}
+	}
+	return runSetupReconciliation(card, plan, cfg, hasConfigFile)
 }
 
 func validateSlotPurposes(yk runtimeToken, slots []slotConfig) error {
@@ -504,12 +522,22 @@ func (s *ykSession) reconnect() error {
 	return err
 }
 
-func openYK() (yk *piv.YubiKey, err error) {
-	err = wslFindAndAttachYubiKey()
-	if err != nil {
-		return nil, err
+func openYK() (*piv.YubiKey, error) {
+	return openYKWithClient(nil)
+}
+
+// openYKWithClient opens the first usable card; a nil client uses PC/SC.
+func openYKWithClient(client *piv.Client) (yk *piv.YubiKey, err error) {
+	// Injected backends bypass the host's PC/SC reader, so skip WSL USB attachment.
+	if client == nil || client.Backend == nil {
+		if err = wslFindAndAttachYubiKey(); err != nil {
+			return nil, err
+		}
 	}
-	cards, err := piv.Cards()
+	if client == nil {
+		client = &piv.Client{}
+	}
+	cards, err := client.Cards()
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +547,7 @@ func openYK() (yk *piv.YubiKey, err error) {
 	// TODO: support multiple YubiKeys. For now, select the first one that opens
 	// successfully, to skip any internal unused smart card readers.
 	for _, card := range cards {
-		yk, err = piv.Open(card)
+		yk, err = client.Open(card)
 		if err == nil {
 			return yk, nil
 		}

@@ -65,9 +65,9 @@ func TestLegacySetupToConfiglessResolution(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applySetupReconciliation(card, state, plan, func() []byte { return make([]byte, 24) }, func(slot setupSlot) crypto.PublicKey {
+		if _, err := applySetupReconciliation(card, state, plan, func() ([]byte, error) { return make([]byte, 24), nil }, func(slot setupSlot) (crypto.PublicKey, error) {
 			t.Fatalf("existing P-256 slot was regenerated: %s", slot.Slot)
-			return nil
+			return nil, nil
 		}); err != nil {
 			t.Fatal(err)
 		}

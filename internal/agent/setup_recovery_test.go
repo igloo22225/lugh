@@ -152,11 +152,11 @@ func recoveryTestPlan(t *testing.T, token *recoveryTestToken, slots []slotConfig
 
 func recoveryTestApply(t *testing.T, token *recoveryTestToken, state setupState, plan setupReconciliation, allowGeneration bool) (*pqIndex, error) {
 	t.Helper()
-	return applySetupReconciliation(token, state, plan, func() []byte {
+	return applySetupReconciliation(token, state, plan, func() ([]byte, error) {
 		token.authorizations++
 		token.verified = true
-		return make([]byte, 24)
-	}, func(sc setupSlot) crypto.PublicKey {
+		return make([]byte, 24), nil
+	}, func(sc setupSlot) (crypto.PublicKey, error) {
 		if token.failGeneration {
 			panic("generation interrupted")
 		}
@@ -192,7 +192,7 @@ func recoveryTestApply(t *testing.T, token *recoveryTestToken, state setupState,
 			t.Fatalf("unexpected PIV algorithm %v", sc.Algorithm)
 		}
 		token.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
-		return pub
+		return pub, nil
 	})
 }
 
@@ -976,13 +976,13 @@ func TestPre53RecoverMissingManifestBeforeAttestationClearsPIN(t *testing.T) {
 		t.Fatal("expected missing-manifest recovery")
 	}
 	authorized := false
-	index, err := applySetupReconciliation(card, state, plan, func() []byte {
+	index, err := applySetupReconciliation(card, state, plan, func() ([]byte, error) {
 		authorized = true
 		card.verified = true
-		return make([]byte, 24)
-	}, func(sc setupSlot) crypto.PublicKey {
+		return make([]byte, 24), nil
+	}, func(sc setupSlot) (crypto.PublicKey, error) {
 		t.Fatalf("unexpected PIV key generation for %s", sc.Slot)
-		return nil
+		return nil, nil
 	})
 	mustSetup(t, err)
 	if !authorized || !card.clearedPIN {

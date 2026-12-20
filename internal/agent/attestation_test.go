@@ -39,6 +39,11 @@ func (t *legacyAttestationToken) Attest(piv.Slot) (*x509.Certificate, error) {
 
 func legacyAttestationFixture(t *testing.T) (device, slot *x509.Certificate) {
 	t.Helper()
+	// TestMain installs the shared fake root CA for parallel fake-YubiKey
+	// tests; the real 4.3.7 fixture chains to Yubico's built-in CAs.
+	prev := attestationVerifier
+	attestationVerifier = piv.Verifier{}
+	t.Cleanup(func() { attestationVerifier = prev })
 	data, err := os.ReadFile("testdata/piv-4.3.7-attestation.pem")
 	if err != nil {
 		t.Fatal(err)
