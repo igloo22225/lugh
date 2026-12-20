@@ -286,11 +286,12 @@ Previously, we only needed one signature or key exchange mechanism to perform ou
 Lugh is a hard fork of FiloSottile's [yubikey-agent](https://github.com/FiloSottile/yubikey-agent). 
 Compared to yubikey-agent, Lugh:
 
-* Generates post-quantum keys (and has the necessary tooling to help users re-generate them in-place)
-* Has support for YubiKeys >= 5.7
-* Offers a sidecar KEM, attestations, more configurable notifcations, etc...
+* Leans towards stricter default opinions. Absent a config, lugh will only generate post-quantum keys. Lugh will only serve one key per socket, while yubikey-agent offers all keys on a single socket.
+* Does more than just SSH (via sidecar KEM, attestations, etc...)
+* Works in more enviornments (ex. configuring a no-touch policy allows easier use on remote platforms)
+* Is obsessed with ensuring users understand the implications of their actions. If a key isn't fully managed (i.e. stored and signed via) by the Yubikey itself, the user will be warned at key generation time. 
 
-While it has more features, it's also considerably more code. Unfortunately, some of this is an inevitible consequence of software-hardware hybrid keys, or indeed PQ keys in general. 
+yubikey-agent is designed to be a straight forward and simple agent, while Lugh aims to be more paranoid, capable and extensible. The consequence of capability is complexity, both in terms of usage and in terms of codebase. 
 
 #### PIV setup on older firmware
 
