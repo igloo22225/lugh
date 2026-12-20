@@ -25,6 +25,72 @@ type setupDevice struct {
 	*piv.YubiKey
 	objects *setupObjects
 	pin     []byte
+	client  *piv.Client // nil uses PC/SC
+	io      *setupIO    // nil uses the terminal
+}
+
+func (c *setupDevice) openYK() (*piv.YubiKey, error) {
+	return openYKWithClient(c.client)
+}
+
+func (c *setupDevice) out() io.Writer {
+	if c.io != nil && c.io.out != nil {
+		return c.io.out
+	}
+	return os.Stdout
+}
+
+func (c *setupDevice) errOut() io.Writer {
+	if c.io != nil && c.io.errOut != nil {
+		return c.io.errOut
+	}
+	return os.Stderr
+}
+
+func (c *setupDevice) readPIN() ([]byte, error) {
+	if c.io != nil && c.io.readPIN != nil {
+		pin, err := c.io.readPIN()
+		if err != nil {
+			return nil, err
+		}
+		return bytes.Clone(pin), nil
+	}
+	return term.ReadPassword(int(os.Stdin.Fd()))
+}
+
+func (c *setupDevice) confirm(question string) (bool, error) {
+	if c.io != nil && c.io.confirm != nil {
+		return c.io.confirm(question)
+	}
+	return setupConfirm(question)
+}
+
+func (c *setupDevice) confirmReplacement() error {
+	if c.io != nil && c.io.confirmReplacement != nil {
+		return c.io.confirmReplacement()
+	}
+	return confirmSetupReplacement()
+}
+
+func (c *setupDevice) confirmNonPQ(slots []slotConfig) error {
+	if c.io != nil && c.io.confirmNonPQ != nil {
+		return c.io.confirmNonPQ(slots)
+	}
+	return confirmNonPQGeneration(slots)
+}
+
+func (c *setupDevice) confirmUnverifiedPre53(slots []slotConfig, hasConfigFile bool) error {
+	if c.io != nil && c.io.confirmUnverifiedPre53 != nil {
+		return c.io.confirmUnverifiedPre53(slots, hasConfigFile)
+	}
+	return confirmUnverifiedPre53Slots(slots, hasConfigFile)
+}
+
+func (c *setupDevice) confirmUpstreamUpgrade() error {
+	if c.io != nil && c.io.confirmUpstreamUpgrade != nil {
+		return c.io.confirmUpstreamUpgrade()
+	}
+	return confirmUpstreamUpgrade()
 }
 
 // Staged setup can need to verify the PIN again after reconnecting or after
@@ -43,16 +109,16 @@ func (c *setupDevice) Close() error {
 	return c.YubiKey.Close()
 }
 
-const (
-	drainReconnectTimeout  = 5 * time.Second
-	drainReconnectInterval = 250 * time.Millisecond
-)
+const drainReconnectTimeout = 5 * time.Second
+
+// drainReconnectInterval is a variable so tests can shorten reconnect polling.
+var drainReconnectInterval = 250 * time.Millisecond
 
 func (c *setupDevice) reconnect(serial uint32, version piv.Version, tag uint32) error {
 	if len(c.pin) == 0 {
 		return errors.New(setupMsgPINRequiredForRecovery)
 	}
-	fmt.Fprintf(os.Stderr, setupMsgDrainReconnecting, tag)
+	fmt.Fprintf(c.errOut(), setupMsgDrainReconnecting, tag)
 	if c.YubiKey != nil {
 		_ = c.YubiKey.Close()
 		c.YubiKey = nil
@@ -61,7 +127,7 @@ func (c *setupDevice) reconnect(serial uint32, version piv.Version, tag uint32) 
 	var lastErr error
 	for {
 		time.Sleep(drainReconnectInterval)
-		yk, err := openYK()
+		yk, err := c.openYK()
 		if err != nil {
 			lastErr = err
 		} else {
@@ -278,7 +344,7 @@ func applyRecoverableSetup(c *setupDevice, s setupState, p setupReconciliation, 
 	var index *pqIndex
 	if t.b.Phase == "applying" {
 		t.resetView()
-		index, err = applySetupReconciliation(c, s, p, func() []byte { return mgmt }, func(setupSlot) crypto.PublicKey {
+		index, err = applySetupReconciliation(c, s, p, func() ([]byte, error) { return mgmt, nil }, func(setupSlot) (crypto.PublicKey, error) {
 			panic("recoverable setup bypassed generation checkpoint")
 		})
 		if err != nil {
@@ -311,11 +377,12 @@ func resumeSetup(c *setupDevice) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(path))
 	}
-	p.confirmPendingRekey = pendingRekeyConfirmation(os.Stdout, confirmSetupReplacement)
-	fmt.Fprintln(os.Stderr, setupMsgInterruptedSetupDetected)
-	fmt.Fprintln(os.Stderr, setupRecoveryInstruction(path))
+	p.confirmPendingRekey = pendingRekeyConfirmation(c.out(), c.confirmReplacement)
+	errOut := c.errOut()
+	fmt.Fprintln(errOut, setupMsgInterruptedSetupDetected)
+	fmt.Fprintln(errOut, setupRecoveryInstruction(path))
 	if b.IrisExportConsent {
-		fmt.Fprintln(os.Stderr, setupMsgRecoveryContainsIrisBackup)
+		fmt.Fprintln(errOut, setupMsgRecoveryContainsIrisBackup)
 	}
 	c.objects = &setupObjects{card: c.YubiKey, path: path, b: b}
 	mgmt, err := recoveryManagementKey(c)
@@ -323,21 +390,21 @@ func resumeSetup(c *setupDevice) (bool, error) {
 		return true, fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(path))
 	}
 	defer clear(mgmt)
-	if err := c.objects.approveAmbiguousKeys(c.YubiKey, c.verifyPIN, setupConfirm); err != nil {
+	if err := c.objects.approveAmbiguousKeys(c.YubiKey, c.verifyPIN, c.confirm); err != nil {
 		return true, fmt.Errorf("%w\n%s", err, setupRecoveryInstruction(path))
 	}
 	_, err = applyRecoverableSetup(c, s, p, mgmt)
 	if err != nil {
 		return true, err
 	}
-	fmt.Fprintln(os.Stdout, setupMsgSavedSetupCompleted)
+	fmt.Fprintln(c.out(), setupMsgSavedSetupCompleted)
 	return true, nil
 }
 
 func recoveryManagementKey(c *setupDevice) ([]byte, error) {
-	fmt.Fprint(os.Stderr, setupMsgPINPrompt)
-	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Fprintln(os.Stderr)
+	fmt.Fprint(c.errOut(), setupMsgPINPrompt)
+	pin, err := c.readPIN()
+	fmt.Fprintln(c.errOut())
 	defer clear(pin)
 	if err != nil {
 		return nil, err

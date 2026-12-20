@@ -49,7 +49,7 @@ func enrolledHardwareSigningPair(t *testing.T) (*fixtureHardwareToken, []slotCon
 		t.Fatal(err)
 	}
 	classical := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x33}, ed25519.SeedSize))
-	_, err = applySetupReconciliation(card, state, plan, func() []byte { return nil }, func(sc setupSlot) crypto.PublicKey {
+	_, err = applySetupReconciliation(card, state, plan, func() ([]byte, error) { return nil, nil }, func(sc setupSlot) (crypto.PublicKey, error) {
 		var private crypto.PrivateKey = classical
 		var public crypto.PublicKey = classical.Public()
 		if sc.PostQuantum == PostQuantumPQ {
@@ -57,7 +57,7 @@ func enrolledHardwareSigningPair(t *testing.T) (*fixtureHardwareToken, []slotCon
 		}
 		card.private[sc.Slot] = private
 		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: public, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
-		return public
+		return public, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -218,10 +218,10 @@ func TestNativeSetupKeepsOnlyIntactPinnedPairs(t *testing.T) {
 
 func nativeRetryApply(t *testing.T, card *recoveryTestToken, state setupState, plan setupReconciliation, stopAfter ...int) (*pqIndex, error) {
 	t.Helper()
-	return applySetupReconciliation(card, state, plan, func() []byte {
+	return applySetupReconciliation(card, state, plan, func() ([]byte, error) {
 		card.verified = true
-		return make([]byte, 24)
-	}, func(sc setupSlot) crypto.PublicKey {
+		return make([]byte, 24), nil
+	}, func(sc setupSlot) (crypto.PublicKey, error) {
 		if card.failGeneration || len(stopAfter) != 0 && card.generations == stopAfter[0] {
 			panic("generation interrupted")
 		}
@@ -241,7 +241,7 @@ func nativeRetryApply(t *testing.T, card *recoveryTestToken, state setupState, p
 			t.Fatalf("unexpected native algorithm %v", sc.Algorithm)
 		}
 		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: public, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
-		return public
+		return public, nil
 	})
 }
 
@@ -806,7 +806,7 @@ func TestNativeP384Pairs(t *testing.T) {
 	x, y := elliptic.Unmarshal(elliptic.P384(), p384.PublicKey().Bytes())
 	ecPublic := &ecdsa.PublicKey{Curve: elliptic.P384(), X: x, Y: y}
 	f := newCompositeP384TestFixture(t)
-	index, err := applySetupReconciliation(card, state, plan, func() []byte { return nil }, func(sc setupSlot) crypto.PublicKey {
+	index, err := applySetupReconciliation(card, state, plan, func() ([]byte, error) { return nil, nil }, func(sc setupSlot) (crypto.PublicKey, error) {
 		var priv crypto.PrivateKey
 		var pub crypto.PublicKey
 		switch {
@@ -823,7 +823,7 @@ func TestNativeP384Pairs(t *testing.T) {
 		}
 		card.private[sc.Slot] = priv
 		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
-		return pub
+		return pub, nil
 	})
 	if _, hasIris := card.objects[cardPQIrisObject]; err != nil || index != nil || hasIris {
 		t.Fatalf("native setup must not initialize software PQ storage: %v", err)
@@ -906,7 +906,7 @@ func TestAutomaticNativeP384PairsSurviveEnrollment(t *testing.T) {
 	}
 	x, y := elliptic.Unmarshal(elliptic.P384(), classical.PublicKey().Bytes())
 	kemPublic := &ecdsa.PublicKey{Curve: elliptic.P384(), X: x, Y: y}
-	_, err = applySetupReconciliation(card, state, plan, func() []byte { return nil }, func(sc setupSlot) crypto.PublicKey {
+	_, err = applySetupReconciliation(card, state, plan, func() ([]byte, error) { return nil, nil }, func(sc setupSlot) (crypto.PublicKey, error) {
 		var pub crypto.PublicKey
 		switch {
 		case sc.Algorithm == algorithmMLDSA87:
@@ -919,7 +919,7 @@ func TestAutomaticNativeP384PairsSurviveEnrollment(t *testing.T) {
 			pub = kemPublic
 		}
 		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
-		return pub
+		return pub, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1046,13 +1046,13 @@ func TestNativeSetupReplacesSoftwareEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	classical := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x53}, ed25519.SeedSize)).Public()
-	store, err := applySetupReconciliation(card, state, plan, func() []byte { return make([]byte, 24) }, func(sc setupSlot) crypto.PublicKey {
+	store, err := applySetupReconciliation(card, state, plan, func() ([]byte, error) { return make([]byte, 24), nil }, func(sc setupSlot) (crypto.PublicKey, error) {
 		pub := classical
 		if sc.PostQuantum == PostQuantumPQ {
 			pub = pq.PublicKey()
 		}
 		card.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
-		return pub
+		return pub, nil
 	})
 	if err != nil || store != nil {
 		t.Fatalf("software record was not removed: %+v, %v", store, err)

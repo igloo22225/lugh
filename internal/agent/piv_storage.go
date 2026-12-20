@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -41,15 +42,44 @@ type pivStorageReport struct {
 }
 
 func runPIVStorage() error {
-	yk, err := openYK()
+	return runPIVStorageWithClient(nil, os.Stdout, os.Stderr, nil)
+}
+
+// runPIVStorageWithClient reports PIV storage; nil arguments use PC/SC and the terminal.
+func runPIVStorageWithClient(client *piv.Client, out, errOut io.Writer, readPIN func() ([]byte, error)) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	// Only the real terminal path hardens process memory; injected PIN readers
+	// (tests) must not deny debugger attach or alter core-dump limits.
+	hardenMemory := readPIN == nil
+	if hardenMemory {
+		readPIN = func() ([]byte, error) { return term.ReadPassword(int(os.Stdin.Fd())) }
+	} else {
+		// Copy injected PINs so clearing ours never mutates the caller's buffer.
+		injected := readPIN
+		readPIN = func() ([]byte, error) {
+			pin, err := injected()
+			if err != nil {
+				return nil, err
+			}
+			return bytes.Clone(pin), nil
+		}
+	}
+	yk, err := openYKWithClient(client)
 	if err != nil {
 		return err
 	}
-	err = printPIVStorage(os.Stdout, yk, func() error {
-		protectPQMemory()
-		fmt.Fprint(os.Stderr, msgPIVStoragePINPrompt)
-		pin, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Fprintln(os.Stderr)
+	err = printPIVStorage(out, yk, func() error {
+		if hardenMemory {
+			protectPQMemory()
+		}
+		fmt.Fprint(errOut, msgPIVStoragePINPrompt)
+		pin, err := readPIN()
+		fmt.Fprintln(errOut)
 		defer clear(pin)
 		if err != nil {
 			return fmt.Errorf(msgPIVStorageReadPIN, err)

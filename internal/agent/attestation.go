@@ -14,6 +14,10 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// attestationVerifier's zero value uses piv-go's built-in Yubico attestation
+// roots, matching piv.Verify; tests override Roots for fake cards.
+var attestationVerifier piv.Verifier
+
 type attestationSource interface {
 	Attest(piv.Slot) (*x509.Certificate, error)
 	AttestationCertificate() (*x509.Certificate, error)
@@ -97,7 +101,7 @@ func splitKeyInfo(yk runtimeToken, serial uint32) func(piv.Slot) (piv.KeyInfo, e
 			deviceCert.CheckSignature(slotCert.SignatureAlgorithm, slotCert.RawTBSCertificate, slotCert.Signature) != nil {
 			return piv.KeyInfo{}, errors.New(msgAttestBadSignature)
 		}
-		proof, err := piv.Verify(deviceCert, slotCert)
+		proof, err := attestationVerifier.Verify(deviceCert, slotCert)
 		if err != nil {
 			return piv.KeyInfo{}, err
 		}

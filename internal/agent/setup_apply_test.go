@@ -24,7 +24,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	token := &setupObjectTestToken{reconcileTestToken: reconcileTestToken{
 		serial: 3018, version: piv.Version{Major: 5, Minor: 7}, infos: map[piv.Slot]piv.KeyInfo{},
 	}, objects: map[uint32][]byte{}}
-	newKey := func(sc setupSlot) crypto.PublicKey {
+	newKey := func(sc setupSlot) (crypto.PublicKey, error) {
 		var pub crypto.PublicKey
 		switch sc.Algorithm {
 		case piv.AlgorithmEd25519:
@@ -39,7 +39,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 			t.Fatalf("unexpected classical algorithm: %v", sc.Algorithm)
 		}
 		token.infos[sc.Slot] = piv.KeyInfo{PublicKey: pub, Algorithm: sc.Algorithm, PINPolicy: sc.PINPolicy, TouchPolicy: sc.TouchPolicy}
-		return pub
+		return pub, nil
 	}
 	config := parsedConfig{Slots: defaultSplitSigningSlots(), ExplicitSlots: true}
 	state, err := loadSetupState(token)
@@ -65,7 +65,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	if err := preflightSetupPQRecords(&token.reconcileTestToken, nil, firstPlan, true); err == nil {
 		t.Fatal("provisioning without PIV object support did not fail closed")
 	}
-	authorize := func() []byte { return make([]byte, 24) }
+	authorize := func() ([]byte, error) { return make([]byte, 24), nil }
 	first, err := applySetupReconciliation(token, state, firstPlan, authorize, newKey)
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func TestFreshCardPQAndAddKEMWithoutReplacingSigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, err := applySetupReconciliation(token, state, plan(config, state), authorize, func(sc setupSlot) crypto.PublicKey {
+	updated, err := applySetupReconciliation(token, state, plan(config, state), authorize, func(sc setupSlot) (crypto.PublicKey, error) {
 		if sc.Slot != piv.SlotKeyManagement {
 			t.Fatalf("setup replaced an existing key: %s", sc.Slot)
 		}
@@ -323,12 +323,12 @@ func TestApplyRejectsPQWrappingBeforeAuthorization(t *testing.T) {
 			token := newRecoveryTestToken()
 			plan := setupReconciliation{slots: []slotConfig{split}, changes: tc.changes, recoverPQ: tc.recover, pendingChecked: true}
 			authorized, generated := false, false
-			_, err := applySetupReconciliation(token, setupState{serial: token.serial}, plan, func() []byte {
+			_, err := applySetupReconciliation(token, setupState{serial: token.serial}, plan, func() ([]byte, error) {
 				authorized = true
-				return nil
-			}, func(setupSlot) crypto.PublicKey {
+				return nil, nil
+			}, func(setupSlot) (crypto.PublicKey, error) {
 				generated = true
-				return nil
+				return nil, nil
 			})
 			if err == nil || authorized || generated || len(token.writes) != 0 {
 				t.Fatalf("unsafe plan reached authorization or writes: %v, authorized=%v generated=%v writes=%v", err, authorized, generated, token.writes)

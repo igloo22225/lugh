@@ -298,7 +298,7 @@ func checkSetupNonWrapping(plan setupReconciliation, allowRecovery bool) error {
 // Publish public pins only after new PIV keys and PQ seed objects have
 // been checked. The pending marker prevents use of a partially applied plan.
 // authorize and generate are callbacks so prompts wait past preflight and tests can stub them.
-func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconciliation, authorize func() []byte, generate func(setupSlot) crypto.PublicKey) (*pqIndex, error) {
+func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconciliation, authorize func() ([]byte, error), generate func(setupSlot) (crypto.PublicKey, error)) (*pqIndex, error) {
 	card, ok := yk.(pqObjectCard)
 	if !ok {
 		return nil, errors.New(setupMsgEnrollmentObjectSupportRequired)
@@ -315,7 +315,10 @@ func applySetupReconciliation(yk runtimeToken, s setupState, plan setupReconcili
 	needsIrisKey := needsExistingIrisKey || planNeedsNewIrisKey(plan)
 	var managementKey, key []byte
 	if len(plan.slots) != 0 {
-		managementKey = authorize()
+		managementKey, err = authorize()
+		if err != nil {
+			return nil, err
+		}
 	}
 	index := s.store
 	if needsExistingIrisKey {
@@ -687,14 +690,18 @@ func buildPendingEnrollmentMarker(s setupState, plan setupReconciliation) (*enro
 }
 
 // authorize and generate stay callbacks for conditional prompts and test stubs.
-func generateSetupKeys(yk runtimeToken, device *setupDevice, deleter certificateDeleter, plan setupReconciliation, authorize func() []byte, generate func(setupSlot) crypto.PublicKey) (map[piv.Slot]crypto.PublicKey, error) {
+func generateSetupKeys(yk runtimeToken, device *setupDevice, deleter certificateDeleter, plan setupReconciliation, authorize func() ([]byte, error), generate func(setupSlot) (crypto.PublicKey, error)) (map[piv.Slot]crypto.PublicKey, error) {
 	classical := make(map[piv.Slot]crypto.PublicKey)
 	for _, change := range plan.changes {
 		pub := change.public
 		if change.generate {
 			if change.certificate != nil && change.replacementCertificate() == nil {
 				slot := change.slot.Slot
-				if err := deleter.DeleteCertificate(authorize(), slot); err != nil {
+				mgmt, err := authorize()
+				if err != nil {
+					return nil, err
+				}
+				if err := deleter.DeleteCertificate(mgmt, slot); err != nil {
 					return nil, fmt.Errorf(setupMsgRemoveCertificate, slot, err)
 				}
 				if _, err := yk.Certificate(slot); !errors.Is(err, piv.ErrNotFound) {
@@ -705,13 +712,20 @@ func generateSetupKeys(yk runtimeToken, device *setupDevice, deleter certificate
 				}
 			}
 			if device != nil && device.objects != nil {
-				var err error
-				pub, err = device.objects.generate(device.YubiKey, change.slot, authorize())
+				mgmt, err := authorize()
+				if err != nil {
+					return nil, err
+				}
+				pub, err = device.objects.generate(device.YubiKey, change.slot, mgmt)
 				if err != nil {
 					return nil, fmt.Errorf(setupMsgGenerateReplacementKey, change.slot.Slot, err)
 				}
 			} else {
-				pub = generate(change.slot)
+				var err error
+				pub, err = generate(change.slot)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		if change.newPQ || (change.generate && change.slot.isClassicalP384()) {
