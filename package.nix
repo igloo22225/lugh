@@ -17,7 +17,7 @@ buildGoModule {
   src = lib.cleanSource ./.;
 
   goSum = ./go.sum;
-  vendorHash = "sha256-WzQKkgZwDBsnzbveYQVJOq00TnnXcuLASNCfE7cvwzo=";
+  vendorHash = "sha256-DR/JTUIHj+OF6UxCuIqKUOha/1pvnsdlVLydpX9RbOY=";
 
   subPackages = [ "." ];
   env.CGO_ENABLED = 1;
